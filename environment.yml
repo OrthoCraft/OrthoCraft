@@ -1,0 +1,19 @@
+# Create with:  conda env create -p .conda -f environment.yml
+# Pipeline packages (PyTorch, pycolmap, gsplat) get added when that work starts.
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - numpy
+  - scipy
+  - pyside6
+  - pyvista
+  - pyvistaqt
+  - matplotlib-base
+  - gdal
+  - pyproj
+  - laspy
+  - ezdxf
+  - pillow
+  - pytest

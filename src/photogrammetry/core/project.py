@@ -1,0 +1,225 @@
+"""The project model and its JSON file format (.pgproj).
+
+World coordinates are always (easting, northing, elevation) as doubles in the
+project's coordinate system and unit. Elevation uses the same unit as E and N.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+FORMAT_VERSION = 1
+PROJECT_SUFFIX = ".pgproj"
+
+ROLE_CONTROL = "control"
+ROLE_CHECK = "check"
+ROLE_OFF = "off"
+ROLES = (ROLE_CONTROL, ROLE_CHECK, ROLE_OFF)
+
+KIND_LINE = "line"
+KIND_POLYGON = "polygon"
+KIND_POINT = "point"
+
+# Metres per unit.
+UNITS = {"m": 1.0, "ft": 0.3048, "us-ft": 1200.0 / 3937.0}
+UNIT_LABELS = {"m": "Metre", "ft": "International foot", "us-ft": "US survey foot"}
+
+
+@dataclass
+class CoordinateSystem:
+    kind: str = "local"  # "local" or "projected"
+    epsg: int | None = None
+    name: str = "Local (arbitrary)"
+    unit: str = "us-ft"
+    vertical: str = "Local / arbitrary"
+
+    @property
+    def is_local(self) -> bool:
+        return self.kind == "local"
+
+    @property
+    def decimals(self) -> int:
+        return 4 if self.unit == "m" else 3
+
+
+@dataclass
+class Photo:
+    path: str
+    lat: float | None = None
+    lon: float | None = None
+    alt: float | None = None  # metres, as recorded by the aircraft
+    yaw: float | None = None
+    pitch: float | None = None
+    roll: float | None = None
+    timestamp: str = ""
+    camera: str = ""
+    width: int = 0
+    height: int = 0
+    focal_mm: float | None = None
+    acc_h: float | None = None  # metres, only when the file records RTK accuracy
+    acc_v: float | None = None
+    enabled: bool = True
+
+    @property
+    def name(self) -> str:
+        return Path(self.path).name
+
+    @property
+    def geolocated(self) -> bool:
+        return self.lat is not None and self.lon is not None
+
+
+@dataclass
+class GroundPoint:
+    name: str
+    e: float
+    n: float
+    z: float
+    role: str = ROLE_CONTROL
+    acc_h: float = 0.05
+    acc_v: float = 0.05
+    description: str = ""
+    marks: dict[str, list[float]] = field(default_factory=dict)  # photo path -> [px, py]
+
+
+@dataclass
+class Layer:
+    name: str
+    color: str
+    visible: bool = True
+
+
+@dataclass
+class Feature:
+    layer: str
+    kind: str
+    vertices: list[list[float | None]]  # [e, n, z]; z is None when unknown
+
+
+@dataclass
+class CameraResult:
+    photo: str
+    calibrated: bool = True
+    initial: list[float] | None = None
+    computed: list[float] | None = None
+    opk: list[float] | None = None  # omega, phi, kappa in degrees
+    sigma_xyz: list[float] | None = None
+    sigma_opk: list[float] | None = None
+    acc_h: float | None = None  # stated accuracy of the initial position, project units
+    acc_v: float | None = None
+
+
+@dataclass
+class PointResult:
+    computed: list[float]
+    images: int = 0
+    reprojection_px: float | None = None
+
+
+@dataclass
+class Results:
+    """What the processing pipeline hands back. Empty until it has run."""
+
+    simulated: bool = False
+    cameras: list[CameraResult] = field(default_factory=list)
+    points: dict[str, PointResult] = field(default_factory=dict)
+    reprojection_px: float | None = None
+    tie_points: int | None = None
+    gsd: float | None = None
+    area: float | None = None  # square project units
+    focal_initial_px: float | None = None
+    focal_optimized_px: float | None = None
+
+
+@dataclass
+class Products:
+    orthomosaic: str = ""
+    dsm: str = ""
+    sparse_dsm: str = ""
+    overlap: str = ""
+    point_cloud: str = ""
+    mesh: str = ""
+
+
+def default_layers() -> list[Layer]:
+    return [
+        Layer("EDGE-PAVEMENT", "#ffd400"),
+        Layer("CURB", "#ff7a1a"),
+        Layer("BUILDING", "#ff4fa3"),
+        Layer("BREAKLINE", "#33e0ff"),
+        Layer("SPOT", "#7dff5a"),
+    ]
+
+
+@dataclass
+class Project:
+    name: str = "Untitled"
+    crs: CoordinateSystem = field(default_factory=CoordinateSystem)
+    photos: list[Photo] = field(default_factory=list)
+    points: list[GroundPoint] = field(default_factory=list)
+    layers: list[Layer] = field(default_factory=default_layers)
+    features: list[Feature] = field(default_factory=list)
+    products: Products = field(default_factory=Products)
+    results: Results = field(default_factory=Results)
+
+    def layer(self, name: str) -> Layer | None:
+        return next((x for x in self.layers if x.name == name), None)
+
+    def save(self, path: str | Path) -> None:
+        path = Path(path)
+        data = asdict(self)
+        data["format_version"] = FORMAT_VERSION
+        _map_paths(data, lambda p: _relative(p, path.parent))
+        # Write beside the target, then swap, so a crash can't truncate a project.
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+        os.replace(tmp, path)
+
+    @classmethod
+    def load(cls, path: str | Path) -> "Project":
+        path = Path(path)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        version = data.pop("format_version", None)
+        if version != FORMAT_VERSION:
+            raise ValueError(f"Unsupported project file version: {version}")
+        _map_paths(data, lambda p: _absolute(p, path.parent))
+        res = data["results"]
+        res["cameras"] = [CameraResult(**c) for c in res["cameras"]]
+        res["points"] = {k: PointResult(**v) for k, v in res["points"].items()}
+        return cls(
+            name=data["name"],
+            crs=CoordinateSystem(**data["crs"]),
+            photos=[Photo(**p) for p in data["photos"]],
+            points=[GroundPoint(**p) for p in data["points"]],
+            layers=[Layer(**x) for x in data["layers"]],
+            features=[Feature(**f) for f in data["features"]],
+            products=Products(**data["products"]),
+            results=Results(**res),
+        )
+
+
+def _map_paths(data: dict, fn) -> None:
+    for photo in data["photos"]:
+        photo["path"] = fn(photo["path"])
+    for point in data["points"]:
+        point["marks"] = {fn(k): v for k, v in point["marks"].items()}
+    data["products"] = {k: fn(v) for k, v in data["products"].items()}
+
+
+def _relative(p: str, base: Path) -> str:
+    """Relative when inside the project folder, so the folder can be moved."""
+    if not p:
+        return p
+    try:
+        return Path(p).resolve().relative_to(base.resolve()).as_posix()
+    except ValueError:
+        return str(p)
+
+
+def _absolute(p: str, base: Path) -> str:
+    if not p:
+        return p
+    return str(Path(p) if Path(p).is_absolute() else (base / p).resolve())
