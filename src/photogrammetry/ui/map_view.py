@@ -27,6 +27,7 @@ CONTROL_COLOR = QColor("#f47230")
 CHECK_COLOR = QColor("#00b894")
 OFF_COLOR = QColor("#9c9c9c")
 PHOTO_COLOR = QColor("#338ced")
+FLAG_COLOR = QColor("#f2695c")
 CLICK_SLOP = 4  # px of movement before a press becomes a drag
 HIT_RADIUS = 8
 
@@ -269,7 +270,8 @@ class MapView(QWidget):
                 on = self.state.project.photos[i].enabled
                 current = i == self.highlight_photo
                 qp.setPen(QPen(QColor("white"), 2 if current else 1))
-                qp.setBrush(PHOTO_COLOR if on else OFF_COLOR)
+                flagged = self.state.project.photos[i].quality not in ("", "OK")
+                qp.setBrush(OFF_COLOR if not on else FLAG_COLOR if flagged else PHOTO_COLOR)
                 r = 8.5 if current else 6
                 qp.drawEllipse(self.to_screen(*pos[:2]), r, r)
 

@@ -62,6 +62,7 @@ class Photo:
     acc_h: float | None = None  # metres, only when the file records RTK accuracy
     acc_v: float | None = None
     enabled: bool = True
+    quality: str = ""  # flags from the blur and exposure check; empty if not run
 
     @property
     def name(self) -> str:

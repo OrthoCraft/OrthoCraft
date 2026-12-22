@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QPixmap
 from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
                                QMainWindow, QMenu,
@@ -16,13 +16,14 @@ from photogrammetry.core import photos as photos_mod
 from photogrammetry.core import sample
 from photogrammetry.core.project import PROJECT_SUFFIX, Project
 
-from . import theme
+from . import recent, theme
 from .gcp_page import GcpPage
 from .linework import LineworkPanel
 from .map_page import MapPage
 from .new_project_dialog import NewProjectDialog
 from .photos_page import PhotosPage
 from .process_page import ProcessPage
+from .recent import RecentCard
 from .report_page import ReportPage
 from .state import TOOL_PAN, AppState
 from .view3d import View3D
@@ -80,6 +81,13 @@ class MainWindow(QMainWindow):
                        self.state.points_changed):
             signal.connect(self._counts)
         self.photos_page.next_requested.connect(self._leave_photos)
+        # Autosave: a moment after the last change, so a burst of edits is one write.
+        self.autosave = QTimer(self, singleShot=True, interval=1500)
+        self.autosave.timeout.connect(self._autosave)
+        self.state.modified_changed.connect(self._schedule_autosave)
+        self.recent = RecentCard(central)
+        self.recent.chosen.connect(self.open_project)
+        self.stack.installEventFilter(self)
         self._counts()
         self._set_stage("start")
 
@@ -103,7 +111,36 @@ class MainWindow(QMainWindow):
             action.setEnabled(opened)
         self.save_button.setEnabled(opened)
         self.photos_page.set_guided(stage == "photos")
+        self.recent.setVisible(not opened and self.recent.refresh() > 0)
+        self._place_recent()
         self._title()
+
+    def _place_recent(self) -> None:
+        area = self.stack.geometry()
+        self.recent.move(area.center() - self.recent.rect().center())
+        self.recent.raise_()
+
+    def eventFilter(self, obj, event):
+        if obj is self.stack and event.type() in (QEvent.Type.Resize, QEvent.Type.Move):
+            self._place_recent()
+        return super().eventFilter(obj, event)
+
+    def _schedule_autosave(self) -> None:
+        if self.state.modified and self.state.path:
+            self.autosave.start()
+
+    def _autosave(self) -> bool:
+        """Save quietly; a failure is reported in the status bar, not a popup."""
+        self.autosave.stop()
+        if not (self.state.modified and self.state.path):
+            return not self.state.modified
+        try:
+            self.state.project.save(self.state.path)
+        except OSError as exc:
+            self.state.message.emit(f"Autosave failed: {exc}")
+            return False
+        self.state.set_modified(False)
+        return True
 
     def _leave_photos(self) -> None:
         self._set_stage("all")
@@ -220,7 +257,7 @@ class MainWindow(QMainWindow):
     # Project files -------------------------------------------------------
 
     def _confirm_discard(self) -> bool:
-        if not self.state.modified:
+        if not self.state.modified or (self.state.path and self._autosave()):
             return True
         B = QMessageBox.StandardButton
         answer = QMessageBox.question(self, APP_NAME, f"Save changes to {self.state.project.name}?",
@@ -242,6 +279,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "New Project", f"Couldn't create {path}:\n{exc}")
             return
         self.state.set_project(project, path)
+        recent.add(path)
         self._set_stage("photos")
 
     def open_dialog(self) -> None:
@@ -257,6 +295,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Open project", f"Couldn't open {path}:\n{exc}")
             return False
         self.state.set_project(project, Path(path))
+        recent.add(path)
         self._set_stage("all")
         return True
 
@@ -279,6 +318,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Save project", str(exc))
             return False
         self.state.path = path
+        recent.add(path)
         self.state.set_modified(False)
         self.state.message.emit(f"Saved {path}")
         return True

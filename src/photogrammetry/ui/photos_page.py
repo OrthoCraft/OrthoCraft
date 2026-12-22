@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
-from PySide6.QtGui import QImageReader, QPixmap
+from PySide6.QtGui import QColor, QImageReader, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
                                QMessageBox, QSplitter, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
 from photogrammetry.core import photos as photos_mod
+from photogrammetry.core import quality
 
 from .image_properties import ImagePropertiesDialog
 from .map_view import MapView
@@ -19,8 +22,9 @@ from .state import AppState
 from .widgets import Card, button, chip, muted, scroll_below_header
 from .workers import run_task
 
-COLUMNS = ("Image", "Latitude", "Longitude", "Altitude (m)", "Yaw", "Pitch", "Accuracy H/V (m)",
+COLUMNS = ("Image", "Quality", "Latitude", "Longitude", "Altitude (m)", "Yaw", "Pitch", "Accuracy H/V (m)",
            "Camera")
+QUALITY = COLUMNS.index("Quality")
 
 
 def thumbnail(path: str, size: QSize) -> QPixmap:
@@ -44,10 +48,18 @@ class PhotosPage(QWidget):
         toolbar = Card()
         toolbar.body.setContentsMargins(16, 12, 16, 12)
         bar = QHBoxLayout()
-        bar.addWidget(button("Add photos…", self.add_files, primary=True))
-        bar.addWidget(button("Add folder…", self.add_folder))
-        bar.addWidget(button("Remove selected", self.remove_selected))
-        bar.addWidget(button("Image properties…", self.edit_properties))
+        bar.addWidget(button("Add Photos", self.add_files, primary=True))
+        bar.addWidget(button("Add Folder", self.add_folder))
+        bar.addWidget(button("Relink Photos", self.relink))
+        remove = button("Remove Selected", self.remove_selected)
+        remove.setObjectName("danger")
+        bar.addWidget(remove)
+        bar.addWidget(button("Image Properties", self.edit_properties))
+        bar.addWidget(button("Check Quality", self.check_quality))
+        self.flagged_only = chip("Flagged Only")
+        self.flagged_only.toggled.connect(lambda _: self._filter())
+        self.flagged_only.hide()
+        bar.addWidget(self.flagged_only)
         self.next = button("Next", self.next_requested.emit)
         self.next.setObjectName("next")
         self.next.hide()
@@ -126,7 +138,7 @@ class PhotosPage(QWidget):
         self.table.blockSignals(True)
         self.table.setRowCount(len(photos))
         for row, p in enumerate(photos):
-            values = (p.name, _num(p.lat, 7), _num(p.lon, 7), _num(p.alt, 2), _num(p.yaw, 1),
+            values = (p.name, p.quality, _num(p.lat, 7), _num(p.lon, 7), _num(p.alt, 2), _num(p.yaw, 1),
                       _num(p.pitch, 1), f"{p.acc_h:.3f} / {p.acc_v:.3f}" if p.acc_h else "",
                       p.camera)
             for col, value in enumerate(values):
@@ -136,7 +148,11 @@ class PhotosPage(QWidget):
                     item.setCheckState(Qt.CheckState.Checked if p.enabled
                                        else Qt.CheckState.Unchecked)
                     item.setToolTip(p.path)
+                if col == QUALITY and value not in ("", "OK"):
+                    item.setForeground(QColor("#b03a2a"))
+                    item.setBackground(QColor("#fbe0da"))
                 self.table.setItem(row, col, item)
+        self.table.setColumnHidden(QUALITY, not any(p.quality for p in photos))
         self.table.resizeColumnsToContents()
         # The round toggle is wider than the sizing allows for; don't cut names short.
         self.table.setColumnWidth(0, self.table.columnWidth(0) + 16)
@@ -144,13 +160,29 @@ class PhotosPage(QWidget):
         self.map.placeholder = ("These photos have no GPS positions." if photos else
                                 "Camera positions appear here once photos with GPS are added.")
         self._summarise()
+        self._filter()
         self.map.refresh()
+
+    def _filter(self) -> None:
+        only = self.flagged_only.isChecked()
+        for row, p in enumerate(self.state.project.photos):
+            self.table.setRowHidden(row, only and p.quality in ("", "OK"))
 
     def _summarise(self) -> None:
         photos = self.state.project.photos
         used = sum(p.enabled for p in photos)
         located = sum(p.geolocated for p in photos)
-        self.summary.setText(f"{len(photos)} photos, {used} in use, {located} with GPS")
+        text = f"{len(photos)} photos, {used} in use, {located} with GPS"
+        flagged = sum(p.quality not in ("", "OK") for p in photos)
+        if any(p.quality for p in photos):
+            text += f", {flagged} flagged"
+        lost = len(photos_mod.missing(photos))
+        if lost:
+            text += f", {lost} missing"
+        self.summary.setText(text)
+        self.flagged_only.setVisible(flagged > 0)
+        if not flagged:
+            self.flagged_only.setChecked(False)
         self.next.setVisible(self._guided and bool(photos))
 
     def set_guided(self, guided: bool) -> None:
@@ -199,8 +231,81 @@ class PhotosPage(QWidget):
 
     def view_photo(self, index: int | None = None, origin: QRect | None = None) -> None:
         index = self.table.currentRow() if index is None else index
-        if 0 <= index < len(self.state.project.photos):
-            PhotoViewer(self.window(), self.state.project.photos[index].path, origin)
+        if not 0 <= index < len(self.state.project.photos):
+            return
+        photo = self.state.project.photos[index]
+        # The side preview stands in while the full photo is read.
+        stand_in = self.preview.pixmap() if index == self.table.currentRow() else None
+        viewer = PhotoViewer(self.window(), photo.path, origin, stand_in)
+        viewer.set_note("" if photo.quality in ("", "OK") else photo.quality)
+        viewer.step.connect(lambda by: self._step_viewer(viewer, by))
+
+    def _step_viewer(self, viewer: PhotoViewer, by: int) -> None:
+        """Move to the next or previous row that is showing."""
+        row = self.table.currentRow() + by
+        while 0 <= row < self.table.rowCount() and self.table.isRowHidden(row):
+            row += by
+        if not 0 <= row < self.table.rowCount():
+            return
+        self.table.selectRow(row)
+        self.table.scrollToItem(self.table.item(row, 0))
+        photo = self.state.project.photos[row]
+        viewer.show_photo(photo.path, self._row_area(row),
+                          "" if photo.quality in ("", "OK") else photo.quality)
+
+    def check_quality(self) -> None:
+        photos = self.state.project.photos
+        if not photos:
+            QMessageBox.information(self, "Check Quality", "Add photos first.")
+            return
+
+        def work(progress):
+            def one(p):
+                try:
+                    return quality.measure(p.path)
+                except (OSError, ValueError):
+                    return None
+
+            found = []
+            with ThreadPoolExecutor(min(6, os.cpu_count() or 1)) as pool:
+                for i, m in enumerate(pool.map(one, photos)):
+                    progress(i / len(photos), f"Checking {photos[i].name}")
+                    found.append(m)
+            return found
+
+        measures = run_task(self, "Checking photo quality", work)
+        if measures is None:
+            return
+        # Each photo is compared with those taken just before and after it.
+        order = sorted(range(len(photos)), key=lambda i: (photos[i].timestamp, photos[i].name))
+        for i, label in zip(order, quality.judge([measures[i] for i in order])):
+            photos[i].quality = label
+        self.state.touch(self.state.photos_changed)
+        flagged = sum(p.quality not in ("", "OK") for p in photos)
+        unread = sum(m is None for m in measures)
+        message = (f"{flagged} of {len(photos)} photos flagged. Open them to decide; "
+                   "nothing has been turned off." if flagged else
+                   f"No soft or badly exposed photos found among {len(photos) - unread}.")
+        if unread:
+            message += f"\n\n{unread} couldn't be read."
+        QMessageBox.information(self, "Check Quality", message)
+
+    def relink(self) -> None:
+        project = self.state.project
+        lost = photos_mod.missing(project.photos)
+        if not lost:
+            QMessageBox.information(self, "Relink Photos", "All photos are where they should be.")
+            return
+        folder = QFileDialog.getExistingDirectory(
+            self, f"Folder now holding the {len(lost)} missing photos")
+        if not folder:
+            return
+        found, left = photos_mod.relink(project.photos, project.points, folder)
+        if found:
+            self.state.touch(self.state.photos_changed)
+        QMessageBox.information(
+            self, "Relink Photos",
+            f"Relinked {found} photos." + (f" {left} are still missing." if left else ""))
 
     # Where the full view grows from, in window coordinates.
 
@@ -301,6 +406,13 @@ class PhotosPage(QWidget):
         if not rows:
             return
         photos = self.state.project.photos
+        Button = QMessageBox.StandardButton
+        if QMessageBox.question(
+                self, "Remove Photos",
+                f"Remove {len(rows)} photo{'s' if len(rows) > 1 else ''} from the project? "
+                "The files on disk are not deleted.",
+                Button.Yes | Button.Cancel, Button.Cancel) != Button.Yes:
+            return
         gone = {photos[r].path for r in rows}
         self.state.project.photos = [p for i, p in enumerate(photos) if i not in rows]
         for point in self.state.project.points:

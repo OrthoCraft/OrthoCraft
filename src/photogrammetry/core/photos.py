@@ -84,3 +84,32 @@ def _apply_dji_xmp(photo: Photo, path: Path) -> None:
     if std_lon and std_lat and std_h:
         photo.acc_h = max(std_lon, std_lat)
         photo.acc_v = std_h
+
+
+def missing(photos) -> list:
+    return [p for p in photos if not Path(p.path).is_file()]
+
+
+def relink(photos, points, folder: str | Path) -> tuple[int, int]:
+    """Point missing photos at files of the same name under `folder`.
+
+    Returns (found, still missing). A name found in several places is only
+    taken from the one whose parent folder matches the old one.
+    """
+    lost = missing(photos)
+    wanted = {Path(p.path).name.lower() for p in lost}
+    there: dict[str, list[Path]] = {}
+    for path in Path(folder).rglob("*"):
+        if path.name.lower() in wanted and path.is_file():
+            there.setdefault(path.name.lower(), []).append(path.resolve())
+    moved = {}
+    for photo in lost:
+        old = Path(photo.path)
+        found = there.get(old.name.lower(), [])
+        if len(found) > 1:
+            found = [f for f in found if f.parent.name.lower() == old.parent.name.lower()]
+        if len(found) == 1:
+            moved[photo.path] = photo.path = str(found[0])
+    for point in points:
+        point.marks = {moved.get(k, k): v for k, v in point.marks.items()}
+    return len(moved), len(lost) - len(moved)

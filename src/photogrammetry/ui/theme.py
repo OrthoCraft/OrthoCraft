@@ -56,6 +56,8 @@ QPushButton[chip="true"]:hover {{ background: {TINT}; }}
 QPushButton[chip="true"]:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
 
 QPushButton[chip="true"]:disabled {{ background: {SOFT}; color: #9db0a2; }}
+QPushButton#danger {{ background: #fbe0da; border-color: #f1c1b7; color: #8c3024; }}
+QPushButton#danger:hover {{ background: #f7cec5; }}
 QPushButton#next {{ background: #2f7fe0; border: 1px solid #2f7fe0; color: #ffffff;
                    font-weight: 600; padding: 6px 22px; }}
 QPushButton#next:hover {{ background: #256cc4; }}

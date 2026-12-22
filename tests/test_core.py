@@ -2,9 +2,12 @@ import csv
 
 import ezdxf
 import numpy as np
+from pathlib import Path
 import pytest
+from PIL import Image, ImageFilter
 
 from photogrammetry.core import (crs, dxf, gcp, geotags, model3d, photos, report, report_html,
+                                 quality,
                                  sample)
 from photogrammetry.core.project import (CameraResult, CoordinateSystem, Feature, GroundPoint, Photo,
                                          PointResult, Project)
@@ -182,3 +185,26 @@ def test_geotag_files(tmp_path):
     geotags.write(tmp_path / "out.csv", shots)
     tags, problems = geotags.read(tmp_path / "out.csv", shots)
     assert not problems and tags[shots[0].path].lat == 19.5
+
+
+def test_quality_flags_a_blurred_photo_among_sharp_ones(tmp_path):
+    rng = np.random.default_rng(1)
+    sharp = Image.fromarray(rng.integers(40, 200, (1024, 1024), np.uint8))
+    paths = []
+    for i in range(5):
+        image = sharp.filter(ImageFilter.GaussianBlur(3)) if i == 2 else sharp
+        paths.append(tmp_path / f"{i}.png")
+        image.save(paths[-1])
+    assert quality.judge([quality.measure(p) for p in paths]) == ["OK", "OK", "Soft", "OK", "OK"]
+    Image.new("L", (600, 600), 255).save(paths[0])
+    assert "Bright" in quality.judge([quality.measure(paths[0])])[0]
+
+
+def test_relink_finds_moved_photos(tmp_path):
+    (tmp_path / "new" / "flight").mkdir(parents=True)
+    (tmp_path / "new" / "flight" / "a.jpg").write_bytes(b"x")
+    shots = [Photo(str(tmp_path / "old" / "flight" / "a.jpg")),
+             Photo(str(tmp_path / "old" / "flight" / "b.jpg"))]
+    point = GroundPoint("1", 0, 0, 0, marks={shots[0].path: [1, 2]})
+    assert photos.relink(shots, [point], tmp_path / "new") == (1, 1)
+    assert Path(shots[0].path).is_file() and point.marks == {shots[0].path: [1, 2]}
