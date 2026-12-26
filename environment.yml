@@ -1,5 +1,5 @@
 # Create with:  conda env create -p .conda -f environment.yml
-# Pipeline packages (PyTorch, pycolmap, gsplat) get added when that work starts.
+# PyTorch and gsplat get added when that work starts.
 channels:
   - conda-forge
   - nodefaults
@@ -17,3 +17,7 @@ dependencies:
   - ezdxf
   - pillow
   - pytest
+  - pip
+  - pip:
+      - pycolmap==4.2.1
+      - onnxruntime

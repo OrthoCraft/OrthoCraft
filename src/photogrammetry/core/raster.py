@@ -30,6 +30,9 @@ class Raster:
     @property
     def epsg(self) -> int | None:
         srs = self._ds.GetSpatialRef()
+        if srs and srs.IsCompound():
+            srs = srs.Clone()
+            srs.StripVertical()
         code = srs.GetAuthorityCode(None) if srs else None
         return int(code) if code else None
 

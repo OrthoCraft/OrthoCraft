@@ -417,6 +417,8 @@ class PhotosPage(QWidget):
         self.state.project.photos = [p for i, p in enumerate(photos) if i not in rows]
         for point in self.state.project.points:
             point.marks = {k: v for k, v in point.marks.items() if k not in gone}
+            point.auto = [k for k in point.auto if k not in gone]
+            point.compare = {k: v for k, v in point.compare.items() if k not in gone}
         self.table.clearSelection()
         self.map.highlight_photo = None
         self.state.touch(self.state.photos_changed)

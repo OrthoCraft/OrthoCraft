@@ -7,61 +7,200 @@ from pathlib import Path
 import numpy as np
 import pyvista as pv
 import vtk
-from PySide6.QtCore import QEvent, QPointF, Qt
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLabel, QSpinBox, QVBoxLayout, QWidget
+from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel, QSlider, QSpinBox,
+                               QVBoxLayout, QWidget)
 from pyvistaqt import QtInteractor
+from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
-from photogrammetry.core import model3d
-from photogrammetry.core.project import KIND_POINT, KIND_POLYGON
+from photogrammetry.core import linework as geometry, model3d, pointlod
+from photogrammetry.core.project import KIND_POINT, ROLE_OFF
+from photogrammetry.pipeline import automark
 
 from . import theme
+from .camera_controls import Controls, screen_lines
+from .point_card import PointCard
+from .point_markers import PointMarkers
+from .snapping import line_snap
 from .state import TOOL_SELECT, AppState
-from .widgets import Card, ChipRow, button, muted
+from .widgets import Card, ChipRow, button, chip, muted
 from .workers import run_task
 
-SOURCES = (("Point cloud", "point_cloud"), ("Mesh", "mesh"))
-CLICK_SLOP = 4
+SOURCES = (("Dense Cloud", "dense"), ("Mesh", "mesh"), ("Sparse Cloud", "point_cloud"),
+           ("Confidence", "confidence_cloud"))
+MARK = "#22e05a"
+CARD_WIDTH = 420
+MARKED_TABS = ("point_cloud", "dense")  # where control and check points are drawn
+
+
+_loaded_model: list = [None, None]  # (path and time, Model): both 3D views use one copy
+
+
+def _load(path: str, progress) -> model3d.Model:
+    stamp = (path, Path(path).stat().st_mtime)
+    if _loaded_model[0] != stamp:
+        _loaded_model[:] = None, None  # let the old one go before reading the new
+        _loaded_model[:] = stamp, model3d.load(path, progress)
+    return _loaded_model[1]
+
+
+def _budget(detail: int, moving: bool) -> tuple[float, float]:
+    """(most points to draw, most points per screen pixel) for a Level of Detail."""
+    if detail >= 100 and not moving:
+        return float("inf"), float("inf")
+    budget, per_pixel = 1e6 * 100 ** (detail / 100), 0.25 * 40 ** (detail / 100)
+    return (min(budget, 8e6), per_pixel / 2) if moving else (budget, per_pixel)
 
 
 class View3D(QWidget):
-    def __init__(self, state: AppState):
+    line_menu = Signal(str, int, object)  # as MapView's
+
+    def __init__(self, state: AppState, source: str | None = None):
         super().__init__()
         self.state = state
         self.model: model3d.Model | None = None
         self._loaded = ""
-        self._press: QPointF | None = None
-        self._actor = None
+        self._actors: list = []  # per tile, one actor for each level; or the mesh
+        self._shown = None  # levels drawn of each tile
+        self._drawn = None  # the file the camera was last set up on
+        self._spacing = self._sizes = None  # of each tile: point spacing and drawn size
+        self._drawn = 0
+        self._view_stamp = None
+        self._sample = None
         self._overlays: list = []
+        self._top = None  # renderer for linework, made when first needed
+        self._depths: tuple = (None, None)  # (view, depth of the whole window) for hovering
+        self._hover: QPointF | None = None
+        self._snap: tuple | None = None
+        self._snap_actors: list = []
+        self._info_at: np.ndarray | None = None  # the clicked point, in world coordinates
+        self._info_actors: list = []
+        self.card: PointCard | None = None  # made when a point is first clicked
+        self.card_open = False
+        self._fixed = source is not None
+        self.dock = None
+        self._picked_tab = False  # by the user, since the project opened
 
-        box = QVBoxLayout(self)
+        box = QHBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 0)
         card = Card()
         box.addWidget(card)
         bar = QHBoxLayout()
         self.source = ChipRow(SOURCES)
+        self.source.setCurrentIndex(self.source.findData(source or "point_cloud"))
         self.source.currentIndexChanged.connect(lambda _: self.reload())
+        self.source.picked.connect(lambda _: setattr(self, "_picked_tab", True))
         bar.addWidget(self.source)
         bar.addStretch(1)
         self.info = muted()
         self.info.setWordWrap(False)
         bar.addWidget(self.info)
-        bar.addWidget(QLabel("Point size"))
+        # The controls drop to their own row when the window is too narrow for one.
+        self.tools = QWidget()
+        self.first_row, self.second_row = bar, QHBoxLayout()
+        self.second_row.addStretch(1)
+        bar = QHBoxLayout(self.tools)
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.addWidget(QLabel("Level of Detail"))
+        self.detail = QSlider(Qt.Orientation.Horizontal)
+        self.detail.setRange(0, 100)
+        self.detail.setValue(state.detail)
+        self.detail.setFixedWidth(130)
+        self.detail.setToolTip("Left: fewer points, fastest. Far right: every point, all the "
+                               "time.\nElevations for linework always use the whole dense cloud.")
+        self.detail.valueChanged.connect(self._set_detail)
+        bar.addWidget(self.detail)
+        self.edl = chip("EDL")
+        self.edl.setAutoExclusive(False)
+        self.edl.setChecked(True)
+        self.edl.setToolTip("Eye-Dome Lighting: shades edges and steps so shapes stand out.")
+        self.edl.toggled.connect(lambda _: self._shade())
+        bar.addWidget(self.edl)
+        self.smooth = chip("Smooth Color")
+        self.smooth.setAutoExclusive(False)
+        self.smooth.setChecked(True)
+        self.smooth.setToolTip("Evens out speckle so manholes, valve boxes and paint stand out.\n"
+                               "Off: each point's own colour.")
+        self.smooth.toggled.connect(lambda _: self._recolor())
+        bar.addWidget(self.smooth)
+        bar.addWidget(QLabel("Point Size"))
         self.size = QSpinBox(minimum=1, maximum=10, value=3)
+        self.size.setToolTip("Smallest size. Points grow as you zoom in, to close the gaps.")
         self.size.valueChanged.connect(self._resize_points)
         bar.addWidget(self.size)
-        bar.addWidget(button("Open file…", self._open))
-        bar.addWidget(button("Top view", self._top))
-        bar.addWidget(button("Fit", self._fit))
-        card.body.addLayout(bar)
+        self.linework_slot = QHBoxLayout()
+        bar.addLayout(self.linework_slot)
+        bar.addWidget(button("Open File…", self._open))
+        for title, name in (("Top", "top"), ("Front", "front"), ("Side", "side"), ("Fit", "fit")):
+            bar.addWidget(button(title, lambda _=False, n=name: self.controls.view(n)))
+        for b in self.tools.findChildren(QWidget):
+            if hasattr(b, "setCheckable"):
+                b.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # Space belongs to drawing
+        self.first_row.addWidget(self.tools)
+        card.body.addLayout(self.first_row)
+        card.body.addLayout(self.second_row)
+        self.row = box  # where the Linework panel goes
+        self._wrapped = False
 
         self.plotter = QtInteractor(self)
         self.plotter.set_background(theme.VIEWPORT)
+        self.controls = Controls(
+            self.plotter, points=self._grabbable, surface=self._under_cursor,
+            clicked=self._clicked,
+            key=self._key_press, may_center=lambda: not self.state.drawing,
+            double_clicked=self.state.finish)
+        self.controls.frame = self._frame
+        self._shade()
         self.plotter.interactor.installEventFilter(self)
+        self._hover_timer = QTimer(self, singleShot=True, interval=40)
+        self._hover_timer.timeout.connect(self._show_snap)
+        self.plotter.renderer.AddObserver("StartEvent", lambda *_: self._update_detail())
+        self.plotter.renderer.AddObserver("StartEvent", lambda *_: self._place_info())
         card.body.addWidget(self.plotter.interactor, 1)
+        self.markers = PointMarkers(self.plotter, every_line=False)
+        self._escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close_card)
+        self._escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+        self._escape.setEnabled(False)
+        state.points_changed.connect(self._draw_points)
 
         state.features_changed.connect(self._draw_linework)
         state.products_changed.connect(self._stale)
-        state.project_replaced.connect(self._stale)
+        state.project_replaced.connect(self._new_project)
+
+    def _new_project(self):
+        self._picked_tab = False
+        if self.card_open:
+            self.card.pending = None
+            self.close_card()
+        self._stale()
+
+    def _has(self, key: str) -> bool:
+        path = getattr(self.state.project.products, key)
+        return bool(path) and Path(path).exists()
+
+    def _choose_tab(self) -> None:
+        """Grey the tabs with nothing made, and open on the Dense Cloud if there is one."""
+        for i, (_, key) in enumerate(SOURCES):
+            self.source.set_empty(i, not self._has(key))
+        if self._fixed or self._picked_tab:
+            return
+        key = "dense" if self._has("dense") else "point_cloud"
+        self.source.blockSignals(True)
+        self.source.setCurrentIndex(self.source.findData(key))
+        self.source.blockSignals(False)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._wrap)
+
+    def _wrap(self) -> None:
+        panel = self.row.itemAt(self.row.count() - 1).widget() if self.row.count() > 1 else None
+        room = self.width() - (panel.width() if panel and panel.isVisible() else 0) - 60
+        wrap = (self.source.sizeHint().width() + self.tools.sizeHint().width() + 160) > room
+        if wrap != self._wrapped:
+            self._wrapped = wrap
+            (self.second_row if wrap else self.first_row).addWidget(self.tools)
 
     # Model ---------------------------------------------------------------
 
@@ -69,6 +208,7 @@ class View3D(QWidget):
         return getattr(self.state.project.products, self.source.currentData())
 
     def _stale(self):
+        self._choose_tab()
         if self.isVisible():
             self.reload()
         else:
@@ -76,37 +216,218 @@ class View3D(QWidget):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self.detail.setValue(self.state.detail)
+        if self.dock is not None:
+            self.dock.apply()
+        self._choose_tab()
         if self._loaded != self._path():
             self.reload()
+        else:
+            self._draw_points()
+            self._draw_linework()
 
     def reload(self) -> None:
         path = self._path()
         self._loaded = path
+        # The same file written again (fine detail, noise filter): stay where the user was.
+        stay = self.plotter.camera_position if self.model and path == self._drawn else None
+        self._remove_model()
         self.plotter.clear()
-        self.model, self._actor, self._overlays = None, None, []
+        self._snap_actors, self._snap, self._depths = [], None, (None, None)
+        self._info_actors, self._info_at = [], None
+        self.markers.forget()
+        if self._top is not None:
+            self._top.RemoveAllViewProps()
+        self._overlays = []
         if not path or not Path(path).exists():
             what = self.source.currentText().lower()
             self.info.setText("")
             self.plotter.add_text(f"No {what} yet. Process the photos or open a file.",
                                   position="upper_left", font_size=10, color=theme.MUTED)
-            self.plotter.render()
+            self._shade()
             return
-        model = run_task(self, f"Loading {Path(path).name}", lambda _p: model3d.load(path))
+        model = run_task(self, f"Loading {Path(path).name}", lambda p: _load(path, p))
         if model is None:
             return
         self.model = model
-        kwargs = {"rgb": True, "scalars": model.rgb} if model.rgb else {"color": "#b8b8b8"}
-        if not model.is_mesh:
-            kwargs |= {"style": "points", "point_size": self.size.value(), "lighting": False}
+        if model.tiles is None:
+            kwargs = {"rgb": True, "scalars": model.rgb} if model.rgb else {"color": "#b8b8b8"}
+            kwargs["lighting"] = not model.rgb
+            self._actors = [[self.plotter.add_mesh(model.data, reset_camera=False, **kwargs)]]
+            self.info.setText(f"{model.total_points:,} vertices")
         else:
-            kwargs |= {"lighting": not model.rgb}
-        self._actor = self.plotter.add_mesh(model.data, reset_camera=False, **kwargs)
-        kind = "vertices" if model.is_mesh else "points"
-        shown = model.data.n_points
-        self.info.setText(f"{model.total_points:,} {kind}" if shown == model.total_points
-                          else f"Showing {shown:,} of {model.total_points:,} {kind}")
+            self._add_tiles()
+        self._draw_points()
+        self._shade()
         self._draw_linework()
-        self._fit()
+        self.controls.view("fit")
+        self._drawn = path
+        if stay is not None:
+            self.plotter.camera_position = stay
+
+    # Control and check points ------------------------------------------------
+
+    def _draw_points(self) -> None:
+        if self.model is None or not self.isVisible():
+            return
+        tab, project = self.source.currentData(), self.state.project
+        entries, poses = [], []
+        if tab in MARKED_TABS:
+            cams = automark.cameras(project)
+            shift = (np.array(project.results.model["origin"]) - self.model.origin if cams
+                     else None)
+            if tab == "point_cloud":  # the sparse cloud also shows the cameras
+                poses = [(R, C + shift) for R, C, _ in cams.values()]
+            for p in project.points:
+                if p.role == ROLE_OFF:
+                    continue
+                seen = ([cams[k][1] + shift for k in p.marks if k in cams]
+                        if tab == "point_cloud" else [])
+                entries.append((p.name, p.role, np.array([p.e, p.n, p.z]) - self.model.origin,
+                                seen))
+        if self.card_open:
+            self.markers.selected = self.card.name
+        self.markers.set_cameras(poses)
+        self.markers.set_points(entries)
+        self.markers.apply()
+
+    def open_point(self, name: str) -> None:
+        if self.card is None:
+            self.card = PointCard(self.state)
+            self.card.setFixedWidth(CARD_WIDTH)
+            self.card.closed.connect(self._card_closed)
+            self.card.hide()
+        if not self.card.show_point(name):
+            return
+        self._show_info(None)
+        if not self.card_open:
+            self.card_open = True
+            if self.dock is not None:
+                self.dock.apply()  # the Linework panel makes way
+            self.row.addWidget(self.card)
+            self.card.show()
+            self._escape.setEnabled(True)
+            self._wrap()
+        self.markers.select(name)
+
+    def close_card(self) -> bool:
+        """False when an unsaved mark keeps it open."""
+        return not self.card_open or self.card.request_close()
+
+    def _card_closed(self) -> None:
+        self.card_open = False
+        self.card.hide()
+        self.row.removeWidget(self.card)
+        self._escape.setEnabled(False)
+        self.markers.select(None)
+        if self.dock is not None:
+            self.dock.apply()
+        self._wrap()
+
+    def _remove_model(self) -> None:
+        for levels in self._actors:
+            for actor in levels:
+                self.plotter.renderer.RemoveActor(actor)
+        self.model, self._actors, self._shown, self._sample = None, [], None, None
+        self._spacing = self._sizes = None
+        self._view_stamp = None
+
+    def _add_tiles(self) -> None:
+        """One actor for each level of each tile. Only what is visible reaches the card."""
+        model = self.model
+        xyz = np.asarray(model.data.points)
+        rgb = None
+        if model.rgb:
+            smooth = self.smooth.isChecked() and model3d.SMOOTH in model.data.point_data
+            rgb = np.asarray(model.data.point_data[model3d.SMOOTH if smooth else model.rgb])
+        self._sample = xyz[:: max(1, len(xyz) // 200_000)].copy()
+        for i in range(len(model.tiles)):
+            first, levels = int(model.tiles.start[i]), []
+            for end in model.tiles.ends(i):
+                data = vtk.vtkPolyData()
+                points = vtk.vtkPoints()
+                points.SetData(numpy_to_vtk(xyz[first:end], deep=False))
+                data.SetPoints(points)
+                # With no splat size, this mapper draws plain points and needs no cells.
+                mapper = vtk.vtkPointGaussianMapper()
+                mapper.SetScaleFactor(0.0)
+                mapper.EmissiveOff()
+                if rgb is not None:
+                    data.GetPointData().SetScalars(numpy_to_vtk(rgb[first:end], deep=False))
+                    mapper.SetColorModeToDirectScalars()
+                else:
+                    mapper.ScalarVisibilityOff()
+                mapper.SetInputData(data)
+                mapper.StaticOn()
+                actor = vtk.vtkActor()
+                actor.SetMapper(mapper)
+                actor.GetProperty().SetPointSize(self.size.value())
+                actor.GetProperty().SetLighting(False)
+                if rgb is None:
+                    actor.GetProperty().SetColor(0.72, 0.72, 0.72)
+                actor.SetVisibility(not levels)
+                self.plotter.renderer.AddActor(actor)
+                levels.append(actor)
+                first = end
+            self._actors.append(levels)
+        self._shown = np.ones(len(model.tiles), int)
+        self._spacing = pointlod.spacings(xyz, model.tiles)
+        self._sizes = np.full(len(model.tiles), self.size.value())
+
+    def _recolor(self) -> None:
+        """Swap between smoothed and measured colours, keeping the view."""
+        model = self.model
+        if model is None or model.tiles is None or not model.rgb:
+            return
+        self._remove_model()
+        self.model = model
+        self._add_tiles()
+        self.plotter.render()
+
+    # Level of detail -------------------------------------------------------
+
+    def _set_detail(self, value: int) -> None:
+        self.state.detail = value
+        self.plotter.render()
+
+    def _update_detail(self) -> None:
+        """Before each frame: show as much of each tile as its size on screen calls for."""
+        if self.model is None or self.model.tiles is None or self._shown is None:
+            return
+        renderer = self.plotter.renderer
+        camera = renderer.GetActiveCamera()
+        width, height = renderer.GetSize()
+        moving = self.controls.busy
+        stamp = (camera.GetPosition(), camera.GetFocalPoint(), camera.GetViewUp(),
+                 camera.GetViewAngle(), width, height, self.state.detail, moving)
+        if stamp == self._view_stamp or not height:
+            return
+        self._view_stamp = stamp
+        forward = np.array(camera.GetDirectionOfProjection())
+        right = np.cross(forward, np.array(camera.GetViewUp()))
+        right /= max(np.linalg.norm(right), 1e-12)
+        budget, per_pixel = _budget(self.state.detail, moving)
+        tiles = self.model.tiles
+        focal = height / 2 / np.tan(np.radians(camera.GetViewAngle()) / 2)
+        if budget == float("inf"):  # every point, wherever it is
+            levels = np.full(len(tiles), len(pointlod.LEVELS))
+        else:
+            levels = pointlod.choose(tiles, camera.GetPosition(), right, np.cross(right, forward),
+                                     forward, focal, width, height, budget, per_pixel)
+        for i in np.flatnonzero(levels != self._shown):
+            for k, actor in enumerate(self._actors[i]):
+                actor.SetVisibility(bool(k < levels[i]))
+        self._shown = levels
+        sizes = pointlod.point_sizes(tiles, self._spacing, camera.GetPosition(), focal,
+                                     self.size.value())
+        for i in np.flatnonzero(sizes != self._sizes):
+            for actor in self._actors[i]:
+                actor.GetProperty().SetPointSize(int(sizes[i]))
+        self._sizes = sizes
+        self._drawn = sum(tiles.ends(i)[n - 1] - int(tiles.start[i]) for i, n in enumerate(levels))
+        total = self.model.total_points
+        self.info.setText(f"{total:,} points" if self._drawn == total
+                          else f"{total:,} points, drawing {self._drawn / 1e6:.1f}M")
 
     def _open(self):
         key = self.source.currentData()
@@ -118,17 +439,36 @@ class View3D(QWidget):
             setattr(self.state.project.products, key, path)
             self.state.touch(self.state.products_changed)
 
-    def _fit(self):
-        self.plotter.view_isometric()
-        self.plotter.reset_camera()
+    def _frame(self) -> tuple | None:
+        """The sparse cloud has a few stray points far off: frame the site and cameras."""
+        if (self.source.currentData() != "point_cloud" or self.model is None
+                or self._sample is None):
+            return None
+        low, high = np.percentile(self._sample, (0.5, 99.5), axis=0)
+        cameras = [C for _, C in self.markers.poses]
+        if cameras:
+            low, high = np.min([low, *cameras], axis=0), np.max([high, *cameras], axis=0)
+        return tuple(float(v) for pair in zip(low, high) for v in pair)
 
-    def _top(self):
-        self.plotter.view_xy()
-        self.plotter.reset_camera()
+    def _shade(self):
+        # Eye-dome lighting swallows thin lines, so the sparse cloud goes without it.
+        lines = self.source.currentData() == "point_cloud"
+        self.edl.setEnabled(not lines)
+        # (and it would outline the text shown when there is no model)
+        if self.edl.isChecked() and not lines and self.model is not None:
+            self.plotter.enable_eye_dome_lighting()
+        else:
+            self.plotter.disable_eye_dome_lighting()
+        self.plotter.render()
 
     def _resize_points(self, value):
-        if self._actor is not None and not self.model.is_mesh:
-            self._actor.prop.point_size = value
+        if self.model is not None and not self.model.is_mesh:
+            for levels in self._actors:
+                for actor in levels:
+                    actor.GetProperty().SetPointSize(value)
+            if self._sizes is not None:
+                self._sizes[:] = value
+                self._view_stamp = None  # work out the sizes again
             self.plotter.render()
 
     # Linework ------------------------------------------------------------
@@ -144,73 +484,353 @@ class View3D(QWidget):
         return (np.array(out, float) - self.model.origin).astype(np.float32)
 
     def _draw_linework(self):
-        if self.model is None:
+        if self.model is None or not self.isVisible():
             return
+        top = self._top_layer()
         for actor in self._overlays:
-            self.plotter.remove_actor(actor, render=False)
+            top.RemoveActor(actor)
         self._overlays = []
         project = self.state.project
-        items = []
+        tol = geometry.TOLERANCE[project.crs.unit] * 3
+
+        def add(mesh, color, **style):
+            actor = pv.Actor(mapper=pv.DataSetMapper(mesh))
+            actor.prop.color, actor.prop.lighting = color, False
+            for name, value in style.items():
+                setattr(actor.prop, name, value)
+            actor.SetPickable(False)
+            top.AddActor(actor)
+            self._overlays.append(actor)
+
+        def dots(points, color, size):
+            add(pv.PolyData(points), color, point_size=size, render_points_as_spheres=True)
+
+        def line(vertices, color, width):
+            pts = self._local(vertices)
+            if len(pts) > 1:
+                add(pv.lines_from_points(pts), color, line_width=width,
+                    render_lines_as_tubes=True)
+
         for i, f in enumerate(project.features):
             layer = project.layer(f.layer)
-            if layer and layer.visible:
-                selected = i == self.state.selected
-                items.append((f.kind, f.vertices, "#ffffff" if selected else layer.color,
-                              6 if selected else 3))
+            if not layer or not layer.visible:
+                continue
+            selected = i in self.state.selection
+            if f.kind == KIND_POINT:
+                dots(self._local(f.vertices), layer.color, 16 if selected else 11)
+                continue
+            line(self._flat_nan(geometry.tessellate(f, tol)[0]), layer.color, 6 if selected else 3)
+            if selected and len(self.state.selection) == 1:
+                dots(self._local(f.vertices), layer.color, 11)
+                if self.state.vertex is not None and self.state.vertex < len(f.vertices):
+                    dots(self._local([f.vertices[self.state.vertex]]), "#ffffff", 18)
         if self.state.draft:
             layer = project.layer(self.state.active_layer)
-            items.append(("draft", self.state.draft, layer.color if layer else "#ffffff", 3))
-        for kind, vertices, color, width in items:
-            pts = self._local(vertices)
-            options = {"color": color, "lighting": False, "reset_camera": False,
-                       "pickable": False, "render": False}
-            if kind == KIND_POINT or len(pts) == 1:
-                actor = self.plotter.add_mesh(pv.PolyData(pts), point_size=width * 4,
-                                              render_points_as_spheres=True, **options)
-            else:
-                line = pv.lines_from_points(pts, close=kind == KIND_POLYGON)
-                actor = self.plotter.add_mesh(line, line_width=width,
-                                              render_lines_as_tubes=True, **options)
-            self._overlays.append(actor)
+            color = layer.color if layer else "#ffffff"
+            line(self._flat_nan(geometry.tessellate(self.state.draft_feature(), tol)[0]), color, 3)
+            mid = self.state.pending_mid
+            dots(self._local(self.state.draft + ([mid] if mid else [])), color, 11)
         self.plotter.render()
+
+    def _top_layer(self):
+        """A layer drawn over the cloud, so the points a line lies on don't break it up."""
+        if self._top is None:
+            window = self.plotter.render_window
+            self._top = vtk.vtkRenderer()
+            self._top.SetLayer(window.GetNumberOfLayers())
+            self._top.InteractiveOff()
+            window.SetNumberOfLayers(window.GetNumberOfLayers() + 1)
+            window.AddRenderer(self._top)
+        self._top.SetViewport(self.plotter.renderer.GetViewport())
+        self._top.SetActiveCamera(self.plotter.renderer.GetActiveCamera())
+        return self._top
+
+    @staticmethod
+    def _flat_nan(points) -> list:
+        return [[e, n, None if np.isnan(z) else z] for e, n, z in points]
 
     # Picking -------------------------------------------------------------
 
-    def _surface_point(self, pos: QPointF) -> np.ndarray | None:
-        """World position under the cursor, read from the depth buffer."""
+    def _depth_point(self, pos: QPointF, exact: bool = False) -> np.ndarray | None:
+        """What is drawn at or near the cursor, from the depth buffer.
+
+        exact takes the pixel closest to the cursor, for clicks. Otherwise the thing
+        nearest the eye within a few pixels wins, which is what a drag should hold.
+        """
         widget = self.plotter.interactor
         ratio = widget.devicePixelRatioF()
-        x, y = pos.x() * ratio, (widget.height() - pos.y()) * ratio - 1
-        for actor in self._overlays:  # linework must not be picked as surface
-            actor.SetVisibility(False)
+        x, y = int(pos.x() * ratio), int((widget.height() - pos.y()) * ratio - 1)
+        renderer, window = self.plotter.renderer, self.plotter.render_window
+        if self._top is not None:  # linework must not be picked as surface
+            self._top.DrawOff()
+        self.markers.solid(False)  # nor the camera lines
+        window.SwapBuffersOff()
         self.plotter.render()
+        width, height = window.GetSize()
+        found = None
+        for reach in (round(5 * ratio), round(45 * ratio)):
+            x0, y0 = max(x - reach, 0), max(y - reach, 0)
+            x1, y1 = min(x + reach, width - 1), min(y + reach, height - 1)
+            if x1 < x0 or y1 < y0:
+                break
+            values = vtk.vtkFloatArray()
+            window.GetZbufferData(x0, y0, x1, y1, values)
+            depth = vtk_to_numpy(values).reshape(y1 - y0 + 1, x1 - x0 + 1)
+            rows, cols = np.nonzero(depth < 1.0)
+            if len(rows):
+                if not exact and reach <= round(5 * ratio):
+                    best = np.argmin(depth[rows, cols])
+                else:  # a gap: the closest on screen
+                    best = np.argmin((cols + x0 - x) ** 2 + (rows + y0 - y) ** 2)
+                renderer.SetDisplayPoint(float(cols[best] + x0), float(rows[best] + y0),
+                                         float(depth[rows[best], cols[best]]))
+                renderer.DisplayToWorld()
+                at = np.array(renderer.GetWorldPoint())
+                found = at[:3] / at[3]
+                break
+        window.SwapBuffersOn()
+        self.markers.solid(True)
+        if self._top is not None:
+            self._top.DrawOn()
+        self.plotter.render()
+        return found
+
+    # Snapping --------------------------------------------------------------
+
+    def eventFilter(self, obj, event):
+        kind = event.type()
+        if (kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
+                and event.key() == Qt.Key.Key_Escape and self._info_at is not None):
+            self._show_info(None)
+        if kind == QEvent.Type.MouseMove and not event.buttons():
+            self._hover = event.position()
+            if self.state.drawing and not self._hover_timer.isActive():
+                self._hover_timer.start()
+        elif kind in (QEvent.Type.Leave, QEvent.Type.Wheel, QEvent.Type.MouseButtonPress):
+            self._hover_timer.stop()
+            if self._snap_actors:
+                self._snap = None
+                self._mark_snap()
+        return False
+
+    def _project(self, world: np.ndarray) -> np.ndarray:
+        """Screen rows (x, y in widget pixels, divisor) of world rows, nan height as ground."""
         renderer = self.plotter.renderer
-        picker = vtk.vtkWorldPointPicker()
-        picker.Pick(x, y, 0, renderer)
-        depth = renderer.GetZ(int(x), int(y))
-        for actor in self._overlays:
-            actor.SetVisibility(True)
+        widget = self.plotter.interactor
+        width, height = self.plotter.render_window.GetSize()
+        matrix = renderer.GetActiveCamera().GetCompositeProjectionTransformMatrix(
+            renderer.GetTiledAspectRatio(), -1, 1)
+        m = np.array([[matrix.GetElement(i, j) for j in range(4)] for i in range(4)])
+        ground = self.model.origin[2] + self.model.data.center[2]
+        at = np.c_[world, np.ones(len(world))]
+        at[:, 2] = np.where(np.isnan(at[:, 2]), ground, at[:, 2])
+        at[:, :3] -= self.model.origin
+        clip = at @ m.T
+        w = np.maximum(clip[:, 3], 1e-9)
+        ratio = widget.devicePixelRatioF()
+        x = (clip[:, 0] / w + 1) / 2 * width / ratio
+        y = widget.height() - (clip[:, 1] / w + 1) / 2 * height / ratio
+        return np.c_[x, y, w]
+
+    def _line_snap(self, pos: QPointF, skip: int | None = None):
+        return line_snap(self.state, (pos.x(), pos.y()), self._project, skip)
+
+    def _whole_depth(self) -> np.ndarray:
+        """Depth of everything but the linework, read once for each view."""
+        camera, window = self.plotter.renderer.GetActiveCamera(), self.plotter.render_window
+        stamp = (camera.GetPosition(), camera.GetFocalPoint(), camera.GetViewUp(),
+                 camera.GetViewAngle(), tuple(window.GetSize()), self.state.detail)
+        if stamp != self._depths[0]:
+            if self._top is not None:
+                self._top.DrawOff()
+            self.markers.solid(False)
+            window.SwapBuffersOff()  # the frame without lines is never shown
+            self.plotter.render()
+            width, height = window.GetSize()
+            values = vtk.vtkFloatArray()
+            window.GetZbufferData(0, 0, width - 1, height - 1, values)
+            window.SwapBuffersOn()
+            self.markers.solid(True)
+            if self._top is not None:
+                self._top.DrawOn()
+            self._depths = stamp, vtk_to_numpy(values).reshape(height, width).copy()
+        return self._depths[1]
+
+    def _hover_point(self, pos: QPointF) -> np.ndarray | None:
+        depth = self._whole_depth()
+        widget = self.plotter.interactor
+        ratio = widget.devicePixelRatioF()
+        x, y = int(pos.x() * ratio), int((widget.height() - pos.y()) * ratio - 1)
+        for reach in (round(5 * ratio), round(45 * ratio)):
+            x0, y0 = max(x - reach, 0), max(y - reach, 0)
+            part = depth[y0:y + reach + 1, x0:x + reach + 1]
+            rows, cols = np.nonzero(part < 1.0)
+            if len(rows):
+                best = np.argmin((cols + x0 - x) ** 2 + (rows + y0 - y) ** 2)
+                renderer = self.plotter.renderer
+                renderer.SetDisplayPoint(float(cols[best] + x0), float(rows[best] + y0),
+                                         float(part[rows[best], cols[best]]))
+                renderer.DisplayToWorld()
+                at = np.array(renderer.GetWorldPoint())
+                local = at[:3] / at[3]
+                if not self.model.is_mesh:
+                    local = self._nearest(local)
+                return local + self.model.origin
+        return None
+
+    def _show_snap(self) -> None:
+        self._snap = None
+        if (self.model is not None and self._hover is not None and self.state.drawing
+                and not self.controls.busy):
+            found = self._line_snap(self._hover)
+            if found:
+                self._snap = ("end" if found[0] == "start" else found[0]), found[1]
+            else:
+                world = self._hover_point(self._hover)
+                if world is not None:
+                    self._snap = "cloud", [float(v) for v in world]
+        self._mark_snap()
+
+    def _mark_snap(self) -> None:
+        renderer = self.plotter.renderer
+        for actor in self._snap_actors:
+            renderer.RemoveViewProp(actor)
+        self._snap_actors = []
+        if self._snap is not None and self.model is not None:
+            kind, world = self._snap
+            x, y, _ = self._project(np.array([[np.nan if v is None else v for v in world]]))[0]
+            ratio = self.plotter.interactor.devicePixelRatioF()
+            at = x * ratio, (self.plotter.interactor.height() - y) * ratio
+            cells = [[(a * ratio, -b * ratio) for a, b in cell] for cell in geometry.marker(kind)]
+            for color, width in (("#000000", 5), (MARK, 2.5)):
+                actor = screen_lines(cells, color, width * ratio)
+                actor.SetPosition(*at)
+                self._snap_actors.append(actor)
+            text = geometry.SNAP_NAMES[kind]
+            if kind == "cloud":
+                text += f" El. {world[2]:,.2f}"
+            label = vtk.vtkTextActor()
+            label.SetInput(f" {text} ")
+            style = label.GetTextProperty()
+            style.SetFontSize(round(14 * ratio))
+            style.SetBold(True)
+            style.SetColor(1, 1, 1)
+            style.SetBackgroundColor(0.05, 0.11, 0.08)
+            style.SetBackgroundOpacity(0.9)
+            label.SetPosition(at[0] + 14 * ratio, at[1] - 26 * ratio)
+            self._snap_actors.append(label)
+            for actor in self._snap_actors:
+                renderer.AddViewProp(actor)
         self.plotter.render()
-        if depth >= 1.0:
+
+    # Coordinates of a click ------------------------------------------------
+
+    def _show_info(self, world) -> None:
+        """Label a clicked point with its northing, easting and elevation."""
+        renderer = self.plotter.renderer
+        for actor in self._info_actors:
+            renderer.RemoveViewProp(actor)
+        self._info_actors, self._info_at = [], None
+        if world is not None and self.model is not None:
+            e, n, z = (None if v is None else float(v) for v in world)
+            d = self.state.project.crs.decimals
+            text = "\n".join(f" {name}: {'-' if v is None else format(v, f',.{d}f')} "
+                             for name, v in (("N", n), ("E", e), ("Z", z)))
+            self._info_at = np.array([e, n, np.nan if z is None else z])
+            ratio = self.plotter.interactor.devicePixelRatioF()
+            cells = [[(a * ratio, b * ratio) for a, b in cell]
+                     for cell in ([(-7, 0), (7, 0)], [(0, -7), (0, 7)])]
+            for color, width in (("#000000", 5), ("#ffffff", 2)):
+                self._info_actors.append(screen_lines(cells, color, width * ratio))
+            label = vtk.vtkTextActor()
+            label.SetInput(text)
+            style = label.GetTextProperty()
+            style.SetFontSize(round(15 * ratio))
+            style.SetBold(True)
+            style.SetColor(1, 1, 1)
+            style.SetBackgroundColor(0.05, 0.11, 0.08)
+            style.SetBackgroundOpacity(0.9)
+            style.SetLineSpacing(1.2)
+            self._info_actors.append(label)
+            for actor in self._info_actors:
+                renderer.AddViewProp(actor)
+            self._place_info()
+        self.plotter.render()
+
+    def _place_info(self) -> None:
+        """Keep the label on its point as the view moves."""
+        if self._info_at is None or self.model is None:
+            return
+        x, y, _ = self._project(self._info_at[None])[0]
+        ratio = self.plotter.interactor.devicePixelRatioF()
+        at = x * ratio, (self.plotter.interactor.height() - y) * ratio
+        *cross, label = self._info_actors
+        for actor in cross:
+            actor.SetPosition(*at)
+        label.SetPosition(at[0] + 12 * ratio, at[1] + 10 * ratio)
+
+    def _surface_point(self, pos: QPointF) -> np.ndarray | None:
+        """World position under the cursor; on a cloud, a measured point."""
+        local = self._depth_point(pos, exact=True)
+        if local is None:
             return None
-        local = np.array(picker.GetPickPosition())
-        if not self.model.is_mesh:  # snap to a measured point
-            local = np.array(self.model.data.points[self.model.data.find_closest_point(local)],
-                             float)
+        if not self.model.is_mesh:
+            local = self._nearest(local)
         return local + self.model.origin
 
-    def _feature_at(self, world: np.ndarray) -> int | None:
-        camera = self.plotter.camera
-        tolerance = 0.012 * np.linalg.norm(np.subtract(camera.position, camera.focal_point))
-        target = world - self.model.origin
-        best, found = tolerance, None
+    def _height_source(self) -> str:
+        """What a click here reads its elevation from: a key of core.linework.SOURCES."""
+        if self.model is None:
+            return ""
+        if self.model.is_mesh:
+            return "surface"
+        return "cloud" if self._loaded == self.state.project.products.dense else "sparse"
+
+    def _nearest(self, at: np.ndarray) -> np.ndarray:
+        """The loaded point closest to a place, searching only the tiles around it."""
+        tiles, xyz = self.model.tiles, np.asarray(self.model.data.points)
+        apart = np.linalg.norm(np.maximum(np.maximum(tiles.low - at, at - tiles.high), 0), axis=1)
+        best, found = np.inf, at
+        for i in np.argsort(apart):
+            if apart[i] >= best:
+                break
+            part = xyz[tiles.start[i]:tiles.start[i + 1]]
+            d = ((part - at.astype(np.float32)) ** 2).sum(axis=1)
+            k = int(d.argmin())
+            if np.sqrt(d[k]) < best:
+                best, found = float(np.sqrt(d[k])), np.array(part[k], float)
+        return found
+
+    def _screen(self, vertices) -> np.ndarray:
+        """Widget positions (logical pixels) of world vertices."""
+        renderer = self.plotter.renderer
+        ratio = self.plotter.interactor.devicePixelRatioF()
+        height = self.plotter.interactor.height()
+        out = []
+        for at in self._local(vertices):
+            renderer.SetWorldPoint(float(at[0]), float(at[1]), float(at[2]), 1.0)
+            renderer.WorldToDisplay()
+            x, y, _ = renderer.GetDisplayPoint()
+            out.append((x / ratio, height - y / ratio))
+        return np.array(out)
+
+    def _vertex_at(self, pos: QPointF) -> int | None:
+        i = self.state.selected
+        if i is None or i >= len(self.state.project.features):
+            return None
+        at = self._screen(self.state.project.features[i].vertices)
+        apart = np.hypot(at[:, 0] - pos.x(), at[:, 1] - pos.y())
+        return int(apart.argmin()) if apart.min() <= 10 else None
+
+    def _feature_at(self, pos: QPointF) -> int | None:
+        best, found = 9.0, None
+        target = np.array([pos.x(), pos.y()])
         for i, f in enumerate(self.state.project.features):
             layer = self.state.project.layer(f.layer)
             if not layer or not layer.visible:
                 continue
-            pts = self._local(f.vertices)
-            if f.kind == KIND_POLYGON:
-                pts = np.vstack([pts, pts[:1]])
+            tol = geometry.TOLERANCE[self.state.project.crs.unit] * 10
+            pts = self._screen(self._flat_nan(geometry.tessellate(f, tol)[0]))
             for a, b in zip(pts, pts[1:] if len(pts) > 1 else pts):
                 ab = b - a
                 t = np.clip(np.dot(target - a, ab) / max(np.dot(ab, ab), 1e-12), 0, 1)
@@ -219,39 +839,89 @@ class View3D(QWidget):
                     best, found = d, i
         return found
 
-    def eventFilter(self, obj, event):
-        kind = event.type()
-        if kind == QEvent.Type.KeyPress:
-            actions = {Qt.Key.Key_Return: self.state.finish, Qt.Key.Key_Enter: self.state.finish,
-                       Qt.Key.Key_Escape: self.state.cancel,
-                       Qt.Key.Key_Backspace: self.state.undo_vertex,
-                       Qt.Key.Key_Delete: self.state.delete_selected}
-            if event.key() in actions:
-                actions[event.key()]()
-                return True
-        elif kind == QEvent.Type.MouseButtonPress:
-            self._press = event.position()
-        elif kind == QEvent.Type.MouseButtonRelease and self._press is not None:
-            moved = (event.position() - self._press).manhattanLength()
-            self._press = None
-            # Let VTK finish its own rotate/zoom first; only plain clicks draw.
-            if moved <= CLICK_SLOP and self.model is not None:
-                if event.button() == Qt.MouseButton.RightButton:
-                    self.state.finish()
-                elif event.button() == Qt.MouseButton.LeftButton:
-                    self._click(event.position())
+    def _grabbable(self):
+        return self._sample  # only used where nothing is drawn near the cursor
+
+    def _under_cursor(self, pos: QPointF) -> np.ndarray | None:
+        if self.model is None:
+            return None
+        return self._depth_point(pos)
+
+    def _key_press(self, event) -> bool:
+        actions = {Qt.Key.Key_Return: self.state.finish, Qt.Key.Key_Enter: self.state.finish,
+                   Qt.Key.Key_Space: self.state.finish,
+                   Qt.Key.Key_Escape: self.state.cancel,
+                   Qt.Key.Key_Backspace: self.state.undo_vertex}
+        if event.key() in actions:
+            actions[event.key()]()
+            return True
         return False
 
-    def _click(self, pos: QPointF):
-        if not (self.state.drawing or self.state.tool == TOOL_SELECT):
+    def _clicked(self, pos: QPointF, button, modifiers=None) -> None:
+        if self.model is None:
             return
-        world = self._surface_point(pos)
-        if world is None:
-            return
-        if self.state.drawing:
-            self.state.add_vertex(*(float(v) for v in world))
+        if button == Qt.MouseButton.RightButton:
+            line = self._feature_at(pos) if self.state.tool == TOOL_SELECT else None
+            if line is not None and line in self.state.selection:
+                self.line_menu.emit("lines", line, self.plotter.interactor.mapToGlobal(pos.toPoint()))
+            else:
+                self.state.finish()
+        elif button == Qt.MouseButton.LeftButton:
+            move = bool(QApplication.keyboardModifiers() & Qt.KeyboardModifier.ControlModifier)
+            self._click(pos, move)
+
+    def _place_vertex(self, pos: QPointF) -> list | None:
+        """Add a point to the line being drawn; returns where it went."""
+        snap = self._line_snap(pos)
+        if snap and snap[0] == "start":
+            self.state.close_draft()
+            return None
+        if snap and snap[1][2] is not None:  # the line's own place, so they meet
+            at, source = snap[1], "line"
         else:
-            self.state.select(self._feature_at(world))
+            source = self._height_source()
+            world = self._surface_point(pos)
+            if world is None:
+                self.state.message.emit("Nothing to click there.")
+                return None
+            at = [*snap[1][:2], float(world[2])] if snap else [float(v) for v in world]
+        self.state.add_vertex(*at, source)
+        return at
+
+    def _click(self, pos: QPointF, move: bool = False):
+        name = None if self.state.drawing or move else self.markers.at(pos)
+        if name:
+            self.open_point(name)
+        elif self.state.drawing:
+            placed = self._place_vertex(pos)
+            self._show_info(placed)
+        elif self.state.tool == TOOL_SELECT:
+            if move and self.state.vertex is not None:  # Ctrl+click moves the picked point
+                snap = self._line_snap(pos, skip=self.state.selected)
+                if snap and snap[1][2] is not None:
+                    world, source = snap[1], "line"
+                else:
+                    world, source = self._surface_point(pos), self._height_source()
+                f = self.state.current()
+                if world is not None and f is not None:
+                    def place(k=self.state.vertex):
+                        geometry.set_vertex(f, k, [float(v) for v in world], source)
+                    self.state.edit(place)
+                return
+            vertex = self._vertex_at(pos) if len(self.state.selection) == 1 else None
+            if move:  # Ctrl+click adds to the selection
+                line = self._feature_at(pos)
+                if line is not None:
+                    self.state.toggle(line)
+            elif vertex is not None:
+                self.state.select(self.state.selected, vertex)
+                self._show_info(self.state.project.features[self.state.selected].vertices[vertex])
+            else:
+                line = self._feature_at(pos)
+                self.state.select(line)
+                self._show_info(None if line is not None else self._surface_point(pos))
+        else:  # no tool, such as with the Linework panel hidden
+            self._show_info(self._surface_point(pos))
 
     def shutdown(self):
         self.plotter.close()

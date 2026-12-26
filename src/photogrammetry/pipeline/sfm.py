@@ -1,0 +1,351 @@
+"""Finds how the photos fit together, using COLMAP.
+
+Runs as its own program (python -m photogrammetry.pipeline.sfm job.json) so it
+can be stopped, and so a failure in it can't take the app down. It writes
+model.npz: cameras and tie points in an arbitrary frame.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+
+BATCH = 8
+
+
+def say(fraction: float, message: str) -> None:
+    print(f"@@ {fraction:.4f} {message}", flush=True)
+
+
+say_overall = say
+
+
+def gpu_colmap() -> Path | None:
+    """The CUDA build of COLMAP, if it has been put in the tools folder."""
+    named = os.environ.get("PHOTOGRAMMETRY_COLMAP")
+    if named is not None:
+        return Path(named) if Path(named).is_file() else None
+    tools = Path(__file__).resolve().parents[3] / "tools"
+    found = sorted(tools.glob("colmap-*/bin/colmap.exe"))
+    return found[-1] if found else None
+
+
+def run_colmap(program: Path, arguments: list, step) -> None:
+    """Run one COLMAP command, passing each "[i/N]" it prints to step(i, N)."""
+    process = subprocess.Popen([str(program), *map(str, arguments)], stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                               errors="replace",
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    for line in process.stdout:
+        sys.stderr.write(line)  # kept in the log
+        counted = re.search(r"\[(\d+)/(\d+)\]", line)
+        if counted:
+            step(int(counted[1]), int(counted[2]))
+    if process.wait():
+        raise RuntimeError(f"COLMAP stopped with code {process.returncode}")
+
+
+def extraction_settings(job) -> tuple[int, int]:
+    """(longest side to search, first octave). Doubling is done by SIFT itself."""
+    size, upscale = job["feature_size"], job["upscale"]
+    return (size // 2, -1) if upscale else (size, 0)
+
+
+def find_features_gpu(program, job, work, database) -> None:
+    images, size = job["images"], extraction_settings(job)
+    before = 0
+    for group, lens in enumerate(job["lenses"]):
+        names = [x["name"] for x in images if x["group"] == group]
+        if not names:
+            continue
+        listing = work / "images.txt"
+        listing.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
+
+        def step(i, _, before=before):
+            done = before + i
+            say(0.35 * done / len(images),
+                f"Finding features on the GPU: {done} of {len(images)} photos")
+
+        run_colmap(program, [
+            "feature_extractor", "--database_path", database, "--image_path", job["root"],
+            "--image_list_path", listing, "--ImageReader.single_camera", 1,
+            "--ImageReader.camera_model", "OPENCV",
+            "--ImageReader.camera_params", ",".join(f"{v:.6f}" for v in lens),
+            "--FeatureExtraction.max_image_size", size[0],
+            "--SiftExtraction.first_octave", size[1],
+            "--SiftExtraction.max_num_features", job["keypoints"]], step)
+        before += len(names)
+
+
+def find_features_cpu(pycolmap, job, database) -> None:
+    images = job["images"]
+    extraction = pycolmap.FeatureExtractionOptions()
+    extraction.max_image_size, extraction.sift.first_octave = extraction_settings(job)
+    extraction.sift.max_num_features = job["keypoints"]
+    # Each thread holds a whole image in memory, roughly 80 bytes a pixel.
+    megapixels = (job["feature_size"] ** 2 * 0.67) / 1e6
+    extraction.num_threads = int(max(1, min(8, 14000 // (80 * megapixels))))
+    done = 0
+    say(0.0, f"Finding features: 0 of {len(images)} photos")
+    for group, lens in enumerate(job["lenses"]):
+        names = [x["name"] for x in images if x["group"] == group]
+        reader = pycolmap.ImageReaderOptions()
+        reader.camera_model = "OPENCV"
+        reader.camera_params = ",".join(f"{v:.6f}" for v in lens)
+        for start in range(0, len(names), BATCH):
+            batch = names[start:start + BATCH]
+            pycolmap.extract_features(database, job["root"], batch, pycolmap.CameraMode.SINGLE,
+                                      reader, extraction, pycolmap.Device.cpu)
+            if start == 0:  # later batches join the same camera
+                with pycolmap.Database.open(database) as db:
+                    reader.existing_camera_id = db.read_image_with_name(batch[0]).camera_id
+            done += len(batch)
+            say(0.35 * done / len(images), f"Finding features: {done} of {len(images)} photos")
+
+
+def match_pairs(pycolmap, program, job, work, database, pairs, progress) -> None:
+    """Compare the given pairs, a few hundred at a time. progress(done) follows along."""
+    size = 500 if program else 100
+    for start in range(0, len(pairs), size):
+        listing = work / "pairs.txt"
+        listing.write_text("".join(f"{a} {b}\n" for a, b in pairs[start:start + size]),
+                           encoding="utf-8")
+        if program:
+            run_colmap(program, [
+                "matches_importer", "--database_path", database, "--match_list_path", listing,
+                "--match_type", "pairs",
+                "--FeatureMatching.guided_matching", int(job["verified"]),
+                "--FeatureMatching.max_num_matches", min(32768, 2 * job["keypoints"])],
+                lambda i, n: None)
+        else:
+            matching = pycolmap.FeatureMatchingOptions()
+            matching.guided_matching = job["verified"]
+            matching.max_num_matches = max(32768, job["keypoints"])
+            pairing = pycolmap.ImportedPairingOptions()
+            pairing.match_list_path = listing
+            pycolmap.match_image_pairs(database, matching, pairing, device=pycolmap.Device.cpu)
+        progress(min(start + size, len(pairs)))
+
+
+def main(job_file: str) -> None:
+    import pycolmap
+
+    job = json.loads(Path(job_file).read_text(encoding="utf-8"))
+    work = Path(job_file).parent
+    database, sparse = work / "database.db", work / "sparse"
+    if job.get("mode") == "rematch":
+        match_again(pycolmap, job, work, database)
+        return
+    shutil.rmtree(work / "sparse_rematch", ignore_errors=True)
+    database.unlink(missing_ok=True)
+    shutil.rmtree(sparse, ignore_errors=True)
+    sparse.mkdir(parents=True)
+    root, images, pairs = job["root"], job["images"], job["pairs"]
+
+    program = gpu_colmap()
+    if program:
+        try:
+            say(0.0, "Starting the GPU")
+            find_features_gpu(program, job, work, database)
+            match_pairs(pycolmap, program, job, work, database, pairs, lambda done: say(
+                0.35 + 0.35 * done / len(pairs),
+                f"Matching photos on the GPU: {done} of {len(pairs)} pairs"))
+        except (OSError, RuntimeError) as error:  # fall back to the processor
+            print(f"GPU matching failed, using the processor: {error}", file=sys.stderr)
+            database.unlink(missing_ok=True)
+            program = None
+    if not program:
+        find_features_cpu(pycolmap, job, database)
+        match_pairs(pycolmap, None, job, work, database, pairs, lambda done: say(
+            0.35 + 0.35 * done / len(pairs), f"Matching photos: {done} of {len(pairs)} pairs"))
+
+    if job.get("positions"):
+        write_positions(pycolmap, database, job["positions"])
+    best = place(pycolmap, job, database, root, sparse)
+    best = rematch(pycolmap, program, job, work, database, root, best)
+
+    say(0.99, "Saving the alignment")
+    save(best, work / "model.npz", images)
+
+
+def write_positions(pycolmap, database, positions: dict) -> None:
+    """Give the placement each photo's GPS position, in place of any read from the files."""
+    with pycolmap.Database.open(database) as db:
+        db.clear_pose_priors()
+        for image in db.read_all_images():
+            if image.name in positions:
+                prior = pycolmap.PosePrior()
+                prior.corr_data_id = image.data_id
+                prior.position = np.array(positions[image.name])
+                prior.position_covariance = np.diag([0.5, 0.5, 0.75]) ** 2
+                prior.coordinate_system = pycolmap.PosePriorCoordinateSystem.CARTESIAN
+                db.write_pose_prior(prior)
+
+
+def place(pycolmap, job, database, root, sparse, say=say):
+    """Work out where the photos were taken from."""
+    images = job["images"]
+    models = {}
+    if job["method"] != "alternative":
+        say(0.70, "Placing the photos (this step has no counter)")
+        models = pycolmap.global_mapping(database, root, sparse)
+    best = max(models.values(), key=lambda m: m.num_reg_images(), default=None)
+    if best is None or best.num_reg_images() < 0.8 * len(images):
+        say(0.72, "Placing the photos one at a time")
+        placed = [0]
+
+        def another():
+            placed[0] += 1
+            say(0.72 + 0.27 * min(placed[0] / len(images), 1),
+                f"Placing photos: {placed[0]} of {len(images)}")
+
+        options = pycolmap.IncrementalPipelineOptions()
+        if job.get("positions"):  # Alternative: keep each photo near where GPS says it was
+            options.use_prior_position = True
+            options.use_robust_loss_on_prior_position = True
+        more = pycolmap.incremental_mapping(database, root, sparse, options,
+                                            next_image_callback=another)
+        other = max(more.values(), key=lambda m: m.num_reg_images(), default=None)
+        if other is not None and (best is None or other.num_reg_images() > best.num_reg_images()):
+            best = other
+    if best is None or best.num_reg_images() < 3:
+        raise RuntimeError("The photos could not be tied together. Check that they overlap.")
+    return best
+
+
+def saved_models(pycolmap, work: Path, job):
+    """The placed cameras of the last calibration or re-match."""
+    best = None
+    for folder in ("sparse", "sparse_again", "sparse_rematch"):
+        for found in (work / folder).glob("**/images.bin"):
+            model = pycolmap.Reconstruction(found.parent)
+            score = (model.num_reg_images(), found.stat().st_mtime)
+            if best is None or score > best[0]:
+                best = score, model
+    if best is None:
+        raise RuntimeError("The last calibration's cameras are gone. Run Calibration again.")
+    return best[1]
+
+
+def match_again(pycolmap, job, work: Path, database: Path) -> None:
+    """Compare more pairs from where the cameras are now known to be, and keep the cameras."""
+    say(0.0, "Reading the calibrated cameras")
+    model = saved_models(pycolmap, work, job)
+    pairs = sorted(set(extra_pairs(model, job)) | {tuple(sorted(p)) for p in job["more_pairs"]})
+    program = gpu_colmap()
+    # Comparing with the geometry as a guide finds matches the first pass missed.
+    job = dict(job, verified=True)
+
+    def report(done):
+        say(0.05 + 0.6 * done / max(len(pairs), 1), f"Re-matching photos: {done} of {len(pairs)} pairs")
+
+    if pairs:
+        try:
+            match_pairs(pycolmap, program, job, work, database, pairs, report)
+        except (OSError, RuntimeError) as error:
+            if not program:
+                raise
+            print(f"GPU matching failed, using the processor: {error}", file=sys.stderr)
+            match_pairs(pycolmap, None, job, work, database, pairs, report)
+    say(0.68, "Placing the new tie points")
+    out = work / "sparse_rematch.new"
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir()
+    again = pycolmap.triangulate_points(model, database, job["root"], out, clear_points=True)
+    say(0.97, "Saving the alignment")
+    save(again, work / "model.new.npz", job["images"])
+    again.write(out)
+    shutil.rmtree(work / "sparse_rematch", ignore_errors=True)
+    out.replace(work / "sparse_rematch")
+    (work / "model.new.npz").replace(work / "model.npz")
+
+
+def extra_pairs(model, job) -> list[tuple[str, str]]:
+    """Pairs worth comparing now that most photos are placed."""
+    names = [x["name"] for x in job["images"]]
+    done = {frozenset(p) for p in job["pairs"]}
+    placed, centres = [], []
+    for i in model.reg_image_ids():
+        image = model.image(i)
+        pose = image.cam_from_world()
+        placed.append(image.name)
+        centres.append(-pose.rotation.matrix().T @ pose.translation)
+    wanted = set()
+    centres = np.array(centres)
+    for name, centre in zip(placed, centres):
+        for j in np.argsort(np.linalg.norm(centres - centre, axis=1))[1:41]:
+            wanted.add(frozenset((name, placed[j])))
+    # A photo that found no place is compared with the ones taken around it.
+    for k, name in enumerate(names):
+        if name not in placed:
+            wanted |= {frozenset((name, other)) for other in names[max(k - 15, 0):k + 16]
+                       if other != name}
+    return sorted(tuple(sorted(p)) for p in wanted - done)
+
+
+def rematch(pycolmap, program, job, work, database, root, best):
+    choice = job.get("rematch", False)
+    if choice == "auto":  # only worth the time when something was left out
+        choice = best.num_reg_images() < len(job["images"])
+    pairs = extra_pairs(best, job) if choice else []
+    if not pairs:
+        return best
+    match_pairs(pycolmap, program, job, work, database, pairs, lambda done: say(
+        0.93 + 0.02 * done / len(pairs), f"Rematching: {done} of {len(pairs)} pairs"))
+    sparse = work / "sparse_again"
+    shutil.rmtree(sparse, ignore_errors=True)
+    sparse.mkdir()
+    say(0.96, "Placing the photos again")
+    again = place(pycolmap, job, database, root, sparse,
+                  lambda _, message: say_overall(0.96, message))
+    score = lambda m: (m.num_reg_images(), m.num_points3D())
+    return again if score(again) > score(best) else best
+
+
+def save(model, path: Path, images: list[dict]) -> None:
+    by_name = {x["name"]: x for x in images}
+    registered = [model.image(i) for i in model.reg_image_ids()]
+    index = {image.image_id: i for i, image in enumerate(registered)}
+    R, C, group, names = [], [], [], []
+    lenses: dict[int, np.ndarray] = {}
+    for image in registered:
+        pose = image.cam_from_world()
+        rotation = pose.rotation.matrix()
+        R.append(rotation)
+        C.append(-rotation.T @ pose.translation)
+        g = by_name[image.name]["group"]
+        group.append(g)
+        names.append(image.name)
+        lenses[g] = np.array(model.camera(image.camera_id).params)
+
+    X, colour, obs_cam, obs_point, obs_xy = [], [], [], [], []
+    keypoints = {image.image_id: [p.xy for p in image.points2D] for image in registered}
+    for point in model.points3D.values():
+        seen = [(index[e.image_id], keypoints[e.image_id][e.point2D_idx])
+                for e in point.track.elements if e.image_id in index]
+        if len(seen) < 2:
+            continue
+        for cam, xy in seen:
+            obs_cam.append(cam)
+            obs_point.append(len(X))
+            obs_xy.append(xy)
+        X.append(point.xyz)
+        colour.append(point.color)
+
+    used = sorted(lenses)
+    np.savez_compressed(
+        path, names=np.array(names), R=np.array(R), C=np.array(C),
+        group=np.array([used.index(g) for g in group]), lens=np.array([lenses[g] for g in used]),
+        X=np.array(X), colour=np.array(colour, np.uint8), obs_cam=np.array(obs_cam),
+        obs_point=np.array(obs_point), obs_xy=np.array(obs_xy))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

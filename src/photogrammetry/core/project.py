@@ -35,6 +35,7 @@ class CoordinateSystem:
     name: str = "Local (arbitrary)"
     unit: str = "us-ft"
     vertical: str = "Local / arbitrary"
+    geoid: str = ""  # "GEOID12B": photo heights are converted from ellipsoid to geoid heights
 
     @property
     def is_local(self) -> bool:
@@ -61,8 +62,11 @@ class Photo:
     focal_mm: float | None = None
     acc_h: float | None = None  # metres, only when the file records RTK accuracy
     acc_v: float | None = None
+    rtk_flag: int | None = None  # DJI: 50 fixed, 34 float, 16 none; None if not recorded
     enabled: bool = True
     quality: str = ""  # flags from the blur and exposure check; empty if not run
+    rel_alt: float | None = None  # metres above take-off
+    focal_35: float | None = None  # 35 mm equivalent focal length
 
     @property
     def name(self) -> str:
@@ -84,6 +88,26 @@ class GroundPoint:
     acc_v: float = 0.05
     description: str = ""
     marks: dict[str, list[float]] = field(default_factory=dict)  # photo path -> [px, py]
+    auto: list[str] = field(default_factory=list)  # marked photos found by auto-mark
+    # Auto-mark's spot on photos marked by hand. Only shown, never used in any calculation.
+    compare: dict[str, list[float]] = field(default_factory=dict)
+
+    def set_mark(self, path: str, value: list[float] | None) -> None:
+        """A mark made by hand, or with None, cleared."""
+        if path in self.auto:  # now yours, or gone
+            self.auto.remove(path)
+            if value:
+                self.compare[path] = self.marks[path]
+        if value:
+            self.marks[path] = value
+        else:
+            self.marks.pop(path, None)
+            self.compare.pop(path, None)
+
+    def clear_auto(self) -> None:
+        for path in self.auto:
+            self.marks.pop(path, None)
+        self.auto, self.compare = [], {}
 
 
 @dataclass
@@ -91,6 +115,9 @@ class Layer:
     name: str
     color: str
     visible: bool = True
+    locked: bool = False  # no new lines or edits
+    elevations: bool = True  # False: exported flat
+    export: bool = True
 
 
 @dataclass
@@ -98,6 +125,10 @@ class Feature:
     layer: str
     kind: str
     vertices: list[list[float | None]]  # [e, n, z]; z is None when unknown
+    segments: list = field(default_factory=list)  # see core.linework; empty: all straight
+    typed: list[int] = field(default_factory=list)  # vertices whose elevation was typed in
+    sources: list[str] = field(default_factory=list)  # where each elevation came from: see
+    # core.linework.SOURCES. Empty in projects from before it was recorded.
 
 
 @dataclass
@@ -111,6 +142,8 @@ class CameraResult:
     sigma_opk: list[float] | None = None
     acc_h: float | None = None  # stated accuracy of the initial position, project units
     acc_v: float | None = None
+    rotation: list[float] | None = None  # world to camera, row by row
+    lens: int = 0
 
 
 @dataclass
@@ -118,6 +151,7 @@ class PointResult:
     computed: list[float]
     images: int = 0
     reprojection_px: float | None = None
+    marks: dict[str, float] = field(default_factory=dict)  # photo name: miss in pixels
 
 
 @dataclass
@@ -133,6 +167,13 @@ class Results:
     area: float | None = None  # square project units
     focal_initial_px: float | None = None
     focal_optimized_px: float | None = None
+    shift: list[float] | None = None  # GPS positions minus where control puts them
+    model: dict | None = None  # origin and lens, to project points into aligned photos
+    inputs: str = ""  # fingerprint of the control and marks used
+    options: dict = field(default_factory=dict)  # settings the result was made with
+    seconds: float | None = None  # how long the full run took
+    intersections: int = 0  # automatic intersection tie points
+    used: dict = field(default_factory=dict)  # points and marks the cameras were fitted to
 
 
 @dataclass
@@ -143,6 +184,10 @@ class Products:
     overlap: str = ""
     point_cloud: str = ""
     mesh: str = ""
+    confidence_cloud: str = ""  # tie points coloured by how reliable they are
+    sparse: str = ""  # every tie point, for the Sparse Point Cloud page
+    preview: str = ""  # low resolution orthomosaic, only for the quality report
+    dense: str = ""  # dense point cloud
 
 
 def default_layers() -> list[Layer]:
@@ -165,6 +210,7 @@ class Project:
     features: list[Feature] = field(default_factory=list)
     products: Products = field(default_factory=Products)
     results: Results = field(default_factory=Results)
+    settings: dict = field(default_factory=dict)  # processing options
 
     def layer(self, name: str) -> Layer | None:
         return next((x for x in self.layers if x.name == name), None)
@@ -199,6 +245,7 @@ class Project:
             features=[Feature(**f) for f in data["features"]],
             products=Products(**data["products"]),
             results=Results(**res),
+            settings=data.get("settings", {}),
         )
 
 
@@ -207,6 +254,8 @@ def _map_paths(data: dict, fn) -> None:
         photo["path"] = fn(photo["path"])
     for point in data["points"]:
         point["marks"] = {fn(k): v for k, v in point["marks"].items()}
+        point["auto"] = [fn(k) for k in point.get("auto", [])]
+        point["compare"] = {fn(k): v for k, v in point.get("compare", {}).items()}
     data["products"] = {k: fn(v) for k, v in data["products"].items()}
 
 

@@ -5,3 +5,6 @@ __pycache__/
 sample-site/
 *.pgproj.tmp
 testdata/
+tools/
+compare/
+src/photogrammetry/native/bin/

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .project import ROLE_CHECK, ROLE_CONTROL, Project
+from .project import ROLE_CHECK, ROLE_CONTROL, ROLE_OFF, Project
 
 PASS, WARN, FAIL, NONE = "pass", "warn", "fail", "none"
 
@@ -34,6 +34,37 @@ class PointRow:
     error: np.ndarray  # computed minus surveyed
     images: int
     reprojection_px: float | None
+
+
+def suspects(project: Project) -> list[str]:
+    """Photo clicks and survey points that disagree with the rest, worst first."""
+    found = []
+    results = project.results.points
+    misses = [m for r in results.values() for m in r.marks.values()]
+    if not misses:
+        return found
+    usual = float(np.median(misses))
+    for name, r in results.items():
+        if len(r.marks) >= 3:
+            photo, miss = max(r.marks.items(), key=lambda item: item[1])
+            if miss > max(4.0, 4 * usual):
+                found.append((miss / max(4.0, 4 * usual),
+                              f"Point {name}: the click on {photo} is {miss:.1f} px from the "
+                              f"others. Check that mark."))
+    used = [p for p in project.points if p.role != ROLE_OFF and p.name in results]
+    if len(used) >= 5 and project.results.gsd:
+        error = np.array([np.subtract(results[p.name].computed, (p.e, p.n, p.z)) for p in used])
+        away = error - np.median(error, axis=0)
+        for part, what in ((np.hypot(away[:, 0], away[:, 1]), "position"),
+                           (np.abs(away[:, 2]), "height")):
+            limit = max(4 * 1.48 * float(np.median(part)), 5 * project.results.gsd)
+            for p, value in zip(used, part):
+                if value > limit:
+                    found.append((value / limit,
+                                  f"Point {p.name}: its {what} is {value:.2f} {project.crs.unit} "
+                                  f"off what the other points agree on. Check the survey value "
+                                  f"and its marks."))
+    return [text for _, text in sorted(found, reverse=True)]
 
 
 def axis_stats(errors) -> AxisStats | None:
@@ -124,9 +155,18 @@ def quality_checks(project: Project) -> list[Check]:
         out.append(Check("Camera optimization",
                          PASS if change <= 0.05 else WARN if change <= 0.2 else FAIL,
                          f"{change:.2%} difference between initial and optimized focal length"))
+    if odd := suspects(project):
+        out.append(Check("Marks and survey points", WARN, " ".join(odd[:4])))
     control = point_rows(project, ROLE_CONTROL)
     s = axis_stats([x.error for x in control])
-    out.append(Check("Ground control", PASS if len(control) >= 3 else WARN,
+    status = PASS if len(control) >= 3 else WARN
+    if s and r.gsd:  # enough points is not enough: they must also fit
+        worst = max(horizontal_rms(s), float(s.rms[2]))
+        if worst > 6 * r.gsd:
+            status = FAIL
+        elif worst > 3 * r.gsd:
+            status = WARN
+    out.append(Check("Ground control", status,
                      f"{len(control)} control points"
                      + (f", RMSE {horizontal_rms(s):.3f} {unit} horizontal, "
                         f"{s.rms[2]:.3f} {unit} vertical" if s else "; at least 3 are needed")))

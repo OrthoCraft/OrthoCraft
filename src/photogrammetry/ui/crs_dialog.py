@@ -5,7 +5,7 @@ from __future__ import annotations
 from statistics import median
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QVBoxLayout, QWidget)
 
 from photogrammetry.core import crs
@@ -87,6 +87,12 @@ class CrsPicker(QWidget):
         self.vertical.setCurrentText("NAVD88" if current.is_local else current.vertical)
         row.addWidget(self.vertical, 1)
         datum.body.addLayout(row)
+        self.geoid = QCheckBox("Convert photo heights with GEOID12B (Hawaii)")
+        self.geoid.setChecked(current.geoid == crs.GEOID)
+        self.geoid.setToolTip("GPS heights are above the ellipsoid. This takes off the geoid, so "
+                              "they're close to level heights and the model doesn't lean with "
+                              "the geoid. Held control still sets the final height.")
+        datum.body.addWidget(self.geoid)
         box.addWidget(datum)
 
         if not current.is_local:
@@ -131,6 +137,7 @@ class CrsPicker(QWidget):
         for w in (self.kind, self.search, self.zones):
             w.setEnabled(known)
         self.vertical.setEnabled(self.mode() != LOCAL)
+        self.geoid.setEnabled(self.mode() != LOCAL)
         self._fill()
 
     def _fill(self) -> None:
@@ -185,7 +192,10 @@ class CrsPicker(QWidget):
         epsg = self._auto
         if self.mode() == KNOWN:
             epsg = self.zones.currentItem().data(Qt.ItemDataRole.UserRole)[0]
-        return crs.projected(epsg, self.vertical.currentText(), unit)
+        made = crs.projected(epsg, self.vertical.currentText(), unit)
+        if self.geoid.isChecked() and made.vertical != "Ellipsoid height":
+            made.geoid = crs.GEOID
+        return made
 
 
 class CrsDialog(QDialog):

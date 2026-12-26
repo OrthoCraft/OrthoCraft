@@ -9,25 +9,26 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF,
+from PySide6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF,
                            QTransform)
 from PySide6.QtWidgets import QWidget
 
-from photogrammetry.core import crs as crs_mod
-from photogrammetry.core.project import (KIND_POINT, KIND_POLYGON, ROLE_CHECK, ROLE_CONTROL,
-                                        UNITS)
+from photogrammetry.core import crs as crs_mod, linework as geometry
+from photogrammetry.core.project import KIND_POINT, ROLE_CHECK, ROLE_CONTROL, UNITS
 from photogrammetry.core.raster import Raster
 
 from . import theme
 from .basemap import ATTRIBUTION, MAX_ZOOM, TILE, Tiles, corner_of, tile_of
-from .state import TOOL_SELECT, AppState
+from .snapping import line_snap
+from .state import TOOL_ARC, TOOL_SELECT, AppState
 
 CONTROL_COLOR = QColor("#f47230")
 CHECK_COLOR = QColor("#00b894")
 OFF_COLOR = QColor("#9c9c9c")
 PHOTO_COLOR = QColor("#338ced")
 FLAG_COLOR = QColor("#f2695c")
+MARK = "#22e05a"
 CLICK_SLOP = 4  # px of movement before a press becomes a drag
 HIT_RADIUS = 8
 
@@ -43,6 +44,8 @@ class MapView(QWidget):
     photo_double_clicked = Signal(int)
     photos_boxed = Signal(list)
     point_clicked = Signal(str)
+    line_menu = Signal(str, int, object)  # "point" or "piece", its number, where on screen
+    outline_changed = Signal()  # the mosaic edit area was closed or cleared
 
     def __init__(self, state: AppState, *, linework: bool = True, photos: bool = False,
                  basemap: bool = False):
@@ -50,18 +53,31 @@ class MapView(QWidget):
         self.state = state
         self.linework, self.show_photos = linework, photos
         self.show_points = True
+        self.cameras_visible = True
+        self.dot_radius = 6.0
         self.highlight_photo: int | None = None
         self.highlight_point: str | None = None
         self.placeholder = "Nothing to show yet"
         self._raster: Raster | None = None
         self._overview = None  # (QImage, extent)
         self._detail = None
+        self._plain = {}  # the pixels as read, before any colour correction
+        self.tone = None  # callable(rgba, extent) -> rgba, for imagery
         self._center = [0.0, 0.0]
         self._scale = 1.0  # px per project unit
         self._press = self._last = None
         self._dragging = False
+        self._handle: tuple | None = None  # ("point" or "piece", number) being dragged
+        self._moved = False
+        self._doubled = False
         self._hover: QPointF | None = None
+        self._snap: tuple | None = None  # (kind, [e, n, z]) under the cursor
         self._fitted = False
+        self.outlining = False  # clicks draw the area of a mosaic edit
+        self._outline: list = []
+        self._closed = False
+        self._overlay = None  # (QImage, extent) of the edit being previewed
+        self._filled: list = []  # outlines of generated areas, shown while editing
         self._positions: list = []
         self._cs = state.project.crs  # system the view is drawn in
         self._tiles = Tiles(self) if basemap else None
@@ -82,11 +98,110 @@ class MapView(QWidget):
     # Content -------------------------------------------------------------
 
     def set_raster(self, raster: Raster | None) -> None:
-        self._raster, self._overview, self._detail = raster, None, None
+        self._raster, self._overview, self._detail, self._plain = raster, None, None, {}
         if raster is not None:
-            got = raster.read_rgba(2048)
-            self._overview = (to_qimage(got[0]), got[1]) if got else None
+            self._plain["overview"] = raster.read_rgba(2048)
+            self._overview = self._toned("overview")
         self.fit()
+
+    def release_raster(self) -> None:
+        """Let go of the file, keeping what is on screen."""
+        self._raster = None
+
+    def swap_raster(self, raster: Raster) -> None:
+        """Read the picture again without moving the view."""
+        self._raster = raster
+        self._plain = {"overview": raster.read_rgba(2048)}
+        self._overview, self._detail = self._toned("overview"), None
+        self._schedule_detail()
+        self.update()
+
+    # Mosaic edit area ----------------------------------------------------
+
+    def set_outlining(self, on: bool) -> None:
+        self.outlining = on
+        self._outline, self._closed, self._overlay = [], False, None
+        self.setCursor(Qt.CursorShape.CrossCursor if on else Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def set_filled(self, areas: list) -> None:
+        self._filled = areas
+        self.update()
+
+    def closed_outline(self) -> list | None:
+        return list(self._outline) if self._closed else None
+
+    def clear_outline(self) -> None:
+        self._outline, self._closed, self._overlay = [], False, None
+        self.outline_changed.emit()
+        self.update()
+
+    def set_overlay(self, picture) -> None:
+        """(rgba, extent) drawn over the mosaic, or None."""
+        self._overlay = None
+        if picture is not None:
+            rgba, extent = picture
+            if self.tone:
+                rgba = self.tone(rgba.copy(), extent)
+            self._overlay = to_qimage(np.ascontiguousarray(rgba)), extent
+        self.update()
+
+    def _outline_click(self, pos: QPointF) -> None:
+        if self._closed:  # a new area
+            self.clear_outline()
+        if len(self._outline) >= 3 and (self.to_screen(*self._outline[0])
+                                        - pos).manhattanLength() <= HIT_RADIUS * 1.5:
+            self._close_outline()
+            return
+        self._outline.append(self.to_world(pos))
+        self.update()
+
+    def _close_outline(self) -> None:
+        if not self._closed and len(self._outline) >= 3:
+            self._closed = True
+            self.update()
+            self.outline_changed.emit()
+
+    def _paint_outline(self, qp) -> None:
+        qp.setBrush(Qt.BrushStyle.NoBrush)
+        for area in self._filled:
+            shape = QPolygonF([self.to_screen(*p) for p in area])
+            for color, width in ((QColor(0, 0, 0, 170), 3.5), (QColor("#ff5fd2"), 1.6)):
+                qp.setPen(QPen(color, width))
+                qp.drawPolygon(shape)
+            _label(qp, shape.boundingRect().topLeft() + QPointF(2, -4), "generated")
+        points = [self.to_screen(*p) for p in self._outline]
+        if not points:
+            return
+        if not self._closed and self._hover is not None:
+            points.append(self._hover)
+        shape = QPolygonF(points)
+        qp.setBrush(Qt.BrushStyle.NoBrush)
+        for color, width, style in ((QColor(0, 0, 0, 190), 3.5, Qt.PenStyle.SolidLine),
+                                    (QColor("#ffd23f"), 1.8, Qt.PenStyle.DashLine)):
+            qp.setPen(QPen(color, width, style))
+            if self._closed:
+                qp.drawPolygon(shape)
+            else:
+                qp.drawPolyline(shape)
+        qp.setPen(QPen(QColor("black"), 1.2))
+        qp.setBrush(QColor("#ffd23f"))
+        for p in points[:len(self._outline)]:
+            qp.drawEllipse(p, 4, 4)
+
+    def _toned(self, key: str):
+        got = self._plain.get(key)
+        if not got:
+            return None
+        rgba, extent = got
+        if self.tone and not self._raster.is_elevation:
+            rgba = self.tone(rgba, extent)
+        return to_qimage(rgba), extent
+
+    def retone(self) -> None:
+        """Show the same pixels again after the colour correction changed."""
+        self._overview, self._detail = self._toned("overview"), self._toned("detail")
+        self.update()
 
     def refresh(self) -> None:
         cs = self.state.project.crs
@@ -161,8 +276,8 @@ class MapView(QWidget):
         if self._raster is None:
             return
         size = int(max(self.width(), self.height()) * self.devicePixelRatioF())
-        got = self._raster.read_rgba(min(size, 4096), self._visible_bounds())
-        self._detail = (to_qimage(got[0]), got[1]) if got else None
+        self._plain["detail"] = self._raster.read_rgba(min(size, 4096), self._visible_bounds())
+        self._detail = self._toned("detail")
         self.update()
 
     # Painting ------------------------------------------------------------
@@ -177,18 +292,27 @@ class MapView(QWidget):
             return
         self._imagery = self._paint_basemap(qp)
         qp.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, self._scale < 4)
-        for layer in (self._overview, self._detail):
+        for layer in (self._overview, self._detail, self._overlay):
             if layer:
                 image, (w, s, e, n) = layer
-                qp.drawImage(QRectF(self.to_screen(w, n), self.to_screen(e, s)), image)
+                target = QRectF(self.to_screen(w, n), self.to_screen(e, s))
+                if layer is self._overlay and target.width() * self.devicePixelRatioF() < image.width():
+                    # Full-size pixels shrunk on screen would sparkle beside the rest.
+                    image = image.scaled((target.size() * self.devicePixelRatioF()).toSize(),
+                                         Qt.AspectRatioMode.IgnoreAspectRatio,
+                                         Qt.TransformationMode.SmoothTransformation)
+                qp.drawImage(target, image)
         qp.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if self.show_photos:
+        if self.show_photos and self.cameras_visible:
             self._paint_path(qp)
             self._paint_photos(qp)
         if self.show_points:
             self._paint_points(qp)
         if self.linework:
             self._paint_features(qp)
+            self._paint_snap(qp)
+        if self.outlining:
+            self._paint_outline(qp)
         if self._box is not None:
             qp.setPen(QPen(QColor("white"), 1.5, Qt.PenStyle.DashLine))
             qp.setBrush(QColor(255, 255, 255, 50))
@@ -272,14 +396,18 @@ class MapView(QWidget):
                 qp.setPen(QPen(QColor("white"), 2 if current else 1))
                 flagged = self.state.project.photos[i].quality not in ("", "OK")
                 qp.setBrush(OFF_COLOR if not on else FLAG_COLOR if flagged else PHOTO_COLOR)
-                r = 8.5 if current else 6
+                r = self.dot_radius + (2.5 if current else 0)
                 qp.drawEllipse(self.to_screen(*pos[:2]), r, r)
 
     def _paint_points(self, qp):
-        for p in self.state.project.points:
-            c = self.to_screen(p.e, p.n)
+        points = self.state.project.points
+        over_image = self._imagery or self._raster is not None
+        spots = [self.to_screen(p.e, p.n) for p in points]
+        taken = [QRectF(c.x() - 8, c.y() - 8, 16, 16) for c in spots]
+        labels = []
+        for p, c in zip(points, spots):
             color = {ROLE_CONTROL: CONTROL_COLOR, ROLE_CHECK: CHECK_COLOR}.get(p.role, OFF_COLOR)
-            r = 9 if p.name == self.highlight_point else 6.5
+            r = 10 if p.name == self.highlight_point else 8
             qp.setPen(QPen(QColor("white"), 1.5))
             qp.setBrush(color)
             if p.role == ROLE_CHECK:
@@ -287,15 +415,75 @@ class MapView(QWidget):
             else:
                 qp.drawPolygon(QPolygonF([c + QPointF(0, -r - 1), c + QPointF(r, r - 1),
                                           c + QPointF(-r, r - 1)]))
-            _label(qp, c + QPointF(r + 3, 4), p.name)
+            labels.append((p.name == self.highlight_point, p.name, c, r))
+        # The selected point's label is placed first and drawn last, on top.
+        placed = []
+        for strong, name, c, r in sorted(labels, key=lambda x: not x[0]):
+            size = _tag_size(qp, name)
+            w, h = size.width(), size.height()
+            choices = [QRectF(c.x() + dx, c.y() + dy, w, h) for dx, dy in
+                       ((r + 4, -h / 2), (-r - 4 - w, -h / 2), (-w / 2, -r - 4 - h),
+                        (-w / 2, r + 4))]
+            box = next((b for b in choices if not any(b.intersects(t) for t in taken)), choices[0])
+            taken.append(box)
+            placed.append((box, name, strong))
+        for box, name, strong in reversed(placed):
+            _tag(qp, box, name, over_image, strong)
 
-    def _path(self, vertices, closed):
-        path = QPainterPath(self.to_screen(*vertices[0][:2]))
-        for v in vertices[1:]:
+    def _path(self, feature):
+        points, _ = geometry.tessellate(feature, 0.6 / self._scale)
+        path = QPainterPath(self.to_screen(*points[0][:2]))
+        for v in points[1:]:
             path.lineTo(self.to_screen(*v[:2]))
-        if closed:
-            path.closeSubpath()
         return path
+
+    def _stroke(self, qp, path, color, width):
+        qp.setBrush(Qt.BrushStyle.NoBrush)
+        qp.setPen(QPen(QColor(0, 0, 0, 170), width + 2.5))  # reads over any imagery
+        qp.drawPath(path)
+        qp.setPen(QPen(color, width))
+        qp.drawPath(path)
+
+    def _line_snap(self, pos: QPointF, skip: int | None = None):
+        def screen(world):
+            out = np.ones((len(world), 3))
+            out[:, 0] = (world[:, 0] - self._center[0]) * self._scale + self.width() / 2
+            out[:, 1] = (self._center[1] - world[:, 1]) * self._scale + self.height() / 2
+            return out
+        return line_snap(self.state, (pos.x(), pos.y()), screen, skip)
+
+    def _paint_snap(self, qp):
+        if self._snap is None:
+            return
+        kind, (e, n, _) = self._snap
+        kind = "end" if kind == "start" else kind
+        at = self.to_screen(e, n)
+        qp.setBrush(Qt.BrushStyle.NoBrush)
+        for color, width in ((QColor(0, 0, 0, 190), 5), (QColor(MARK), 2.5)):
+            qp.setPen(QPen(color, width))
+            for cell in geometry.marker(kind):
+                qp.drawPolyline(QPolygonF([at + QPointF(x, y) for x, y in cell]))
+        text = geometry.SNAP_NAMES[kind]
+        _tag(qp, QRectF(at + QPointF(14, 8), _tag_size(qp, text)), text, True)
+
+    def handles(self) -> list:
+        """(kind, number, place on screen) for the selected line."""
+        i = self.state.selected
+        if (not self.linework or i is None or i >= len(self.state.project.features)
+                or len(self.state.selection) > 1):
+            return []
+        f = self.state.project.features[i]
+        out = [("point", k, self.to_screen(*v[:2])) for k, v in enumerate(f.vertices)]
+        for k, kind in enumerate(geometry.pieces(f)):
+            mid = kind if isinstance(kind, list) else geometry.midpoint(f, k, 0.6 / self._scale)
+            out.append(("piece", k, self.to_screen(*mid[:2])))
+        return out
+
+    def _handle_at(self, pos: QPointF) -> tuple | None:
+        near = [(math.hypot(at.x() - pos.x(), at.y() - pos.y()), kind != "point", kind, k)
+                for kind, k, at in self.handles()]
+        near = [n for n in near if n[0] <= HIT_RADIUS + 1]
+        return min(near)[2:] if near else None
 
     def _paint_features(self, qp):
         project = self.state.project
@@ -303,36 +491,51 @@ class MapView(QWidget):
             layer = project.layer(f.layer)
             if not layer or not layer.visible:
                 continue
-            selected = i == self.state.selected
-            color = QColor("white") if selected else QColor(layer.color)
-            qp.setBrush(Qt.BrushStyle.NoBrush)
+            selected = i in self.state.selection
+            color = QColor(layer.color)
             if f.kind == KIND_POINT:
                 c = self.to_screen(*f.vertices[0][:2])
-                qp.setPen(QPen(color, 3 if selected else 2))
-                qp.drawLine(c + QPointF(-6, 0), c + QPointF(6, 0))
-                qp.drawLine(c + QPointF(0, -6), c + QPointF(0, 6))
+                for pen in (QPen(QColor(0, 0, 0, 170), 5), QPen(color, 3 if selected else 2)):
+                    qp.setPen(pen)
+                    qp.drawLine(c + QPointF(-7, 0), c + QPointF(7, 0))
+                    qp.drawLine(c + QPointF(0, -7), c + QPointF(0, 7))
                 continue
-            path = self._path(f.vertices, f.kind == KIND_POLYGON)
-            qp.setPen(QPen(color, 4 if selected else 2))
-            qp.drawPath(path)
-            if selected:
-                qp.setBrush(color)
-                for v in f.vertices:
-                    qp.drawEllipse(self.to_screen(*v[:2]), 3.5, 3.5)
+            self._stroke(qp, self._path(f), color, 3.5 if selected else 2)
+        for kind, k, at in self.handles():
+            picked = kind == "point" and k == self.state.vertex
+            qp.setPen(QPen(QColor("black"), 1.5))
+            qp.setBrush(QColor("white") if picked or kind == "piece"
+                        else QColor(project.layer(project.features[self.state.selected].layer).color))
+            if kind == "point":
+                r = 7 if picked else 4.5
+                qp.drawEllipse(at, r, r)
+            else:
+                qp.drawRect(QRectF(at.x() - 3, at.y() - 3, 6, 6))
+            if picked:
+                z = project.features[self.state.selected].vertices[k][2]
+                text = f"Point {k + 1}" + ("" if z is None else f"   Z {z:,.2f}")
+                size = _tag_size(qp, text)
+                _tag(qp, QRectF(at + QPointF(12, -size.height() - 6), size), text, True)
         draft = self.state.draft
         if draft:
             layer = project.layer(self.state.active_layer)
             color = QColor(layer.color if layer else "white")
-            qp.setBrush(Qt.BrushStyle.NoBrush)
-            qp.setPen(QPen(color, 2))
-            qp.drawPath(self._path(draft, False))
-            if self._hover:
-                qp.setPen(QPen(color, 1, Qt.PenStyle.DashLine))
-                qp.drawLine(self.to_screen(*draft[-1][:2]), self._hover)
-            qp.setPen(Qt.PenStyle.NoPen)
+            mid = self.state.pending_mid
+            hover = None
+            if self._hover is not None and self.state.drawing:
+                hover = (list(self._snap[1]) if self._snap
+                         else [*self.to_world(self._hover), None])
+            if hover is not None and (mid is not None or self.state.tool != TOOL_ARC):
+                preview = self.state.draft_feature(hover)
+                preview.segments += [mid if mid is not None else
+                                     "curve" if self.state.tool == "curve" else None]
+                self._stroke(qp, self._path(preview), color, 2)
+            elif len(draft) > 1:
+                self._stroke(qp, self._path(self.state.draft_feature()), color, 2)
+            qp.setPen(QPen(QColor("black"), 1.5))
             qp.setBrush(color)
-            for v in draft:
-                qp.drawEllipse(self.to_screen(*v[:2]), 3.5, 3.5)
+            for v in draft + ([mid] if mid else []):
+                qp.drawEllipse(self.to_screen(*v[:2]), 4.5, 4.5)
 
     def _paint_scale_bar(self, qp):
         target = 120 / self._scale
@@ -347,11 +550,8 @@ class MapView(QWidget):
             qp.setPen(QPen(color, width))
             qp.drawLine(QPointF(x, y), QPointF(x + length * self._scale, y))
         text = f"{length:g} {self._cs.unit}"
-        if over_image:
-            _label(qp, QPointF(x, y - 8), text)
-        else:
-            qp.setPen(QColor(theme.INK))
-            qp.drawText(QPointF(x, y - 8), text)
+        size = _tag_size(qp, text)
+        _tag(qp, QRectF(QPointF(x, y - 8 - size.height()), size), text, over_image)
 
     # Input ---------------------------------------------------------------
 
@@ -368,7 +568,13 @@ class MapView(QWidget):
     def mousePressEvent(self, event):
         self._press = self._last = event.position()
         self._dragging = event.button() == Qt.MouseButton.MiddleButton
-        if (self.show_photos and event.button() == Qt.MouseButton.LeftButton
+        self._handle, self._moved = None, False
+        if self.outlining:
+            return
+        if (self.linework and self.state.tool == TOOL_SELECT
+                and event.button() == Qt.MouseButton.LeftButton):
+            self._handle = self._handle_at(event.position())
+        if (self.show_photos and self.cameras_visible and event.button() == Qt.MouseButton.LeftButton
                 and event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
             self._box = QRectF(event.position(), event.position())
 
@@ -379,10 +585,15 @@ class MapView(QWidget):
             self._box.setBottomRight(pos)
             self.update()
             return
+        had, self._snap = self._snap, None
+        if self.linework and self.state.drawing and not self._dragging:
+            self._snap = self._line_snap(pos)
         if self._press is not None:
             if (pos - self._press).manhattanLength() > CLICK_SLOP:
                 self._dragging = True
-            if self._dragging:
+            if self._dragging and self._handle and self.state.current() is not None:
+                self._drag_handle(pos)
+            elif self._dragging:
                 d = pos - self._last
                 self._center[0] -= d.x() / self._scale
                 self._center[1] += d.y() / self._scale
@@ -394,7 +605,8 @@ class MapView(QWidget):
             d = self.state.project.crs.decimals
             self.cursor_moved.emit(f"E {e:,.{d}f}   N {n:,.{d}f}"
                                    + ("" if z is None else f"   Z {z:,.{d}f}"))
-        if self._dragging or self.state.draft:
+        if self._dragging or self.state.draft or had != self._snap or (
+                self.outlining and self._outline and not self._closed):
             self.update()
 
     def mouseReleaseEvent(self, event):
@@ -407,26 +619,103 @@ class MapView(QWidget):
             self.update()
             return
         click, self._press = not self._dragging, None
+        if self._moved:
+            self._snap = None
         self._dragging = False
+        if self.outlining:
+            if click and event.button() == Qt.MouseButton.LeftButton:
+                self._outline_click(event.position())
+            elif click and event.button() == Qt.MouseButton.RightButton:
+                self._close_outline()
+            return
+        if self._moved:
+            self._drop_handle(event.position())
+            return
+        if self._doubled:  # the second half of a double-click
+            self._doubled = False
+            return
         if event.button() == Qt.MouseButton.RightButton:
-            if self.linework:
-                self.state.finish()
+            if self.linework and click:
+                select = self.state.tool == TOOL_SELECT
+                spot = self._handle_at(event.position()) if select else None
+                line = self._feature_at(event.position()) if select and not spot else None
+                if spot:
+                    self.line_menu.emit(*spot, event.globalPosition().toPoint())
+                elif line is not None and line in self.state.selection:
+                    self.line_menu.emit("lines", line, event.globalPosition().toPoint())
+                else:
+                    self.state.finish()
         elif click and event.button() == Qt.MouseButton.LeftButton:
-            self._click(event.position())
+            self._click(event.position(),
+                        bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier))
+
+    def _drag_handle(self, pos: QPointF) -> None:
+        kind, k = self._handle
+        f = self.state.project.features[self.state.selected]
+        if not self._moved:
+            if kind == "piece" and not isinstance(geometry.pieces(f)[k], list):
+                return  # only an arc's middle can be dragged
+            self.state.remember()
+            self._moved = True
+        self._snap = self._line_snap(pos, skip=self.state.selected)
+        e, n = self._snap[1][:2] if self._snap else self.to_world(pos)
+        if kind == "point":
+            f.vertices[k] = [e, n, f.vertices[k][2]]
+        else:
+            f.segments[k] = [e, n, f.segments[k][2]]
+        self.update()
+
+    def _drop_handle(self, pos: QPointF) -> None:
+        """Give the moved point its new elevation, or put it back if there is none there."""
+        kind, k = self._handle
+        self._moved = False
+        snap = self._line_snap(pos, skip=self.state.selected)
+        e, n = snap[1][:2] if snap else self.to_world(pos)
+        if snap and snap[1][2] is not None:  # the line's own elevation, so they meet
+            z, ok, source = snap[1][2], True, "line"
+        else:
+            z, ok = self.state.height_at(e, n)
+            source = self.state.height_source()
+        if not ok:
+            self.state.message.emit("No measured points there, so it wasn't moved.")
+            self.state.undo()
+            return
+        f = self.state.project.features[self.state.selected]
+        if kind == "point":
+            geometry.set_vertex(f, k, [e, n, z], source if z is not None else "")
+            self.state.vertex = k
+        else:
+            f.segments[k] = [e, n, z]
+        self.state.touch(self.state.features_changed)
 
     def mouseDoubleClickEvent(self, event):
-        for i, p in enumerate(self._positions):
+        if self.outlining:
+            return
+        if self.linework and self.state.drawing and event.button() == Qt.MouseButton.LeftButton:
+            self._doubled = True
+            self.state.finish()
+            return
+        for i, p in enumerate(self._positions if self.cameras_visible else ()):
             if p and (self.to_screen(*p[:2]) - event.position()).manhattanLength() <= HIT_RADIUS:
                 self.photo_double_clicked.emit(i)
                 return
 
     def leaveEvent(self, event):
-        self._hover = None
+        self._hover = self._snap = None
         self.update()
 
     def keyPressEvent(self, event):
         key = event.key()
-        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+        if self.outlining:
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._close_outline()
+            elif key == Qt.Key.Key_Escape:
+                self.clear_outline()
+            elif key == Qt.Key.Key_Backspace and not self._closed and self._outline:
+                self._outline.pop()
+                self.update()
+            return
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Space):
             self.state.finish()
         elif key == Qt.Key.Key_Escape:
             self.state.cancel()
@@ -437,24 +726,44 @@ class MapView(QWidget):
         else:
             super().keyPressEvent(event)
 
-    def _click(self, pos: QPointF):
+    def _click(self, pos: QPointF, ctrl: bool = False):
         if self.linework and self.state.drawing:
             if self._extent() is None:
                 return
-            e, n = self.to_world(pos)
-            self.state.add_vertex(e, n, self.state.elevation(e, n))
+            snap = self._line_snap(pos)
+            if snap and snap[0] == "start":
+                self.state.close_draft()
+                return
+            e, n = snap[1][:2] if snap else self.to_world(pos)
+            if snap and snap[1][2] is not None:
+                z, ok, source = snap[1][2], True, "line"
+            else:
+                z, ok = self.state.height_at(e, n)
+                source = self.state.height_source()
+            if ok:
+                self.state.add_vertex(e, n, z, source)
+            else:
+                self.state.message.emit("No measured points there. Zoom in, or pick another spot.")
         elif self.linework and self.state.tool == TOOL_SELECT:
-            self.state.select(self._feature_at(pos))
+            spot = self._handle_at(pos)
+            if ctrl:
+                line = self._feature_at(pos)
+                if line is not None:
+                    self.state.toggle(line)
+            elif spot and spot[0] == "point":
+                self.state.select(self.state.selected, spot[1])
+            elif not spot:
+                self.state.select(self._feature_at(pos))
         else:
-            for i, p in enumerate(self._positions):
-                if p and (self.to_screen(*p[:2]) - pos).manhattanLength() <= HIT_RADIUS:
-                    self.photo_clicked.emit(i)
-                    return
             if self.show_points:
                 for p in self.state.project.points:
                     if (self.to_screen(p.e, p.n) - pos).manhattanLength() <= HIT_RADIUS * 1.5:
                         self.point_clicked.emit(p.name)
                         return
+            for i, p in enumerate(self._positions if self.cameras_visible else ()):
+                if p and (self.to_screen(*p[:2]) - pos).manhattanLength() <= HIT_RADIUS:
+                    self.photo_clicked.emit(i)
+                    return
 
     def _feature_at(self, pos: QPointF) -> int | None:
         best, found = HIT_RADIUS, None
@@ -462,9 +771,8 @@ class MapView(QWidget):
             layer = self.state.project.layer(f.layer)
             if not layer or not layer.visible:
                 continue
-            pts = [self.to_screen(*v[:2]) for v in f.vertices]
-            if f.kind == KIND_POLYGON:
-                pts.append(pts[0])
+            pts = [self.to_screen(*v[:2])
+                   for v in geometry.tessellate(f, 0.6 / self._scale)[0]]
             for a, b in zip(pts, pts[1:] or pts):
                 d = _segment_distance(pos, a, b)
                 if d < best:
@@ -486,3 +794,37 @@ def _label(qp: QPainter, at: QPointF, text: str) -> None:
         qp.drawText(at + QPointF(dx, dy), text)
     qp.setPen(QColor("white"))
     qp.drawText(at, text)
+
+
+def _tag_font(qp: QPainter) -> QFont:
+    font = QFont(qp.font())
+    font.setPointSizeF(11.5)
+    font.setWeight(QFont.Weight.DemiBold)
+    return font
+
+
+def _tag_size(qp: QPainter, text: str) -> QSizeF:
+    metrics = QFontMetricsF(_tag_font(qp))
+    return QSizeF(metrics.horizontalAdvance(text) + 14, metrics.height() + 4)
+
+
+def _tag(qp: QPainter, box: QRectF, text: str, over_image: bool, strong: bool = False) -> None:
+    """Text in a filled pill.
+
+    White on near-black over imagery (contrast above 10:1 whatever is behind),
+    dark green on white over the pale plain map (above 11:1).
+    """
+    plain = qp.font()
+    qp.setFont(_tag_font(qp))
+    if over_image:
+        back = QColor(14, 28, 20, 220)
+        pen = QPen(QColor("white"), 2) if strong else Qt.PenStyle.NoPen
+    else:
+        back = QColor(theme.ACCENT) if strong else QColor("white")
+        pen = QPen(QColor(theme.RAIL), 2 if strong else 1)
+    qp.setPen(pen)
+    qp.setBrush(back)
+    qp.drawRoundedRect(box, 6, 6)
+    qp.setPen(QColor("white") if over_image else QColor(theme.INK))
+    qp.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
+    qp.setFont(plain)

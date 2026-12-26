@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 
 from pyproj import CRS, Transformer
 from pyproj.database import query_crs_info
@@ -17,6 +18,9 @@ VERTICAL_DATUMS = (
     "EGM2008",
     "Local / arbitrary",
 )
+
+GEOID = "GEOID12B"  # the Hawaii grid, from NOAA by way of cdn.proj.org
+GEOID_FILE = Path(__file__).resolve().parents[3] / "tools" / "geoid" / "us_noaa_g2012bh0.tif"
 
 
 @dataclass(frozen=True)
@@ -117,18 +121,43 @@ def from_lonlat(cs: CoordinateSystem, lon, lat):
     return [v * k for v in e], [v * k for v in n]
 
 
+@lru_cache(maxsize=1)
+def _geoid_grid():
+    from osgeo import gdal
+
+    if not GEOID_FILE.is_file():
+        raise ValueError(f"The GEOID12B grid is missing: {GEOID_FILE}")
+    data = gdal.Open(str(GEOID_FILE))
+    return data.ReadAsArray().astype(float), data.GetGeoTransform()
+
+
+def geoid_height(lon: float, lat: float) -> float:
+    """Metres the geoid lies above the ellipsoid (GEOID12B, Hawaii only)."""
+    grid, (west, wide, _, north, _, tall) = _geoid_grid()
+    x, y = (lon % 360 - west) / wide - 0.5, (lat - north) / tall - 0.5
+    row, column = int(y // 1), int(x // 1)
+    if not (0 <= row < grid.shape[0] - 1 and 0 <= column < grid.shape[1] - 1):
+        raise ValueError("GEOID12B here covers Hawaii only. Turn it off in Coordinate System.")
+    fx, fy = x - column, y - row
+    a, b, c, d = grid[row:row + 2, column:column + 2].ravel()
+    return float((a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy)
+
+
 def photo_position(photo: Photo, cs: CoordinateSystem) -> tuple[float, float, float] | None:
     """Photo GPS in project coordinates, or None when that isn't possible.
 
     A local system has no known relation to GPS until control points tie them
     together, so local projects have no photo positions before processing.
-    Altitude only has its unit converted; no geoid is applied here.
+    Altitude has its unit converted, and the geoid taken off if the project asks for it.
     """
     if cs.is_local or not photo.geolocated:
         return None
     e, n = _from_wgs84(cs.epsg).transform(photo.lon, photo.lat)
     k = _scale(cs)
-    return e * k, n * k, (photo.alt or 0.0) / UNITS[cs.unit]
+    height = photo.alt or 0.0
+    if cs.geoid and photo.alt is not None:
+        height -= geoid_height(photo.lon, photo.lat)
+    return e * k, n * k, height / UNITS[cs.unit]
 
 
 def point_area_problem(cs: CoordinateSystem, e: float, n: float) -> str | None:

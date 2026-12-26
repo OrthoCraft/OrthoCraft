@@ -1,0 +1,228 @@
+"""Level of detail for large point clouds.
+
+The cloud is cut into tiles, and each tile's points are shuffled, so that the
+first part of a tile is an even thinning of the whole tile. Drawing more detail
+means drawing more of each tile, and only tiles near the eye need all of it.
+"""
+
+from __future__ import annotations
+
+import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+
+import numpy as np
+
+TILE = 300_000  # most points in a tile
+# Where each level of a tile ends, as a share of its points.
+LEVELS = (1 / 32, 1 / 16, 1 / 8, 1 / 4, 1 / 2, 1.0)
+# Colour smoothing. A point takes the mean of the smallest cell round it that holds
+# FEW points: fine where the cloud is thick, wider over thin ground such as pavement.
+CELL = 2.0  # the smallest cell, in multiples of the tile's point spacing
+FEW = 12
+GROW = (1, 2, 4, 8)  # cell sizes tried, in multiples of the smallest
+FAR_LEVEL = 1  # the first levels, all that is drawn from far off, skip the smallest
+# Cells searched, ever wider, for a colour to give a point that has none.
+FILL_CELLS = (3.0, 8.0, 25.0)
+SPREAD = 2.5  # point size over the gap between points, on screen
+_PLACE = 19  # bits for a point's place in its tile, so TILE must stay under 2 ** 19
+
+
+@dataclass
+class Tiles:
+    """Tile i holds points start[i]:start[i + 1] of the reordered cloud."""
+
+    start: np.ndarray  # (n + 1,)
+    low: np.ndarray  # (n, 3) bounding boxes
+    high: np.ndarray
+
+    def __len__(self) -> int:
+        return len(self.low)
+
+    def ends(self, i: int) -> list[int]:
+        """Where each level of tile i ends."""
+        first, last = int(self.start[i]), int(self.start[i + 1])
+        return [first + max(1, round((last - first) * share)) for share in LEVELS]
+
+
+def build(xyz: np.ndarray, tile: int = TILE) -> tuple[np.ndarray, Tiles]:
+    """(order, tiles): xyz[order] is the cloud arranged in tiles."""
+    rng = np.random.default_rng(0)
+    order = np.arange(len(xyz), dtype=np.uint32)
+    x, y = xyz[:, 0], xyz[:, 1]
+    done: list[tuple[int, int]] = []
+    waiting = [(0, len(order))]
+    while waiting:  # halve across the longer side until the tiles are small enough
+        first, last = waiting.pop()
+        if last - first <= tile:
+            done.append((first, last))
+            continue
+        part = order[first:last]
+        px, py = x[part], y[part]
+        across = px if np.ptp(px) >= np.ptp(py) else py
+        half = (last - first) // 2
+        order[first:last] = part[np.argpartition(across, half)]
+        waiting += [(first + half, last), (first, first + half)]
+    done.sort()
+    low, high = np.empty((len(done), 3)), np.empty((len(done), 3))
+    for i, (first, last) in enumerate(done):
+        part = order[first:last]
+        rng.shuffle(part)  # in place: any prefix of a tile is an even sample of it
+        pts = xyz[part]
+        low[i], high[i] = pts.min(axis=0), pts.max(axis=0)
+    start = np.array([first for first, _ in done] + [len(order)], np.int64)
+    return order, Tiles(start, low, high)
+
+
+def _spacing(pts: np.ndarray) -> float:
+    """Distance between neighbours over the ground, ignoring strays at the edges."""
+    sample = pts[:: max(1, len(pts) // 5000), :2]
+    low, high = np.percentile(sample, (1, 99), axis=0)
+    return float(np.sqrt(max(np.prod(high - low), 1e-6) / len(pts)))
+
+
+def spacings(xyz: np.ndarray, tiles: Tiles) -> np.ndarray:
+    """The spacing between points in each tile."""
+    return np.array([_spacing(xyz[tiles.start[i]:tiles.start[i + 1]]) for i in range(len(tiles))])
+
+
+def point_sizes(tiles: Tiles, spacing: np.ndarray, eye, focal_px: float,
+                least: int, most: int = 10) -> np.ndarray:
+    """Pixels across to draw each tile's points, so that they still close up when near.
+
+    Points smaller than the gaps between them leave pinholes, which eye-dome
+    lighting rings in black and which line up into stripes over the ground.
+    """
+    eye = np.asarray(eye, float)
+    near = np.linalg.norm(np.maximum(np.maximum(tiles.low - eye, eye - tiles.high), 0), axis=1)
+    size = np.rint(SPREAD * spacing * focal_px / np.maximum(near, 1e-6))
+    return np.clip(size, least, max(least, most)).astype(int)
+
+
+def _each(tiles: Tiles, one, progress) -> None:
+    """one(i) for every tile, several at a time."""
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        jobs = [pool.submit(one, i) for i in range(len(tiles))]
+        for done, job in enumerate(as_completed(jobs), 1):
+            job.result()
+            progress(done / len(jobs))
+
+
+def fill_blank(xyz: np.ndarray, rgb: np.ndarray, tiles: Tiles,
+               progress=lambda fraction: None) -> None:
+    """Colour the points that have none, in place, from those around them.
+
+    OpenMVS writes pure white where it finds no photo to take a colour from,
+    which is along the photos' edges, and so draws white lines over the site.
+    Ground that really is pure white all round is left as it is.
+    """
+    def one(i: int) -> None:
+        first, last = int(tiles.start[i]), int(tiles.start[i + 1])
+        pts, colour = xyz[first:last], rgb[first:last]
+        blank = (colour == 255).all(axis=1)
+        if not blank.any():
+            return
+        spacing = _spacing(pts)
+        for cell in FILL_CELLS:
+            mean, count = _cell_mean(pts, colour, cell * spacing, ~blank)
+            found = count > 0
+            take = blank & found
+            colour[take] = mean[take]
+            blank &= ~found
+            if not blank.any():
+                break
+
+    _each(tiles, one, progress)
+
+
+def smooth_colors(xyz: np.ndarray, rgb: np.ndarray, tiles: Tiles,
+                  progress=lambda fraction: None) -> np.ndarray:
+    """Colours for display, each the average of the points close around it.
+
+    A dense cloud takes each point's colour from whichever photos saw it, so
+    neighbours differ and flat ground looks like confetti, hiding manholes and
+    valve boxes. xyz and rgb are in tile order, as build() arranged them.
+    """
+    out = np.empty_like(rgb)
+
+    def one(i: int) -> None:
+        first, last = int(tiles.start[i]), int(tiles.start[i + 1])
+        pts, colour = xyz[first:last], rgb[first:last]
+        cell = CELL * _spacing(pts)
+        far = tiles.ends(i)[FAR_LEVEL] - first
+        thin = np.ones(len(pts), bool)  # not yet in a cell with enough points
+        for grow in GROW:
+            mean, count = _cell_mean(pts, colour, grow * cell)
+            out[first:last][thin] = mean[thin]
+            thin &= count < FEW
+            if grow == 1:
+                thin[:far] = True
+            if not thin.any():
+                break
+
+    _each(tiles, one, progress)
+    return out
+
+
+def _cell_mean(pts: np.ndarray, colour: np.ndarray, cell: float,
+               use: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """For each point, the mean colour of its cell (three times as tall), counting
+    only the points in use, and how many those were."""
+    low = pts.min(axis=0)
+    at = ((pts - low) / np.array([cell, cell, 3 * cell], np.float32)).astype(np.uint64)
+    size = at.max(axis=0) + 1
+    key = (at[:, 0] * size[1] + at[:, 1]) * size[2] + at[:, 2]
+    # One sort of (cell, place) packed together is far quicker than an argsort.
+    packed = (key << np.uint64(_PLACE)) | np.arange(len(pts), dtype=np.uint64)
+    packed.sort()
+    place = (packed & np.uint64((1 << _PLACE) - 1)).astype(np.intp)
+    key = packed >> np.uint64(_PLACE)
+    starts = np.flatnonzero(np.r_[True, key[1:] != key[:-1]])
+    size = np.diff(np.r_[starts, len(pts)])
+    values = colour[place].astype(np.uint32)
+    count = size
+    if use is not None:
+        used = use[place]
+        values[~used] = 0
+        count = np.add.reduceat(used.astype(np.intp), starts)
+    total = np.add.reduceat(values, starts, axis=0)
+    share = np.maximum(count, 1)[:, None]
+    mean = ((total + share // 2) // share).astype(colour.dtype)
+    out, held = np.empty_like(colour), np.empty(len(pts), np.intp)
+    out[place] = np.repeat(mean, size, axis=0)
+    held[place] = np.repeat(count, size)
+    return out, held
+
+
+def choose(tiles: Tiles, eye, right, up, forward, focal_px: float, width: int, height: int,
+           budget: float, per_pixel: float) -> np.ndarray:
+    """How many levels of each tile to draw (at least one).
+
+    Points are shared out by the screen area each tile covers, up to per_pixel
+    points for every pixel of it, and no more than budget in all.
+    """
+    count = np.diff(tiles.start).astype(float)
+    centre = (tiles.low + tiles.high) / 2 - np.asarray(eye, float)
+    radius = np.linalg.norm(tiles.high - tiles.low, axis=1) / 2
+    ahead = centre @ forward
+    in_view = ahead > -radius
+    for axis, size in ((right, width), (up, height)):
+        half = size / 2 / focal_px
+        in_view &= np.abs(centre @ axis) - radius * np.hypot(1, half) <= np.maximum(ahead, 0) * half
+    size = np.maximum(tiles.high - tiles.low, 1e-6)
+    pixels = size[:, 0] * size[:, 1] * (focal_px / np.maximum(ahead - radius, radius * 0.25 + 1e-6)) ** 2
+    pixels = np.where(in_view, np.minimum(pixels, width * height), 0.0)
+    want = np.minimum(count, pixels * per_pixel)
+    if want.sum() > budget:  # the same number of points per pixel everywhere, as far as each has
+        low, high = 0.0, per_pixel
+        for _ in range(30):
+            middle = (low + high) / 2
+            if np.minimum(count, pixels * middle).sum() > budget:
+                high = middle
+            else:
+                low = middle
+        want = np.minimum(count, pixels * low)
+    share = want / np.maximum(count, 1)
+    # The nearest level: rounding up every tile would overshoot the budget.
+    edges = np.array([(a + b) / 2 for a, b in zip(LEVELS, LEVELS[1:])])
+    return 1 + np.searchsorted(edges, share)

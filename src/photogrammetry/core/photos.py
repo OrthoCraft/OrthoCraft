@@ -20,6 +20,9 @@ def find_photos(folder: str | Path) -> list[Path]:
     return sorted(p for p in Path(folder).rglob("*") if p.suffix.lower() in PHOTO_SUFFIXES)
 
 
+RTK_FIXED = 50
+
+
 def read_photo(path: str | Path) -> Photo:
     path = Path(path)
     with Image.open(path) as im:
@@ -34,6 +37,8 @@ def read_photo(path: str | Path) -> Photo:
     photo.timestamp = str(detail.get(0x9003, "") or exif.get(0x0132, ""))
     if detail.get(0x920A):
         photo.focal_mm = float(detail[0x920A])
+    if detail.get(0xA405):
+        photo.focal_35 = float(detail[0xA405])
     photo.lat = _degrees(gps.get(2), gps.get(1), "S")
     photo.lon = _degrees(gps.get(4), gps.get(3), "W")
     if gps.get(6) is not None:
@@ -80,10 +85,26 @@ def _apply_dji_xmp(photo: Photo, path: Path) -> None:
         photo.lat, photo.lon = lat, lon
     if alt is not None:
         photo.alt = alt
+    photo.rel_alt = number("RelativeAltitude")
+    flag = number("RtkFlag")
+    if flag is not None:
+        photo.rtk_flag = int(flag)
     std_lon, std_lat, std_h = number("RtkStdLon"), number("RtkStdLat"), number("RtkStdHgt")
     if std_lon and std_lat and std_h:
         photo.acc_h = max(std_lon, std_lat)
         photo.acc_v = std_h
+
+
+def unfixed(photos) -> list:
+    """Photos that record taking their position without an RTK fix.
+
+    Projects made before the flag was kept have it read from the files here."""
+    for p in photos:
+        if p.rtk_flag is None and p.acc_h is not None and Path(p.path).is_file():
+            read = Photo(p.path)
+            _apply_dji_xmp(read, Path(p.path))
+            p.rtk_flag = read.rtk_flag
+    return [p for p in photos if p.rtk_flag not in (None, RTK_FIXED)]
 
 
 def missing(photos) -> list:
@@ -112,4 +133,6 @@ def relink(photos, points, folder: str | Path) -> tuple[int, int]:
             moved[photo.path] = photo.path = str(found[0])
     for point in points:
         point.marks = {moved.get(k, k): v for k, v in point.marks.items()}
+        point.auto = [moved.get(k, k) for k in point.auto]
+        point.compare = {moved.get(k, k): v for k, v in point.compare.items()}
     return len(moved), len(lost) - len(moved)

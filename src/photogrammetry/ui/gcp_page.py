@@ -5,28 +5,46 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFileDialog, QHBoxLayout,
-                               QHeaderView, QInputDialog, QListWidget, QListWidgetItem,
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
+from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLayout,
+                               QHeaderView, QListWidget, QListWidgetItem,
                                QMessageBox, QSplitter, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
 from photogrammetry.core import crs as crs_mod
 from photogrammetry.core import gcp
-from photogrammetry.core.project import ROLE_CHECK, ROLE_CONTROL, ROLE_OFF, ROLES, GroundPoint
+from photogrammetry.core.predict import Predictor
+from photogrammetry.core.project import (ROLE_CHECK, ROLE_CONTROL, ROLE_OFF, ROLES, UNITS,
+                                         GroundPoint)
+from photogrammetry.pipeline import align, automark
 
+from . import actions
 from .crs_dialog import CrsDialog
 from .image_marker import ImageMarker
+from .point_card import legend_row
+from .import_points import ImportPointsDialog
 from .map_view import MapView
 from .state import AppState
-from .widgets import Card, button, muted
+from .widgets import Card, ChipRow, button, chip, muted, scroll_below_header
 
-ROLE_TITLES = {ROLE_CONTROL: "Control", ROLE_CHECK: "Check", ROLE_OFF: "Disabled"}
-NAME, NORTHING, EASTING, ELEV, ROLE, ACC_H, ACC_V, DESC, MARKS = range(9)
+ROLE_TITLES = {ROLE_CONTROL: "Control", ROLE_CHECK: "Check", ROLE_OFF: "Off"}
+ENOUGH, GOOD = 3, 5  # marks per point
+DISAGREES = 3.0      # metres; camera errors alone reach about 2 m before alignment
+FEW_COLOR, ENOUGH_COLOR, GOOD_COLOR = "#fdefc6", "#dff0e1", "#a3d3ad"
+BAD_COLOR, BAD_TEXT = "#fbe0da", "#8c3024"
+NAME, MARKS, NORTHING, EASTING, ELEV, ROLE, ACC_H, ACC_V, DESC = range(9)
+ERR_E, ERR_N, ERR_H, MISS = range(9, 13)
+COORDINATES = (NORTHING, EASTING, ELEV, ACC_H, ACC_V, DESC)
+ERRORS = (ERR_E, ERR_N, ERR_H, MISS)
+MISS_LIMIT = 6.0     # pixels; after alignment a good click is within this
 NUMBERS = {NORTHING: "n", EASTING: "e", ELEV: "z", ACC_H: "acc_h", ACC_V: "acc_v"}
 
 
 class GcpPage(QWidget):
+    next_requested = Signal()
+    report_requested = Signal()
+
     def __init__(self, state: AppState):
         super().__init__()
         self.state = state
@@ -36,31 +54,70 @@ class GcpPage(QWidget):
         bar = QHBoxLayout()
         self.crs_button = button("", self.choose_crs, primary=True)
         bar.addWidget(self.crs_button)
-        bar.addWidget(button("Import points…", self.import_points))
-        bar.addWidget(button("Export…", self.export_points))
-        bar.addWidget(button("Add point", self.add_point))
-        bar.addWidget(button("Delete selected", self.delete_selected))
+        bar.addWidget(button("Import Points", self.import_points))
+        bar.addWidget(button("Export", self.export_points))
+        bar.addWidget(button("Add Point", self.add_point))
+        delete = button("Delete Selected", self.delete_selected)
+        delete.setObjectName("danger")
+        bar.addWidget(delete)
+        onward = button("Next", self.next_requested.emit)
+        onward.setObjectName("next")
+        bar.addWidget(onward)
         self.summary = muted()
         self.summary.setWordWrap(False)
         bar.addWidget(self.summary, 1, Qt.AlignmentFlag.AlignRight)
         ground.body.addLayout(bar)
 
-        self.table = QTableWidget(0, 9)
+        second = QHBoxLayout()
+        self.view = ChipRow((("Coordinates", "coordinates"), ("Errors", "errors")))
+        self.view.picked.connect(self._set_view)
+        second.addWidget(self.view)
+        self.reoptimize_button = button("Re-optimize", self.reoptimize, primary=True)
+        self.reoptimize_button.setObjectName("blue")
+        second.addWidget(self.reoptimize_button)
+        self.report_button = button("View Quality Report", self.report_requested.emit)
+        self.report_button.hide()  # shown while the calibration matches the marks
+        second.addWidget(self.report_button)
+        self.accuracy = muted()
+        second.addWidget(self.accuracy, 1)
+        ground.body.addLayout(second)
+        self._seen_results = None  # to show errors when new ones arrive
+        self._cameras: dict = {}  # as calibration found them
+
+        self.table = QTableWidget(0, 13)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(34)
+        scroll_below_header(self.table)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(DESC, QHeaderView.ResizeMode.Stretch)
+        self.table.setWordWrap(False)
         self.table.itemChanged.connect(self._edited)
         self.table.currentCellChanged.connect(lambda r, c, pr, pc: r != pr and self._show_point())
         ground.body.addWidget(self.table, 1)
+        self.readiness = muted()
+        ground.body.addWidget(self.readiness)
 
         plan = Card("Site Plan")
-        self.map = MapView(state, linework=False, photos=True)
+        self.map = MapView(state, linework=False, photos=True, basemap=True)
         self.map.placeholder = "Ground points appear here"
+        self.map.dot_radius = 4  # smaller, so the control points stand out
         self.map.point_clicked.connect(self._select_name)
+        self.map.photo_clicked.connect(self._select_camera)
+        self.map.photos_boxed.connect(self.toggle_cameras)
         plan.body.addWidget(self.map, 1)
+        options = QHBoxLayout()
+        satellite = chip("Satellite")
+        satellite.setChecked(True)
+        satellite.toggled.connect(self.map.set_imagery)
+        options.addWidget(satellite)
+        cameras = chip("Cameras")
+        cameras.setChecked(True)
+        cameras.toggled.connect(self._show_cameras)
+        options.addWidget(cameras)
+        options.addWidget(muted("Shift+drag a box over cameras to turn them off or on."), 1)
+        plan.body.addLayout(options)
         left = QSplitter(Qt.Orientation.Vertical)
         left.addWidget(ground)
         left.addWidget(plan)
@@ -74,16 +131,39 @@ class GcpPage(QWidget):
         self.marker = ImageMarker()
         self.marker.marked.connect(self._mark)
         self.marker.cleared.connect(self._unmark)
+        self.marker.step.connect(self._step_photo)
+        self.marker.ready.connect(self._read_ahead)
         marking.body.addWidget(self.marker, 1)
+        marking.body.addLayout(legend_row())
+        self.live = muted()
+        self.live.setTextFormat(Qt.TextFormat.RichText)
+        marking.body.addWidget(self.live)
+        self._was: tuple | None = None  # differences before the last click
+        below = QHBoxLayout()
+        self.auto_button = button("Auto-Mark", self.auto_mark)
+        self.auto_button.setObjectName("blue")
+        below.addWidget(self.auto_button)
+        self.clear_auto_button = button("Clear Auto", self.clear_auto)
+        self.clear_auto_button.setToolTip("Remove this point's automatic marks, keeping yours")
+        below.addWidget(self.clear_auto_button)
+        self.show_all = chip("Show All Photos")
+        self.show_all.toggled.connect(lambda _: self._show_point())
+        below.addWidget(self.show_all)
+        self.marking_hint = muted()
+        below.addWidget(self.marking_hint, 1)
+        marking.body.addLayout(below)
 
         split = QSplitter()
         split.addWidget(left)
         split.addWidget(marking)
-        split.setSizes([880, 440])
+        # The photo gets all the width the table and buttons can spare.
+        split.setChildrenCollapsible(False)
+        split.setStretchFactor(1, 1)
+        split.setSizes([1, 100_000])
         box.addWidget(split, 1)
 
         for signal in (state.project_replaced, state.points_changed, state.photos_changed,
-                       state.crs_changed):
+                       state.crs_changed, state.products_changed):
             signal.connect(self.refresh)
         state.project_replaced.connect(self.map.fit)
         self.refresh()
@@ -99,12 +179,13 @@ class GcpPage(QWidget):
         project = self.state.project
         cs = project.crs
         u, d = cs.unit, cs.decimals
-        self.crs_button.setText(f"{cs.name}  ({cs.unit})…")
+        self.crs_button.setText(f"{cs.name}  ({cs.unit})")
         self.table.blockSignals(True)
         row_now = self.table.currentRow()
         self.table.setHorizontalHeaderLabels(
-            ["Point", f"Northing ({u})", f"Easting ({u})", f"Elevation ({u})", "Role",
-             f"Acc. H ({u})", f"Acc. V ({u})", "Description", "Marks"])
+            ["Point", "Marks", f"Northing ({u})", f"Easting ({u})", f"Elevation ({u})", "Role",
+             "Acc. H", "Acc. V", "Description", f"East off ({u})", f"North off ({u})",
+             f"Height off ({u})", "Miss (px)"])
         self.table.setRowCount(len(project.points))
         problems = 0
         for row, p in enumerate(project.points):
@@ -119,16 +200,23 @@ class GcpPage(QWidget):
                     item.setToolTip(f"{p.name} is {problem}")
                 if col == MARKS:
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                if col in NUMBERS or col == MARKS:
+                if col == MARKS:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if col in NUMBERS:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight
                                           | Qt.AlignmentFlag.AlignVCenter)
                 self.table.setItem(row, col, item)
-            role = QComboBox()
-            for key in ROLES:
-                role.addItem(ROLE_TITLES[key], key)
+            role = ChipRow(tuple((ROLE_TITLES[key], key) for key in ROLES))
+            role.setObjectName("roles")
+            role.layout().setContentsMargins(6, 0, 6, 0)
+            role.layout().setSpacing(3)
             role.setCurrentIndex(ROLES.index(p.role))
-            role.currentIndexChanged.connect(lambda i, point=p: self._set_role(point, ROLES[i]))
+            role.picked.connect(lambda i, point=p: self._set_role(point, ROLES[i]))
             self.table.setCellWidget(row, ROLE, role)
+        # Sizing to contents ignores what sits in a cell widget.
+        if project.points:
+            self.table.horizontalHeader().setSectionResizeMode(ROLE, QHeaderView.ResizeMode.Fixed)
+            self.table.setColumnWidth(ROLE, self.table.cellWidget(0, ROLE).sizeHint().width() + 4)
         self.table.blockSignals(False)
         if 0 <= row_now < len(project.points):
             self.table.setCurrentCell(row_now, max(self.table.currentColumn(), 0))
@@ -138,8 +226,87 @@ class GcpPage(QWidget):
         if problems:
             text += f"   ⚠ {problems} outside the zone"
         self.summary.setText(text)
+        self._show_errors()
+        self._predictor = Predictor(project)
         self._show_point()
         self.map.refresh()
+
+    # Alignment errors ------------------------------------------------------
+
+    def _show_errors(self) -> None:
+        """Fill the error columns from the last alignment."""
+        project = self.state.project
+        results = project.results
+        d = project.crs.decimals
+        self.table.blockSignals(True)
+        for row, p in enumerate(project.points):
+            found = results.points.get(p.name) if p.role != ROLE_OFF else None
+            off = (found.computed[0] - p.e, found.computed[1] - p.n,
+                   found.computed[2] - p.z) if found else None
+            values = [f"{v:+.{d}f}" for v in off] if off else ["–"] * 3
+            values.append(f"{found.reprojection_px:.1f}"
+                          if found and found.reprojection_px is not None else "–")
+            for col, value in zip(ERRORS, values):
+                item = QTableWidgetItem(value)
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                self.table.setItem(row, col, item)
+        self.table.blockSignals(False)
+
+        aligned = results.model is not None
+        key = (results.inputs, id(results)) if aligned else None
+        if key != self._seen_results:
+            self._seen_results = key
+            self.view.setCurrentIndex(1 if aligned else 0)
+        self.view.setVisible(aligned)
+        self.reoptimize_button.setVisible(
+            aligned and self.state.path is not None
+            and align.has_alignment(align.work_folder(self.state.path)))
+        self._set_view(int(aligned and self.view.currentData() == "errors"))
+        self._show_accuracy()
+
+    def _set_view(self, index: int) -> None:
+        for col in COORDINATES:
+            self.table.setColumnHidden(col, index == 1)
+        for col in ERRORS:
+            self.table.setColumnHidden(col, index == 0)
+        # Spare width goes to the offsets or the description, so Miss stays narrow.
+        header, Mode = self.table.horizontalHeader(), QHeaderView.ResizeMode
+        for col in (DESC, ERR_E, ERR_N, ERR_H):
+            wide = (col == DESC) if index == 0 else (col != DESC)
+            header.setSectionResizeMode(col, Mode.Stretch if wide else Mode.ResizeToContents)
+
+    def _show_accuracy(self) -> None:
+        project = self.state.project
+        results, unit, d = project.results, project.crs.unit, project.crs.decimals
+        if results.model is None:
+            self.accuracy.setText("")
+            self.report_button.hide()
+            return
+        parts = []
+        for role, title in ((ROLE_CONTROL, "Control"), (ROLE_CHECK, "Check")):
+            off = [[c - s for c, s in zip(results.points[p.name].computed, (p.e, p.n, p.z))]
+                   for p in project.points if p.role == role and p.name in results.points]
+            if off:
+                flat = math.sqrt(sum(x * x + y * y for x, y, _ in off) / len(off))
+                tall = math.sqrt(sum(z * z for _, _, z in off) / len(off))
+                parts.append(f"{title} RMS: {flat:.{d}f} H, {tall:.{d}f} V")
+        if parts:
+            parts[-1] += f" ({unit})"
+        if not results.points:
+            parts.append("Mark each control point on 2 or more photos, then Re-optimize.")
+        stale = results.inputs != align.fingerprint(project)
+        self.report_button.setVisible(not stale)
+        if stale:
+            parts.insert(0, "⚠ Points or marks changed. Re-optimize to update.")
+        self.accuracy.setText("   ".join(parts))
+
+    def reoptimize(self) -> None:
+        actions.reoptimize(self.state, self)
+
+    def _miss_limit(self) -> float:
+        misses = sorted(m for r in self.state.project.results.points.values() for m in r.marks.values())
+        return max(MISS_LIMIT, 3 * misses[len(misses) // 2]) if misses else MISS_LIMIT
 
     def _set_role(self, point: GroundPoint, role: str) -> None:
         point.role = role
@@ -191,10 +358,11 @@ class GcpPage(QWidget):
             return
         has_coordinates = project.points or project.features or project.results.cameras
         products = any((project.products.orthomosaic, project.products.dsm,
-                        project.products.point_cloud, project.products.mesh))
+                        project.products.point_cloud, project.products.mesh,
+                        project.products.dense))
         if has_coordinates or products:
             if QMessageBox.question(
-                    self, "Change coordinate system",
+                    self, "Change Coordinate System",
                     "Existing points, linework and products are not converted; their numbers "
                     f"will be read as {new.name}. Change anyway?"
             ) != QMessageBox.StandardButton.Yes:
@@ -221,38 +389,33 @@ class GcpPage(QWidget):
             return
         points = self.state.project.points
         marked = sum(len(points[r].marks) for r in rows)
-        if marked and QMessageBox.question(
-                self, "Delete points", f"Delete {len(rows)} points and their {marked} photo marks?"
-        ) != QMessageBox.StandardButton.Yes:
+        text = f"Delete {len(rows)} point{'s' if len(rows) > 1 else ''}"
+        text += f" and {marked} photo marks?" if marked else "?"
+        Button = QMessageBox.StandardButton
+        if QMessageBox.question(self, "Delete Points", text,
+                                Button.Yes | Button.Cancel, Button.Cancel) != Button.Yes:
             return
         self.state.project.points = [p for i, p in enumerate(points) if i not in rows]
         self.table.setCurrentCell(-1, -1)
         self.state.touch(self.state.points_changed)
 
     def import_points(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Import points", "",
+        path, _ = QFileDialog.getOpenFileName(self, "Import Points", "",
                                               "Point files (*.csv *.txt *.pts);;All files (*)")
         if not path:
             return
         rows = gcp.read_rows(path)
         if not rows:
-            QMessageBox.information(self, "Import points", "That file is empty.")
+            QMessageBox.information(self, "Import Points", "That file is empty.")
             return
-        order = gcp.header_order(rows[0])
-        if order is None:
-            choice, ok = QInputDialog.getItem(
-                self, "Column order", f"First line: {', '.join(rows[0])}", list(gcp.ORDERS), 0, False)
-            if not ok:
-                return
-            order = gcp.ORDERS[choice]
-        points, problems = gcp.parse(rows, order)
+        dialog = ImportPointsDialog(self.state.project, path, rows, self)
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self.merge_points(dialog.points())
+            self.state.message.emit(f"Imported points from {Path(path).name}")
+
+    def merge_points(self, points) -> None:
+        """Add new points; a point with a known name gets the new coordinates."""
         existing = {p.name: p for p in self.state.project.points}
-        clashes = [p.name for p in points if p.name in existing]
-        if clashes and QMessageBox.question(
-                self, "Import points",
-                f"Update the coordinates of {len(clashes)} points that already exist?"
-        ) != QMessageBox.StandardButton.Yes:
-            points = [p for p in points if p.name not in existing]
         for p in points:
             old = existing.get(p.name)
             if old:
@@ -263,18 +426,41 @@ class GcpPage(QWidget):
         if points:
             self.state.touch(self.state.points_changed)
             self.map.fit()
-        self.state.message.emit(f"Imported {len(points)} points from {Path(path).name}")
-        if problems:
-            QMessageBox.warning(self, "Import points", "\n".join(problems[:15]))
 
     def export_points(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "Export points (PNEZD)", "points.csv",
+        path, _ = QFileDialog.getSaveFileName(self, "Export Points (PNEZD)", "points.csv",
                                               "CSV (*.csv)")
         if path:
             try:
                 gcp.export_pnezd(self.state.project, path)
             except OSError as exc:
-                QMessageBox.critical(self, "Export points", str(exc))
+                QMessageBox.critical(self, "Export Points", str(exc))
+
+    # Cameras on the site plan ---------------------------------------------
+
+    def _show_cameras(self, on: bool) -> None:
+        self.map.cameras_visible = on
+        self.map.update()
+
+    def toggle_cameras(self, indices) -> None:
+        """Turn a group off, or back on if all of it is already off."""
+        photos = self.state.project.photos
+        enabled = not any(photos[i].enabled for i in indices)
+        for i in indices:
+            photos[i].enabled = enabled
+        self.state.touch(self.state.photos_changed)
+
+    def _select_camera(self, index: int) -> None:
+        """Clicking a camera on the plan opens that photo for marking."""
+        path = self.state.project.photos[index].path
+        for attempt in range(2):
+            for row in range(self.photo_list.count()):
+                if self.photo_list.item(row).data(Qt.ItemDataRole.UserRole) == path:
+                    self.photo_list.setCurrentRow(row)
+                    return
+            if attempt or self.show_all.isChecked():
+                return
+            self.show_all.setChecked(True)
 
     # Marking -------------------------------------------------------------
 
@@ -282,30 +468,189 @@ class GcpPage(QWidget):
         point = self.current_point()
         previous = self.photo_list.currentItem()
         previous = previous.data(Qt.ItemDataRole.UserRole) if previous else None
+        same_point = point is not None and point.name == self.map.highlight_point
+        if not same_point:
+            self._was = None
         self.map.highlight_point = point.name if point else None
         self.map.update()
         self.photo_list.blockSignals(True)
         self.photo_list.clear()
+        hint = ""
         if point:
             cs = self.state.project.crs
-            ranked = []
+            self._predictor = predictor = Predictor(self.state.project)
+            self._cameras = automark.cameras(self.state.project)
+            found, rest = [], []
             for photo in self.state.project.photos:
+                marked = photo.path in point.marks
+                if not photo.enabled and not marked:
+                    continue
                 pos = crs_mod.photo_position(photo, cs)
                 distance = math.hypot(pos[0] - point.e, pos[1] - point.n) if pos else math.inf
-                ranked.append((photo.path not in point.marks, distance, photo))
-            for unmarked, distance, photo in sorted(ranked, key=lambda x: x[:2]):
-                text = photo.name + ("" if unmarked else "  ✓ marked")
-                if math.isfinite(distance):
-                    text += f"   {distance:,.0f} {cs.unit} away"
-                item = QListWidgetItem(text)
+                at = predictor.pixel(photo, point)
+                off_centre = (math.hypot(at[0] - photo.width / 2, at[1] - photo.height / 2)
+                              if at else math.inf)
+                entry = (not marked, off_centre, distance, photo.name, photo)
+                (found if marked or predictor.covers(photo, point) else rest).append(entry)
+            found.sort(key=lambda x: x[:4])
+            rest.sort(key=lambda x: x[:4])
+            narrowed = bool(found) and not self.show_all.isChecked()
+            shown = found if narrowed else found + rest
+            for unmarked, _, distance, name, photo in shown:
+                item = QListWidgetItem(name)
                 item.setData(Qt.ItemDataRole.UserRole, photo.path)
                 self.photo_list.addItem(item)
-                if photo.path == previous:
+                if same_point and photo.path == previous:
                     self.photo_list.setCurrentItem(item)
             if not self.photo_list.currentItem() and self.photo_list.count():
                 self.photo_list.setCurrentRow(0)
+            if narrowed:
+                hint = f"{len(found)} photos should contain this point. ← → to step through."
+            elif found:
+                hint = f"All photos, with the {len(found)} likely ones first."
+            elif self.state.project.photos:
+                hint = "Can't tell which photos hold this point, so all are listed, nearest first."
+        self.marking_hint.setText(hint)
         self.photo_list.blockSignals(False)
+        self._annotate()
         self._show_photo()
+
+    def _annotate(self) -> None:
+        """Mark counts, readiness and questionable marks, without rebuilding anything."""
+        project = self.state.project
+        unit = project.crs.unit
+        apart = self._predictor.disagreement(project)
+        bad = {key: d for key, d in apart.items() if d * UNITS[unit] > DISAGREES} \
+            if not project.crs.is_local else {}
+
+        # After alignment each mark has a measured miss in place of the rough check.
+        results = project.results.points if project.results.model else {}
+        limit = self._miss_limit()
+        photos = {p.path: p for p in project.photos}
+        close = [p.name for p in project.points
+                 if p.role != ROLE_OFF and automark.narrow(project, p, photos)]
+        misses = {(p.name, path): results[p.name].marks[Path(path).name]
+                  for p in project.points if p.name in results
+                  for path in p.marks if Path(path).name in results[p.name].marks}
+        bad.update({key: miss for key, miss in misses.items() if miss > limit})
+
+        self.table.blockSignals(True)
+        for row, p in enumerate(project.points):
+            item = self.table.item(row, MARKS)
+            if item is None:
+                continue
+            count = len(p.marks)
+            wrong = [path for name, path in bad if name == p.name]
+            item.setText(f"⚠ {count}" if wrong else str(count))
+            color, tip = None, ""
+            if p.role != ROLE_OFF:
+                if wrong:
+                    color, tip = BAD_COLOR, ("A mark disagrees with the others" if len(wrong) == 1
+                                         else f"{len(wrong)} marks disagree with the others")
+                elif p.name in close:
+                    color, tip = FEW_COLOR, "Marked photos are close together; height is weak"
+                elif count >= GOOD:
+                    color, tip = GOOD_COLOR, "Well marked"
+                elif count >= ENOUGH:
+                    color, tip = ENOUGH_COLOR, f"Enough; {GOOD} is better"
+                elif count:
+                    color, tip = FEW_COLOR, f"Needs at least {ENOUGH} marks"
+                else:
+                    tip = "Not marked yet"
+            item.setData(Qt.ItemDataRole.BackgroundRole, QColor(color) if color else None)
+            item.setToolTip(tip)
+        self.table.blockSignals(False)
+
+        point = self.current_point()
+        for i in range(self.photo_list.count() if point else 0):
+            item = self.photo_list.item(i)
+            path = item.data(Qt.ItemDataRole.UserRole)
+            off = bad.get((point.name, path))
+            tick = "  ✓ auto" if path in point.auto else "  ✓ marked"
+            text = Path(path).name + (tick if path in point.marks else "")
+            miss = misses.get((point.name, path))
+            if miss is not None:
+                text += f"  {'⚠ ' if off is not None else ''}{miss:,.1f} px off"
+            elif off is not None:
+                text += f"  ⚠ {off:,.1f} {unit} off"
+            item.setText(text)
+            item.setToolTip("" if off is None else "This mark disagrees with the others")
+            item.setData(Qt.ItemDataRole.ForegroundRole, None if off is None else QColor(BAD_TEXT))
+        text = self._readiness(len(bad))
+        if close:
+            text += (f"  ⚠ Clicks close together on {', '.join(close[:4])}"
+                     f"{' and more' if len(close) > 4 else ''}.")
+        self.readiness.setText(text)
+        self._show_accuracy()
+        self._show_live(point is not None and point.name in close)
+
+    def _show_live(self, close: bool) -> None:
+        """This point's differences from the survey, updated with every click."""
+        project, point = self.state.project, self.current_point()
+        cams = self._cameras if point else {}
+        manual = sum(k in cams for k in point.marks if k not in point.auto) if point else 0
+        self.auto_button.setEnabled(manual >= 2)
+        self.auto_button.setToolTip(
+            "Find your marked spot in the other photos" if manual >= 2 else
+            "Calibrate first, then mark 2 or more photos by hand")
+        self.clear_auto_button.setEnabled(bool(point and (point.auto or point.compare)))
+        if not point:
+            self.live.setText("")
+            return
+        now = automark.preview(project, point, cams) if cams else None
+        if not cams:
+            lines = ["Calibrate to see live differences."]
+        elif now is None:
+            lines = ["Mark 2 photos to see the differences."]
+        else:
+            d, parts = project.crs.decimals, []
+            for i, title in enumerate(("East", "North", "Height")):
+                text = f"{title} <b>{now[i]:+.{d}f}</b>"
+                if self._was and f"{self._was[i]:+.{d}f}" != f"{now[i]:+.{d}f}":
+                    text += f" (was {self._was[i]:+.{d}f})"
+                parts.append(text)
+            lines = [f"Off by, from {now[3]} marks ({project.crs.unit}): " + " &nbsp; ".join(parts)]
+        if close:
+            lines.append(f"<span style='color:{BAD_TEXT}'>⚠ These photos were taken close together, "
+                         "so the height is weak. Mark one from farther away.</span>")
+        self.live.setText("<br>".join(lines))
+
+    def auto_mark(self) -> None:
+        point = self.current_point()
+        if point is None:
+            return
+        self._was = (automark.preview(self.state.project, point, self._cameras) or (None,))[:3]
+        actions.auto_mark(self.state, self, point)
+
+    def clear_auto(self) -> None:
+        point = self.current_point()
+        if point is None or not (point.auto or point.compare):
+            return
+        self._was = None
+        point.clear_auto()
+        self.state.touch(self.state.points_changed)
+
+    def _readiness(self, bad: int) -> str:
+        points = self.state.project.points
+        if not points:
+            return ""
+        control = [p for p in points if p.role == ROLE_CONTROL]
+        used = [p for p in points if p.role != ROLE_OFF]
+        notes = []
+        if bad:
+            notes.append("⚠ 1 mark looks off; check it." if bad == 1 else
+                         f"⚠ {bad} marks look off; check them.")
+        if len(control) < 3:
+            notes.append("Use at least 3 control points.")
+        if not any(p.role == ROLE_CHECK for p in points):
+            notes.append("No check points, so the accuracy report can't test the result.")
+        short = sum(len(p.marks) < ENOUGH for p in used)
+        notes.append(f"{short} of {len(used)} points need more marks (at least {ENOUGH} each)."
+                     if short else "Every point has enough marks.")
+        return "  ".join(notes)
+
+    def _photo(self, path: str):
+        return next(p for p in self.state.project.photos if p.path == path)
 
     def _show_photo(self) -> None:
         point, item = self.current_point(), self.photo_list.currentItem()
@@ -313,7 +658,29 @@ class GcpPage(QWidget):
             self.marker.show_image(None)
             return
         path = item.data(Qt.ItemDataRole.UserRole)
-        self.marker.show_image(path, point.marks.get(path))
+        self.marker.show_image(path, point.marks.get(path),
+                               self._predictor.pixel(self._photo(path), point), point.name,
+                               auto=path in point.auto)
+        self._show_marks()
+
+    def _show_marks(self) -> None:
+        """The calculated and auto marks beside the user's own, keeping the zoom."""
+        point, item = self.current_point(), self.photo_list.currentItem()
+        if not point or not item:
+            return
+        path = item.data(Qt.ItemDataRole.UserRole)
+        self.marker.set_marks(point.marks.get(path), path in point.auto, point.compare.get(path),
+                              automark.calculated(self._cameras, point, path))
+
+    def _step_photo(self, by: int) -> None:
+        row = self.photo_list.currentRow() + by
+        if 0 <= row < self.photo_list.count():
+            self.photo_list.setCurrentRow(row)
+
+    def _read_ahead(self, _path: str) -> None:
+        item = self.photo_list.item(self.photo_list.currentRow() + 1)
+        if item:
+            self.marker.preload(item.data(Qt.ItemDataRole.UserRole))
 
     def _mark(self, x: float, y: float) -> None:
         self._store_mark([x, y])
@@ -327,16 +694,11 @@ class GcpPage(QWidget):
         if not point or not item:
             return
         path = item.data(Qt.ItemDataRole.UserRole)
-        if value:
-            point.marks[path] = value
-        else:
-            point.marks.pop(path, None)
-        text = item.text().replace("  ✓ marked", "")
-        if value:
-            name = Path(path).name
-            text = name + "  ✓ marked" + text[len(name):]
-        item.setText(text)
-        self.table.blockSignals(True)
-        self.table.item(self.table.currentRow(), MARKS).setText(str(len(point.marks)))
-        self.table.blockSignals(False)
+        before = automark.preview(self.state.project, point, self._cameras)
+        self._was = before[:3] if before else None
+        point.set_mark(path, value)
+        # The new mark sharpens the guess for the photos still to come.
+        self._predictor = Predictor(self.state.project)
+        self._annotate()
+        self._show_marks()
         self.state.set_modified()

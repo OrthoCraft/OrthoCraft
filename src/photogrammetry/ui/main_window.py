@@ -8,29 +8,30 @@ from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QPixmap
 from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
                                QMainWindow, QMenu,
-                               QMessageBox, QPushButton, QStackedWidget, QStatusBar, QVBoxLayout,
+                               QMessageBox, QPushButton, QScrollArea, QStackedWidget, QStatusBar, QVBoxLayout,
                                QWidget)
 
 from photogrammetry import APP_NAME
-from photogrammetry.core import photos as photos_mod
+from photogrammetry.core import linework as geometry, photos as photos_mod
 from photogrammetry.core import sample
-from photogrammetry.core.project import PROJECT_SUFFIX, Project
+from photogrammetry.core.project import KIND_POINT, KIND_POLYGON, PROJECT_SUFFIX, Project
 
 from . import recent, theme
 from .gcp_page import GcpPage
-from .linework import LineworkPanel
+from .linework_panel import LineworkDock, LineworkPanel
 from .map_page import MapPage
 from .new_project_dialog import NewProjectDialog
 from .photos_page import PhotosPage
-from .process_page import ProcessPage
+from .process_page import SECTIONS, ProcessPage
 from .recent import RecentCard
-from .report_page import ReportPage
+from .report_page import ReportWindow
 from .state import TOOL_PAN, AppState
 from .view3d import View3D
-from .widgets import SideNav, button
+from .widgets import SideNav, SubNav, button
 from .workers import run_task
 
-PAGES = ("Photos", "Control Points", "Processing", "Orthomosaic", "3D View", "Report")
+PAGES = ("Photos", "Control Points", "Processing", "Orthomosaic", "3D View")
+DRAWING_PAGES = ("Orthomosaic", "3D View")
 FILTER = f"Photogrammetry project (*{PROJECT_SUFFIX})"
 
 
@@ -38,23 +39,40 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.state = AppState()
+        self._open_section = None
         self.resize(1400, 880)
 
         self.setAcceptDrops(True)
         self.nav = SideNav(PAGES)
+        self.sub_nav = SubNav(SECTIONS)
+        self.nav.insert_below(PAGES.index("Processing"), self.sub_nav)
 
         self.photos_page = PhotosPage(self.state)
         self.gcp_page = GcpPage(self.state)
         self.process_page = ProcessPage(self.state)
         self.map_page = MapPage(self.state)
         self.view3d = View3D(self.state)
-        self.report_page = ReportPage(self.state)
+        self.linework = LineworkPanel(self.state)
+        self.linework.hide()
+        self.map_page.dock = LineworkDock(self.linework, self.map_page, self.map_page.row,
+                                          self.map_page.linework_slot, self.map_page.map,
+                                          other=self.map_page.color_button)
+        self.view3d.dock = LineworkDock(self.linework, self.view3d, self.view3d.row,
+                                        self.view3d.linework_slot, self.view3d.plotter.interactor)
+        self.map_page.map.line_menu.connect(self.linework.view_menu)
+        self.view3d.line_menu.connect(self.linework.view_menu)
+        self.state.line_finished.connect(self._line_saved)
+        self.report_window = ReportWindow(self.state, self)
         self.stack = QStackedWidget()
         for page in (self.photos_page, self.gcp_page, self.process_page,
-                     self._with_tools(self.map_page), self._with_tools(self.view3d),
-                     self.report_page):
+                     self.map_page, self.view3d):
             self.stack.addWidget(page)
         self.nav.currentRowChanged.connect(self._go)
+        self.sub_nav.chosen.connect(self._section)
+        self.process_page.go_to.connect(self.nav.setCurrentRow)
+        self.process_page.area_requested.connect(self._draw_area)
+        processing = self.nav.items[PAGES.index("Processing")]
+        self.process_page.progressed.connect(processing.set_count)
 
         # The status bar sits beside the sidebar, not under it.
         self.status = QStatusBar()
@@ -81,6 +99,11 @@ class MainWindow(QMainWindow):
                        self.state.points_changed):
             signal.connect(self._counts)
         self.photos_page.next_requested.connect(self._leave_photos)
+        # Only moves on; processing is started from its own page.
+        self.gcp_page.next_requested.connect(lambda: self.nav.setCurrentRow(2))
+        self.gcp_page.report_requested.connect(self.report_window.open)
+        self.process_page.report_requested.connect(lambda: self.report_window.open())
+        self.process_page.dense_report_requested.connect(lambda: self.report_window.open("dense"))
         # Autosave: a moment after the last change, so a burst of edits is one write.
         self.autosave = QTimer(self, singleShot=True, interval=1500)
         self.autosave.timeout.connect(self._autosave)
@@ -146,19 +169,40 @@ class MainWindow(QMainWindow):
         self._set_stage("all")
         self.nav.setCurrentRow(1)
 
-    def _with_tools(self, view: QWidget) -> QWidget:
-        holder = QWidget()
-        row = QHBoxLayout(holder)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.addWidget(view, 1)
-        row.addWidget(LineworkPanel(self.state))
-        return holder
-
     def _go(self, index: int) -> None:
-        # Leaving the drawing pages drops the tool, so a stray click can't add linework.
-        if PAGES[index] not in ("Orthomosaic", "3D View"):
+        # Leaving the drawing pages drops the tool, so a stray click can't add or move lines.
+        if PAGES[index] not in DRAWING_PAGES:
             self.state.set_tool(TOOL_PAN)
         self.stack.setCurrentIndex(index)
+        # An entry under Processing is lit only while that page is showing.
+        self.sub_nav.light(self._open_section if PAGES[index] == "Processing" else None)
+
+    def _section(self, key) -> None:
+        """An entry under Processing was clicked, from this page or another."""
+        here = self.nav.currentRow() == PAGES.index("Processing")
+        if key is None and not here:  # never closes a card from another page
+            key = self._open_section
+        self._open_section = key
+        self.nav.setCurrentRow(PAGES.index("Processing"))
+        self.sub_nav.light(key)
+        self.process_page.show_section(key)
+
+    def _draw_area(self) -> None:
+        self.nav.setCurrentRow(PAGES.index("Orthomosaic"))
+        self.state.set_tool(KIND_POLYGON)
+        self.state.features_changed.emit()
+        self.state.message.emit("Click around the ground you want, then press Enter to close the outline.")
+
+    def _line_saved(self, index: int) -> None:
+        """A finished line is written at once, and says so."""
+        saved = self._autosave()
+        project = self.state.project
+        f = project.features[index]
+        size = "" if f.kind == KIND_POINT else (
+            f", {geometry.length(f, geometry.TOLERANCE[project.crs.unit] * 3):,.1f} "
+            f"{project.crs.unit}")
+        self.state.message.emit(
+            f"{self.state.name_of(index)} {'saved' if saved else 'added'}{size}")
 
     def _sidebar(self) -> QWidget:
         rail = QFrame()
@@ -181,8 +225,21 @@ class MainWindow(QMainWindow):
         brand.addWidget(self.title_label, 1)
         column.addLayout(brand)
         column.addSpacing(12)
-        column.addWidget(self.nav)
-        column.addStretch(1)
+        # The list of pages scrolls in a short window; the file buttons stay put.
+        pages = QScrollArea()
+        pages.setObjectName("pages")
+        pages.setWidgetResizable(True)
+        pages.setFrameShape(QScrollArea.Shape.NoFrame)
+        pages.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        holder = QWidget()
+        inner = QVBoxLayout(holder)
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.addWidget(self.nav)
+        inner.addStretch(1)
+        pages.setWidget(holder)
+        pages.viewport().setAutoFillBackground(False)
+        holder.setAutoFillBackground(False)
+        column.addWidget(pages, 1)
 
         self.saved_label = QLabel(objectName="saved")
         column.addWidget(self.saved_label, 0, Qt.AlignmentFlag.AlignHCenter)
@@ -257,6 +314,12 @@ class MainWindow(QMainWindow):
     # Project files -------------------------------------------------------
 
     def _confirm_discard(self) -> bool:
+        if self.process_page.busy:
+            B = QMessageBox.StandardButton
+            if QMessageBox.question(self, APP_NAME, "Processing is still running. Stop it?",
+                                    B.Yes | B.Cancel, B.Cancel) != B.Yes:
+                return False
+            self.process_page.cancel(wait=True)
         if not self.state.modified or (self.state.path and self._autosave()):
             return True
         B = QMessageBox.StandardButton
@@ -342,4 +405,7 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         self.view3d.shutdown()
+        if self.view3d.card is not None:
+            self.view3d.card.clear()
+        self.process_page.sparse.shutdown()
         event.accept()

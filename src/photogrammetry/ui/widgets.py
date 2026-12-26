@@ -108,6 +108,14 @@ class ChipRow(QWidget):
     def currentData(self) -> str:
         return self._items[self._index][1]
 
+    def set_empty(self, index: int, empty: bool) -> None:
+        """Grey a choice with nothing behind it yet. It can still be picked."""
+        b = self._group.button(index)
+        if bool(b.property("empty")) != empty:
+            b.setProperty("empty", empty)
+            b.style().unpolish(b)
+            b.style().polish(b)
+
     def currentText(self) -> str:
         return self._items[self._index][0]
 
@@ -176,6 +184,9 @@ class SideNav(QWidget):
             column.addWidget(item)
         self._group.idClicked.connect(self.setCurrentRow)
 
+    def insert_below(self, index: int, widget: QWidget) -> None:
+        self.layout().insertWidget(index + 1, widget)
+
     def currentRow(self) -> int:
         return self._row
 
@@ -184,6 +195,62 @@ class SideNav(QWidget):
         if index != self._row:
             self._row = index
             self.currentRowChanged.emit(index)
+
+
+class SubNav(QWidget):
+    """Indented entries under a sidebar item. Clicking the chosen one closes it."""
+
+    chosen = Signal(object)  # the entry's key, or None
+
+    def __init__(self, items):
+        super().__init__()
+        column = QVBoxLayout(self)
+        column.setContentsMargins(14, 0, 0, 4)
+        column.setSpacing(1)
+        self.buttons = {}
+        for key, title in items:
+            b = QPushButton(title.replace(" & ", "\n& ").replace("&", "&&"), objectName="sub")
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda on, k=key: self._pick(k if on else None))
+            column.addWidget(b)
+            self.buttons[key] = b
+
+    def _pick(self, key) -> None:
+        self.light(key)
+        self.chosen.emit(key)
+
+    def light(self, key) -> None:
+        for k, b in self.buttons.items():
+            b.setChecked(k == key)
+
+
+class OnOff(ChipRow):
+    """Off and On side by side, for a setting beside its label."""
+
+    toggled = Signal(bool)
+
+    def __init__(self):
+        super().__init__((("Off", "off"), ("On", "on")))
+        self.setObjectName("segment")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.layout().setContentsMargins(3, 3, 3, 3)
+        self.layout().setSpacing(2)
+        self.setFixedWidth(104)
+        for b in self._group.buttons():
+            b.setAutoDefault(False)  # Enter in a dialog mustn't press it
+        self.currentIndexChanged.connect(lambda i: self.toggled.emit(i == 1))
+
+    def isChecked(self) -> bool:
+        return self._index == 1
+
+    def setChecked(self, on: bool) -> None:
+        self.setCurrentIndex(int(on))
+
+    def click(self) -> None:
+        """Change to the other choice."""
+        if self.isEnabled():
+            self.setChecked(not self.isChecked())
 
 
 def scroll_below_header(table) -> None:

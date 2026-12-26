@@ -8,59 +8,76 @@ from __future__ import annotations
 
 import base64
 import io
-from datetime import date
+import json
+import math
+from datetime import date, datetime
 from html import escape
+from pathlib import Path
 
 import numpy as np
 from matplotlib.colors import BoundaryNorm, ListedColormap
 from matplotlib.figure import Figure
+from matplotlib.patches import Patch
 
-from . import report
-from .project import ROLE_CHECK, ROLE_CONTROL, Project
+from .. import __version__
+from . import deliverables, densereport, report, report_art, thin
+from .changes import DENSE_STALE, ORTHO_STALE
+from .options import DENSITIES, ENGINES, CalibrationOptions
+from .log import duration
+from .preview import full_is_current, preview_is_current
+from .project import UNITS, ROLE_CHECK, ROLE_CONTROL, Project
 from .raster import Raster
 
 INK, MUTED, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
 BLUE, ORANGE, AQUA = "#257de0", "#f47230", "#00b894"
 # One hue, light to dark, for overlap counts 1, 2, 3, 4, 5+.
 OVERLAP_COLORS = ["#d6efd9", "#aad9b1", "#73bb83", "#3f9457", "#1c5c33"]
-STATUS = {report.PASS: ("#006c10", "✓ Pass"), report.WARN: ("#8a5a00", "! Review"),
-          report.FAIL: ("#b32425", "✕ Fail"), report.NONE: (MUTED, "– Not rated")}
+# Text and background of each result.
+STATUS = {report.PASS: ("#0d5c1c", "#d7f0d9", "✓ Pass"),
+          report.WARN: ("#7a4f00", "#ffedc2", "! Review"),
+          report.FAIL: ("#96191b", "#fbdad6", "✕ Fail"),
+          report.NONE: ("#4d5a51", "#eceeec", "– Not rated")}
+HEAD_BG, STRIPE, BOLD_BG, PAPER = "#cde6d2", "#f3f9f3", "#e4f2e6", "#f5faf5"
 
-WIDTH = 660
+WIDTH = report_art.WIDTH
 
 
-def render(project: Project) -> str:
+def render(project: Project, progress=lambda f: None) -> str:
     r, crs = project.results, project.crs
-    parts = [f"""<html><head><style>
+    parts = [f"""<html><head><title>{escape(project.name)}</title><style>
 body {{ font-family: 'Segoe UI', Arial; font-size: 10pt; color: {INK}; }}
-h1 {{ font-size: 20pt; font-weight: 600; margin-bottom: 0; color: #235c38; }}
-h2 {{ font-size: 13pt; font-weight: 600; color: #2f7d4a; margin-top: 26px; margin-bottom: 6px; }}
-h3 {{ font-size: 10pt; font-weight: 600; margin-top: 14px; margin-bottom: 4px; }}
+h2 {{ margin-top: 20px; margin-bottom: 8px; }}
+h3 {{ margin-top: 12px; margin-bottom: 6px; }}
 p.note {{ color: {MUTED}; }}
-th {{ color: {MUTED}; font-weight: normal; text-align: left; }}
+th {{ color: #1f4a32; font-weight: 600; text-align: left; }}
 </style></head><body>"""]
     add = parts.append
-    add(f"<h1>{escape(project.name)}</h1><p class='note'>Accuracy and precision report, "
-        f"{date.today():%B %d, %Y}</p>")
+    add("<p align='center'>" + report_art.banner(
+        project.name, "Accuracy and Precision Report",
+        f"{date.today():%B} {date.today().day}, {date.today().year}  ·  {crs.name}") + "</p>")
     if r.simulated:
-        add("<table width='100%' cellpadding='8' bgcolor='#fff0cc'><tr><td><b>Simulated data.</b> "
-            "Generated to demonstrate the software. These are not survey results.</td></tr></table>")
+        add(_callout("<b>Simulated data.</b> Generated to demonstrate the software. "
+                     "These are not survey results."))
     if not r.cameras:
-        add("<p>There are no results to report yet. This report fills in after the photos "
-            "are aligned.</p>")
+        add(_note("There are no results to report yet. This report fills in after the photos "
+                  "are aligned."))
         add(_table(["", ""], [["Photos imported", str(len(project.photos))],
                               ["Photos with GPS", str(sum(p.geolocated for p in project.photos))],
                               ["Ground points", str(len(project.points))],
-                              ["Coordinate system", crs.name]]))
+                              ["Coordinate system", crs.name],
+                              ["App version", __version__]]))
         add("</body></html>")
         return "".join(parts)
 
     u = crs.unit
     calibrated = [c for c in r.cameras if c.calibrated]
-    add("<h2>Summary</h2>")
+    add(_heading("Summary"))
+    add(_tiles(project))
     epsg = f" (EPSG:{crs.epsg})" if crs.epsg else ""
     rows = [["Coordinate system", escape(crs.name) + epsg],
-            ["Vertical datum", escape(crs.vertical)], ["Unit", u]]
+            ["Vertical datum", escape(crs.vertical) + (f" ({crs.geoid} applied to photo heights)"
+                                                        if crs.geoid else "")], ["Unit", u]]
+    rows.append(["App version", __version__])
     if r.gsd:
         rows.append(["Ground sampling distance", f"{r.gsd:.3f} {u}"])
     if r.area:
@@ -69,15 +86,19 @@ th {{ color: {MUTED}; font-weight: normal; text-align: left; }}
         rows.append(["Tie points", f"{r.tie_points:,}"])
     add(_table(["", ""], rows))
 
-    add("<h2>Quality check</h2>")
+    dense = densereport.read(project, progress)
+    checks = report.quality_checks(project)
+    if dense is not None:
+        checks.append(_dense_check(project, dense))
+    add(_heading("Quality check"))
     add(_table(["Check", "Result", "Detail"],
-               [[c.title, f"<b><font color='{STATUS[c.status][0]}'>{STATUS[c.status][1]}</font></b>",
-                 escape(c.detail)] for c in report.quality_checks(project)]))
+               [[f"<b>{c.title}</b>", _Pill(c.status), escape(c.detail)] for c in checks]))
 
-    add("<h2>Preview</h2>")
-    add(_preview(project))
+    if CalibrationOptions.of(project).ortho_preview:
+        add(_heading("Preview"))
+        add(_preview(project))
 
-    add("<h2>Image calibration details</h2>")
+    add(_heading("Image calibration details"))
     located = sum(c.initial is not None for c in r.cameras)
     add(_table(["", "Images"], [
         ["Total", str(len(r.cameras))], ["Calibrated", str(len(calibrated))],
@@ -85,14 +106,14 @@ th {{ color: {MUTED}; font-weight: normal; text-align: left; }}
         ["Not calibrated", ", ".join(escape(c.photo) for c in r.cameras if not c.calibrated) or "None"],
     ]))
 
-    add("<h2>Initial image positions</h2>")
+    add(_heading("Initial image positions"))
     add(_figure(_initial_positions(project)))
-    add("<h2>Computed image positions</h2>")
+    add(_heading("Computed image positions"))
     add(_figure(_computed_positions(project)))
-    add(f"<p class='note'>Lines run from the initial to the computed position, "
-        f"exaggerated {_exaggeration(project):,.0f} times.</p>")
+    add(_note("Lines run from the initial to the computed position, "
+              f"exaggerated {_exaggeration(project):,.0f} times."))
 
-    add("<h2>Absolute camera position and orientation uncertainties</h2>")
+    add(_heading("Camera position and orientation uncertainties"))
     unc = report.uncertainties(project)
     if unc:
         mean, sigma = unc
@@ -101,17 +122,17 @@ th {{ color: {MUTED}; font-weight: normal; text-align: left; }}
         add(_table(head, [["Mean", *(f.format(v) for f, v in zip(fmt, mean))],
                           ["Sigma", *(f.format(v) for f, v in zip(fmt, sigma))]]))
     else:
-        add("<p>Not available.</p>")
+        add(_note("Not available."))
 
-    add("<h2>Camera overlap</h2>")
-    add(_figure(_overlap(project)) if project.products.overlap else "<p>Not available.</p>")
+    add(_heading("Camera overlap"))
+    add(_figure(_overlap(project)) if project.products.overlap else _note("Not available."))
 
-    add("<h2>Geolocation</h2>")
+    add(_heading("Geolocation"))
     for role, title in ((ROLE_CONTROL, "Ground control points"), (ROLE_CHECK, "Check points")):
-        add(f"<h3>{title}</h3>")
+        add(_subheading(title))
         add(_points(project, role))
 
-    add("<h3>Geolocation variance</h3>")
+    add(_subheading("Geolocation variance"))
     var = report.geolocation_variance(project)
     if var:
         edges, pct = var
@@ -123,32 +144,308 @@ th {{ color: {MUTED}; font-weight: normal; text-align: left; }}
             rows.append([f"<b>{label} ({u})</b>", *(f"<b>{v:.{d}f}</b>" for v in vals)])
         add(_table([f"Error interval ({u})", "E (% of images)", "N (% of images)",
                     "Z (% of images)"], rows))
-        add("<p class='note'>Error is the initial position minus the computed position.</p>")
+        add(_note("Error is the initial position minus the computed position."))
     else:
-        add("<p>Not available.</p>")
+        add(_note("Not available."))
 
-    add("<h3>Relative geolocation variance</h3>")
+    add(_subheading("Relative geolocation variance"))
     rel = report.relative_variance(project)
     if rel is not None:
         add(_table(["Error within", "E (% of images)", "N (% of images)", "Z (% of images)"],
                    [[f"{k} x stated accuracy", *(f"{v:.1f}" for v in row)]
                     for k, row in enumerate(rel, 1)]))
-        add("<p class='note'>If stated accuracies are realistic, about 68%, 95% and 99.7% "
-            "of images fall within 1, 2 and 3 times.</p>")
+        add(_note("If stated accuracies are realistic, about 68%, 95% and 99.7% "
+                  "of images fall within 1, 2 and 3 times."))
     else:
-        add("<p>Not available. The photos have no stated position accuracy.</p>")
+        add(_note("Not available. The photos have no stated position accuracy."))
+    if dense is not None:
+        add(_dense(project, dense))
+    add(_deliverables(project))
     add("</body></html>")
     return "".join(parts)
 
 
+def _dense_check(project: Project, dense) -> report.Check:
+    """The cloud's heights against the surveyed ones, rated like the check points."""
+    unit, gsd = project.crs.unit, project.results.gsd
+    rows = densereport.height_rows(project, dense)
+    check = densereport.rms(rows, ROLE_CHECK)
+    title = "Dense cloud heights"
+    if check is None:
+        control = densereport.rms(rows, ROLE_CONTROL)
+        if control is None:
+            return report.Check(title, report.WARN, "No surveyed points with cloud around them")
+        return report.Check(title, report.WARN,
+                            f"{control[0]} control points, RMSE {control[1]:.3f} {unit} vertical. "
+                            "Not an independent check: there are no check points")
+    n, worst = check
+    status, limit = report.NONE, ""
+    if gsd:
+        status = (report.PASS if worst <= 3 * gsd else
+                  report.WARN if worst <= 6 * gsd else report.FAIL)
+        limit = f" (target: within 3 x GSD, {3 * gsd:.3f} {unit})"
+    return report.Check(title, status,
+                        f"{n} check points, RMSE {worst:.3f} {unit} vertical{limit}")
+
+
+def _dense(project: Project, dense) -> str:
+    u, d = project.crs.unit, project.crs.decimals
+    out = [_heading("Dense point cloud", "dense")]
+    if project.settings.get(DENSE_STALE):
+        out.append(_callout("The calibration changed after this cloud was made. "
+                            "Run Dense Point Cloud again."))
+    rows = [["Points", f"{dense.points:,}"],
+            ["Average density", f"{dense.mean_density:,.{0 if dense.mean_density >= 10 else 1}f} "
+                                f"points per sq {u}"],
+            ["Average spacing", f"{dense.spacing:.2f} {u}"],
+            ["Area covered", f"{dense.area:,.0f} sq {u}"]]
+    if dense.removed is not None:
+        share = dense.removed / max(dense.removed + dense.points, 1)
+        rows.append(["Noise points removed", f"{dense.removed:,} ({share:.1%})"])
+    used = _dense_settings(project.settings.get("dense_used"))
+    if used:
+        rows.append(["Settings", used])
+    made = datetime.fromisoformat(dense.finished)
+    when = f"{made:%B} {made.day}, {made.year} at {made.hour % 12 or 12}:{made:%M %p}"
+    if dense.seconds:
+        rows.append(["Processing time", f"{duration(dense.seconds)}, finished {when}"])
+    else:
+        rows.append(["Finished", when])
+    out.append(_table(["", ""], rows))
+    out.append(_thinning(project, dense))
+    out.append(_subheading(f"Point density (points per sq {u})"))
+    out.append(_figure(_density(project, dense)))
+    out.append(_note("White areas inside the site have no points."))
+
+    out.append(_subheading("Heights at surveyed points"))
+    heights = densereport.height_rows(project, dense)
+    if not heights:
+        out.append(_note("There are no control or check points with an elevation."))
+        return "".join(out)
+    body = [[escape(p.name), "Control" if p.role == ROLE_CONTROL else "Check", f"{p.z:.{d}f}",
+             "–" if z is None else f"{z:.{d}f}", "–" if x is None else f"{x:+.{d}f}"]
+            for p, z, x in heights]
+    for role, name in ((ROLE_CONTROL, "control"), (ROLE_CHECK, "check")):
+        found = densereport.rms(heights, role)
+        if found:
+            body.append([f"<b>RMS error, {name}</b>", "", "", "", f"<b>{found[1]:.{d}f}</b>"])
+    out.append(_table(["Point", "Type", f"Surveyed Z ({u})", f"Cloud Z ({u})",
+                       f"Difference ({u})"], body))
+    out.append(_note("Difference is the cloud height minus the surveyed height."))
+    return "".join(out)
+
+
+def _thinning(project: Project, dense) -> str:
+    """What thinning took out of the cloud, to show nothing that matters went with it."""
+    u, d = project.crs.unit, project.crs.decimals
+    try:
+        made = json.loads(thin.record_path(project.products.dense).read_text())
+    except (OSError, ValueError):
+        return _subheading("Thinning") + _note("No thinning record: thinning was off, or the "
+                                               "cloud was made before records were kept.")
+    share = lambda n: f"{n:,} ({n / max(made['before'], 1):.1%})"
+    squares = max(made["ground_squares"], 1)
+    rows = [["Points before", f"{made['before']:,}"], ["Points kept", share(made["after"])],
+            ["Dropped on flat surfaces", share(made["flat_dropped"])],
+            ["Dropped in vegetation", share(made["vegetation_dropped"])],
+            ["Spacing kept on flat surfaces", f"{made['widest_spacing'] / UNITS[u]:.2f} {u}"],
+            ["Ground squares left empty", f"{made['lost_squares']:,} of {made['ground_squares']:,}"],
+            [f"Squares whose top fell or bottom rose over {thin.STEP / UNITS[u]:.2f} {u}",
+             f"{made['changed_squares']:,} ({made['changed_squares'] / squares:.2%})"],
+            ["Area boundary", "Drawn outline used" if made.get("area_outlines") else "None"]]
+    out = [_subheading("Thinning"), _table(["", ""], rows),
+           _note(f"Ground squares are {thin.GROUND / UNITS[u]:.2f} {u} across.")]
+    if made["marks"]:
+        body = [[escape(name), f"{old:,}", f"{new:,}",
+                 "–" if a is None or b is None else f"{b - a:+.{d}f}"]
+                for name, old, new, a, b in made["marks"]]
+        out.append(_table(["Point", "Points nearby before", "After",
+                           f"Height change ({u})"], body))
+        out.append(_note(f"Within {thin.NEAR / UNITS[u]:.2f} {u} of each surveyed point."))
+    return "".join(out)
+
+
+def _deliverables(project: Project) -> str:
+    """The exported files, checked by reading them back."""
+    found = deliverables.files(project)
+    if not found:
+        return ""
+    u, d = project.crs.unit, project.crs.decimals
+    out = [_heading("Deliverables", "deliverables")]
+    if project.settings.get(ORTHO_STALE):
+        out.append(_callout("The calibration or dense cloud changed after these files were made. "
+                            "Run Orthomosaic again before handing them on."))
+    body = []
+    for f in found:
+        made = f"{f.made:%b} {f.made.day}, {f.made.hour % 12 or 12}:{f.made:%M %p}"
+        note = f"<b><font color='#a15c00'>{f.note}</font></b>" if f.note else "OK"
+        body.append([escape(f.name), made, f.detail or "–", escape(f.system) or "–", note])
+    out.append(_table(["File", "Made", "Size", "Coordinate system", "Status"], body))
+
+    points = sorted(densereport.surveyed(project), key=lambda p: p.role != ROLE_CONTROL)
+    read = deliverables.heights(project, points)
+    if read:
+        out.append(_subheading(f"Heights at surveyed points (file minus surveyed, {u})"))
+        kind = lambda p: "Control" if p.role == ROLE_CONTROL else "Check"
+        off = {name: [(p, z, None if z is None else z - p.z) for p, z in values]
+               for name, values in read.items()}
+        body = [[escape(p.name), kind(p),
+                 *("–" if rows[i][2] is None else f"{rows[i][2]:+.{d}f}" for rows in off.values())]
+                for i, p in enumerate(points)]
+        for role, label in ((ROLE_CONTROL, "control"), (ROLE_CHECK, "check")):
+            found_rms = [densereport.rms(rows, role) for rows in off.values()]
+            if any(found_rms):
+                body.append([f"<b>RMS error, {label}</b>", "",
+                             *(f"<b>{x[1]:.{d}f}</b>" if x else "–" for x in found_rms)])
+        out.append(_table(["Point", "Type", *off], body))
+        out.append(_note("The ground model removes buildings, cars and plants, so compare it "
+                         "only at points on the ground."))
+    fit = deliverables.contour_fit(project)
+    if fit:
+        out.append(_note(f"Contour lines against the ground model: half their vertices are within "
+                         f"{fit[0]:.{d}f} {u}, and 95% within {fit[1]:.{d}f} {u}. Lines are drawn "
+                         "from a smoothed copy of the ground, so they won't match exactly."))
+
+    pictures = deliverables.chips(project, points)
+    if pictures:
+        out.append(_subheading("Surveyed positions on the orthomosaic"))
+        columns = 4
+        rows = -(-len(pictures) // columns)
+        fig = Figure(figsize=(8, 2.15 * rows), dpi=110)
+        for i, (p, picture) in enumerate(pictures):
+            ax = fig.add_subplot(rows, columns, i + 1)
+            ax.imshow(picture, extent=(-1, 1, -1, 1))
+            for xs, ys in (((-1, -0.15), (0, 0)), ((0.15, 1), (0, 0)),
+                           ((0, 0), (-1, -0.15)), ((0, 0), (0.15, 1))):
+                ax.plot(xs, ys, color="#ff2d8a", linewidth=0.8)
+            ax.set_title(f"{p.name} ({kind_of(p)})", fontsize=8)
+            ax.set_axis_off()
+        fig.tight_layout()
+        out.append(_figure(fig))
+        out.append(_note(f"Each picture is {2 * deliverables.CHIP / UNITS[u]:.1f} {u} across. The "
+                         "lines point at the surveyed position: the target or mark should sit "
+                         "where they would cross. This is for you to judge by eye."))
+    return "".join(out)
+
+
+def kind_of(p) -> str:
+    return "control" if p.role == ROLE_CONTROL else "check"
+
+
+def _dense_settings(used: dict | None) -> str:
+    if not used:
+        return ""
+    engine = dict(ENGINES)[used.get("engine", "colmap")]
+    parts = [f"Engine {engine}"]
+    if used.get("scale"):
+        parts.append(f"Image Scale 1/{round(1 / used['scale'])}" if used["scale"] < 1
+                     else "Image Scale Full")
+    density = {key: title for key, title, _ in DENSITIES}.get(used.get("density"))
+    if density:
+        parts.append(f"Point Density {density.split(' (')[0]}")
+    if "min_matches" in used:
+        parts.append(f"Minimum Matches {used['min_matches']}")
+    if "noise" in used:
+        parts.append(f"Noise Filtering {used['noise'].title()}")
+    if "window" in used and engine != "OpenMVS":
+        parts.append(f"Matching Window Size {used['window']} × {used['window']}")
+    if "cross_check" in used:
+        parts.append(f"Cross-Check {'On' if used['cross_check'] else 'Off'}")
+    return ", ".join(parts)
+
+
+def _nice(value: float) -> float:
+    magnitude = 10 ** np.floor(np.log10(max(value, 1e-9)))
+    return float(min((k * magnitude for k in (1, 2, 2.5, 5, 10)), key=lambda x: abs(x - value)))
+
+
+def _density(project: Project, dense) -> Figure:
+    fig, ax = _axes(project)
+    filled = dense.density[dense.density > 0]
+    middle = float(np.median(filled)) if filled.size else 1.0
+    edges = sorted({_nice(middle * k) for k in (0.25, 0.5, 1.0, 1.5)})
+    colors = OVERLAP_COLORS[-(len(edges) + 1):]
+    ax.imshow(np.ma.masked_equal(dense.density, 0), extent=dense.extent, origin="lower",
+              cmap=ListedColormap(colors), norm=BoundaryNorm([0, *edges, 1e12], len(colors)),
+              interpolation="nearest")
+    ax.grid(False)
+    _ground_points(ax, project)
+    labels = [f"Under {edges[0]:g}", *(f"{a:g} to {b:g}" for a, b in zip(edges, edges[1:])),
+              f"Over {edges[-1]:g}"]
+    handles, names = ax.get_legend_handles_labels()
+    handles += [Patch(color=c) for c in colors]
+    ax.legend(handles, names + labels, loc="upper left", bbox_to_anchor=(0, 1.14), ncols=4,
+              frameon=False, fontsize=8, labelcolor=INK, borderaxespad=0)
+    return fig
+
+
+def _heading(title: str, anchor: str = "") -> str:
+    mark = f"<a name='{anchor}'></a>" if anchor else ""
+    return f"<h2 align='center'>{mark}{report_art.band(title)}</h2>"
+
+
+def _subheading(title: str) -> str:
+    return f"<h3 align='center'>{report_art.subband(title)}</h3>"
+
+
+def _block(cell: str, background: str = "") -> str:
+    """Something kept to the width of the headings."""
+    colour = f" bgcolor='{background}'" if background else ""
+    return (f"<table align='center' width='{WIDTH}' cellpadding='7' cellspacing='0'>"
+            f"<tr><td{colour}>{cell}</td></tr></table>")
+
+
+def _note(text: str) -> str:
+    return _block(f"<font color='{MUTED}'>{text}</font>")
+
+
+def _callout(text: str) -> str:
+    return _block(text, "#fff0cc")
+
+
+class _Pill(str):
+    """A result cell, coloured by how it went."""
+
+    def __new__(cls, status: str):
+        colour, background, words = STATUS[status]
+        cell = super().__new__(cls, f"<b><font color='{colour}'>{words}</font></b>")
+        cell.background = background
+        return cell
+
+
 def _table(head: list[str], rows: list[list[str]]) -> str:
-    line = f"border-bottom: 1px solid {GRID};"
-    out = ["<table width='100%' cellpadding='5' cellspacing='0'>"]
+    out = [f"<table align='center' width='{WIDTH}' cellpadding='6' cellspacing='0'>"]
     if any(head):
-        out.append("<tr>" + "".join(f"<th style='{line}'>{h}</th>" for h in head) + "</tr>")
-    for row in rows:
-        out.append("<tr>" + "".join(f"<td style='{line}'>{c}</td>" for c in row) + "</tr>")
+        out.append("<tr>" + "".join(f"<th bgcolor='{HEAD_BG}'>{h}</th>" for h in head) + "</tr>")
+    for i, row in enumerate(rows):
+        total = str(row[0]).startswith("<b>") and head[0] != "Check"
+        shade = BOLD_BG if total else STRIPE if i % 2 else "#ffffff"
+        out.append("<tr>" + "".join(
+            f"<td bgcolor='{getattr(c, 'background', shade)}'>{c}</td>" for c in row) + "</tr>")
     return "".join(out) + "</table>"
+
+
+def _tiles(project: Project) -> str:
+    """The figures people look for first, large."""
+    r, u, d = project.results, project.crs.unit, project.crs.decimals
+    calibrated = sum(c.calibrated for c in r.cameras)
+    tiles = [("Photos calibrated", f"{calibrated} / {len(r.cameras)}", "")]
+    if r.gsd:
+        tiles.append(("Ground sampling distance", f"{r.gsd:.3f}", u))
+    for role, title in ((ROLE_CONTROL, "Control RMS error"), (ROLE_CHECK, "Check RMS error")):
+        off = [math.dist(r.points[p.name].computed, (p.e, p.n, p.z))
+               for p in project.points if p.role == role and p.name in r.points]
+        if off:
+            rms = math.sqrt(sum(v * v for v in off) / len(off))
+            tiles.append((title, f"{rms:.{d}f}", u))
+    cells = "".join(
+        f"<td align='center' bgcolor='{BOLD_BG}' width='{WIDTH // len(tiles) - 8}'>"
+        f"<span style='color: #2f6b43; font-size: 19pt; font-weight: 700;'>{value}</span>"
+        f"<span style='color: {MUTED};'> {unit}</span><br>"
+        f"<span style='color: {MUTED}; font-size: 8.5pt;'>{title}</span></td>"
+        for title, value, unit in tiles)
+    return (f"<table align='center' width='{WIDTH}' cellpadding='9' cellspacing='6'>"
+            f"<tr>{cells}</tr></table>")
 
 
 def _interval(a: float, b: float, d: int) -> str:
@@ -162,7 +459,7 @@ def _interval(a: float, b: float, d: int) -> str:
 def _points(project: Project, role: str) -> str:
     rows = report.point_rows(project, role)
     if not rows:
-        return "<p>None.</p>"
+        return _note("None.")
     u, d = project.crs.unit, project.crs.decimals
     body = [[escape(x.name), *(f"{v:+.{d}f}" for v in x.error),
              "–" if x.reprojection_px is None else f"{x.reprojection_px:.2f}", str(x.images)]
@@ -176,13 +473,14 @@ def _points(project: Project, role: str) -> str:
 
 def _figure(fig: Figure) -> str:
     buf = io.BytesIO()
-    fig.savefig(buf, format="png", dpi=200, facecolor="white")
+    fig.savefig(buf, format="png", dpi=200, facecolor=PAPER)
     data = base64.b64encode(buf.getvalue()).decode()
     w, h = fig.get_size_inches()
-    return f"<p><img src='data:image/png;base64,{data}' width='{WIDTH}' height='{round(WIDTH * h / w)}'></p>"
+    return (f"<p align='center'><img src='data:image/png;base64,{data}' width='{WIDTH}' "
+            f"height='{round(WIDTH * h / w)}'></p>")
 
 
-def _axes(project: Project, height: float = 4.6):
+def _axes(project: Project, height: float = 4.2):
     fig = Figure(figsize=(7.6, height), layout="constrained")
     ax = fig.add_subplot()
     ax.set_aspect("equal", adjustable="datalim")
@@ -195,6 +493,7 @@ def _axes(project: Project, height: float = 4.6):
 def _style(ax) -> None:
     ax.grid(color=GRID, linewidth=0.6)
     ax.set_axisbelow(True)
+    ax.set_facecolor("white")
     for side in ("top", "right"):
         ax.spines[side].set_visible(False)
     for side in ("left", "bottom"):
@@ -257,11 +556,22 @@ def _computed_positions(project: Project) -> Figure:
 
 
 def _preview(project: Project) -> str:
-    items = [(t, p) for t, p in (("Orthomosaic", project.products.orthomosaic),
-                                 ("Sparse surface model, before densification",
-                                  project.products.sparse_dsm)) if p]
+    products = project.products
+    stale = bool(project.settings.get(ORTHO_STALE))
+    items = []
+    if full_is_current(project):
+        items.append(("Orthomosaic", products.orthomosaic))
+    elif preview_is_current(project):
+        items.append(("Preview, low resolution", products.preview))
+    elif products.orthomosaic:
+        items.append(("Orthomosaic, not current" if stale else "Orthomosaic", products.orthomosaic))
+    if products.dsm and not stale:
+        items.append(("Surface model, from the dense point cloud", products.dsm))
+    if products.sparse_dsm and not stale:
+        items.append(("Sparse surface model, before densification", products.sparse_dsm))
+    items = [(t, p) for t, p in items if Path(p).exists()]
     if not items:
-        return "<p>Not available.</p>"
+        return _note("Not available.")
     fig = Figure(figsize=(7.6, 3.3), layout="constrained")
     for i, (title, path) in enumerate(items, 1):
         ax = fig.add_subplot(1, len(items), i)

@@ -1,0 +1,75 @@
+"""What has changed since the calibration was made, and what that makes out of date."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+
+from .preview import ORTHO_STALE, calibration_key
+from .project import Project
+
+SPARSE_STALE = "sparse_not_current"
+DENSE_STALE = "dense_not_current"
+REOPTIMIZED = "reoptimize_seconds"
+
+
+def snapshot(project: Project) -> dict:
+    """The points and marks a calibration is about to use."""
+    return {p.name: {"at": [p.role, p.e, p.n, p.z, p.acc_h, p.acc_v],
+                     "marks": {Path(k).name: list(v) for k, v in p.marks.items()},
+                     "auto": sorted(Path(k).name for k in p.auto)} for p in project.points}
+
+
+def changed_points(project: Project) -> list[tuple[str, int, int]]:
+    """(point, marks of mine changed, auto marks changed) for every changed point."""
+    used = project.results.used
+    if not used:
+        return []  # calibrated before this was recorded
+    now = snapshot(project)
+    out = []
+    for name in list(now) + [n for n in used if n not in now]:
+        empty = {"at": None, "marks": {}, "auto": []}
+        a, b = used.get(name, empty), now.get(name, empty)
+        mine = auto = 0
+        for photo in set(a["marks"]) | set(b["marks"]):
+            old, new = a["marks"].get(photo), b["marks"].get(photo)
+            was_auto, is_auto = photo in a["auto"], photo in b["auto"]
+            if old == new and was_auto == is_auto:
+                continue
+            if is_auto if new is not None else was_auto:
+                auto += 1
+            else:
+                mine += 1
+        if mine or auto or a["at"] != b["at"]:
+            out.append((name, mine, auto))
+    return out
+
+
+def _made_from(sparse: str, project: Project) -> bool:
+    """Whether the sparse cloud was built with the current cameras."""
+    try:
+        with np.load(sparse) as data:
+            return str(data["key"]) == calibration_key(project.results)
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def calibration_replaced(project: Project, reoptimized: float | None = None) -> None:
+    """The cameras are new: what was made from the old ones is out of date."""
+    ortho = project.products.orthomosaic
+    if ortho and Path(ortho).exists():
+        project.settings[ORTHO_STALE] = True
+    dense = project.products.dense
+    if dense and Path(dense).exists():
+        project.settings[DENSE_STALE] = True
+    sparse = project.products.sparse
+    if sparse and Path(sparse).exists():
+        if _made_from(sparse, project):  # calibration makes a new one itself
+            project.settings.pop(SPARSE_STALE, None)
+        else:
+            project.settings[SPARSE_STALE] = True
+    if reoptimized is None:
+        project.settings.pop(REOPTIMIZED, None)
+    else:
+        project.settings[REOPTIMIZED] = reoptimized

@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from photogrammetry.core.log import Log
 from photogrammetry.core.project import (KIND_LINE, KIND_POINT, KIND_POLYGON, Feature, Project)
 from photogrammetry.core.raster import Raster
 
 TOOL_PAN = "pan"
 TOOL_SELECT = "select"
-MIN_VERTICES = {KIND_LINE: 2, KIND_POLYGON: 3, KIND_POINT: 1}
+TOOL_CURVE = "curve"  # a line whose pieces follow a smooth curve
+TOOL_ARC = "arc"  # a line piece through three clicks
+LINE_TOOLS = (KIND_LINE, TOOL_CURVE, TOOL_ARC)  # may be mixed within one line
+MIN_VERTICES = {KIND_LINE: 2, TOOL_CURVE: 2, TOOL_ARC: 2, KIND_POLYGON: 3, KIND_POINT: 1}
+UNDO_LIMIT = 100
 
 
 class AppState(QObject):
@@ -20,28 +26,107 @@ class AppState(QObject):
     points_changed = Signal()
     crs_changed = Signal()
     products_changed = Signal()
+    release_files = Signal()  # about to be rewritten; let go of them
+    log_added = Signal()
     features_changed = Signal()  # includes layers, draft and selection
     modified_changed = Signal()
     message = Signal(str)
+    line_finished = Signal(int)  # its number in the project's lines
 
     def __init__(self):
         super().__init__()
         self.project = Project()
         self.path: Path | None = None
+        self.log = Log()
         self.modified = False
+        self.processing = False  # something is running in the background
         self.tool = TOOL_PAN
         self.active_layer = self.project.layers[0].name
         self.draft: list[list[float | None]] = []
-        self.selected: int | None = None
+        self._selected: int | None = None
+        self._also: set[int] = set()  # other lines selected along with it
+        self.snap_lines = True
+        self.vertex: int | None = None  # the picked point of the selected line
+        self.draft_segments: list = []
+        self.draft_sources: list[str] = []  # where the elevation of each drawn point came from
+        self.pending_mid: list | None = None  # an arc's middle click, waiting for its end
+        self.snap = True  # take elevations from the dense cloud
+        self.detail = 60  # level of detail in the 3D views, 0 to 100
+        self.heights = None  # core.heights.CloudHeights of the dense cloud, once loaded
+        self._undo: list = []
+        self._redo: list = []
         self._dsm: Raster | None = None
+        self.rewriting = False  # the products are being remade: don't open them
+        self.release_files.connect(self._close_dsm)
+
+    def _close_dsm(self) -> None:
+        self._dsm = None
+
+    # Selection -----------------------------------------------------------
+
+    @property
+    def selected(self) -> int | None:
+        """The line being worked on. Setting it drops any others selected with it."""
+        return self._selected
+
+    @selected.setter
+    def selected(self, index: int | None) -> None:
+        self._selected, self._also = index, set()
+
+    @property
+    def selection(self) -> list[int]:
+        if self._selected is None:
+            return []
+        return sorted(i for i in {self._selected, *self._also} if i < len(self.project.features))
+
+    def select_many(self, indices, primary: int | None = None) -> None:
+        indices = list(indices)
+        if primary not in indices:
+            primary = indices[-1] if indices else None
+        if len(indices) != 1:
+            self.vertex = None
+        elif primary != self._selected:
+            self.vertex = None
+        self._selected, self._also = primary, set(indices) - {primary}
+        self.features_changed.emit()
+
+    def toggle(self, index: int) -> None:
+        """Add a line to the selection, or take it out."""
+        chosen = set(self.selection) ^ {index}
+        self.select_many(sorted(chosen), index if index in chosen else None)
+
+    def editable(self) -> list[int]:
+        """The selected lines whose layers aren't locked."""
+        out = []
+        for i in self.selection:
+            layer = self.project.layer(self.project.features[i].layer)
+            if not (layer and layer.locked):
+                out.append(i)
+        return out
+
+    def name_of(self, index: int) -> str:
+        layer = self.project.features[index].layer
+        number = sum(f.layer == layer for f in self.project.features[:index + 1])
+        return f"{layer} {number}"
 
     def set_project(self, project: Project, path: Path | None) -> None:
         self.project, self.path = project, path
         self.draft, self.selected, self._dsm = [], None, None
+        self.draft_segments, self.pending_mid, self.vertex = [], None, None
+        self.draft_sources = []
+        self.heights, self._undo, self._redo = None, [], []
+        self.log = Log(path)
+        self.log.close_unfinished()
         if not project.layer(self.active_layer) and project.layers:
             self.active_layer = project.layers[0].name
         self.project_replaced.emit()
         self.set_modified(False)
+
+    def add_log(self, kind: str, message: str, opens: str = "", closes: str = "") -> None:
+        if self.path:
+            self.log.move(self.path)  # after Save As
+        self.log.add(kind, message, opens, closes)
+        self.log_added.emit()
 
     def set_modified(self, value: bool = True) -> None:
         self.modified = value
@@ -56,7 +141,7 @@ class AppState(QObject):
 
     def dsm(self) -> Raster | None:
         path = self.project.products.dsm
-        if not path or not Path(path).exists():
+        if self.rewriting or not path or not Path(path).exists():
             return None
         if self._dsm is None or self._dsm.path != path:
             self._dsm = Raster(path)
@@ -66,6 +151,17 @@ class AppState(QObject):
         dsm = self.dsm()
         return None if dsm is None else dsm.sample(e, n)
 
+    def height_at(self, e: float, n: float) -> tuple[float | None, bool]:
+        """(elevation, whether a point may go here) for a place picked in plan."""
+        if self.snap and self.heights is not None:
+            z = self.heights.sample(e, n)
+            return z, z is not None
+        return self.elevation(e, n), True
+
+    def height_source(self) -> str:
+        """Where height_at gets its elevations: a key of core.linework.SOURCES."""
+        return "cloud" if self.snap and self.heights is not None else "surface"
+
     # Drawing -------------------------------------------------------------
 
     @property
@@ -74,51 +170,153 @@ class AppState(QObject):
 
     def set_tool(self, tool: str) -> None:
         if tool != self.tool:
-            self.draft = []
+            if not (tool in LINE_TOOLS and self.tool in LINE_TOOLS):
+                self._drop_draft()
+            self.pending_mid = None
             self.tool = tool
             if tool != TOOL_SELECT:
-                self.selected = None
+                self.selected = self.vertex = None
             self.features_changed.emit()
 
-    def add_vertex(self, e: float, n: float, z: float | None) -> None:
+    def _drop_draft(self) -> None:
+        self.draft, self.draft_segments, self.pending_mid = [], [], None
+        self.draft_sources = []
+
+    def add_vertex(self, e: float, n: float, z: float | None, source: str = "") -> None:
         if not self.drawing:
             return
         layer = self.project.layer(self.active_layer)
         if layer is None:
             self.message.emit("Add a layer before drawing.")
             return
+        if layer.locked:
+            self.message.emit(f"{layer.name} is locked.")
+            return
         layer.visible = True
+        if self.tool == TOOL_ARC and self.draft and self.pending_mid is None:
+            self.pending_mid = [e, n, z]
+            self.message.emit("Now click the end of the arc.")
+            self.features_changed.emit()
+            return
+        if self.draft:
+            self.draft_segments.append(self.pending_mid if self.tool == TOOL_ARC else
+                                       "curve" if self.tool == TOOL_CURVE else None)
+        self.pending_mid = None
         self.draft.append([e, n, z])
+        self.draft_sources.append(source if z is not None else "")
         if self.tool == KIND_POINT:
             self.finish()
         else:
             self.features_changed.emit()
 
-    def finish(self) -> None:
+    def draft_feature(self, extra: list | None = None) -> Feature:
+        kind = self.tool if self.tool in (KIND_POINT, KIND_POLYGON) else KIND_LINE
+        return Feature(self.active_layer, kind, self.draft + ([extra] if extra else []),
+                       list(self.draft_segments),
+                       sources=self.draft_sources + ([""] if extra else [])
+                       if any(self.draft_sources) else [])
+
+    def close_draft(self) -> None:
+        """Finish the line being drawn back at its start."""
+        if len(self.draft) < 3:
+            self.finish()
+            return
+        closing = (self.pending_mid if self.tool == TOOL_ARC else
+                   "curve" if self.tool == TOOL_CURVE else None)
+        self.finish(closing=(closing,))
+
+    def finish(self, closing: tuple | None = None) -> None:
         if not self.drawing or not self.draft:
             return
         if len(self.draft) < MIN_VERTICES[self.tool]:
-            self.message.emit(f"A {self.tool} needs at least {MIN_VERTICES[self.tool]} vertices.")
+            self.message.emit(f"A line needs at least {MIN_VERTICES[self.tool]} points.")
             return
-        self.project.features.append(Feature(self.active_layer, self.tool, self.draft))
-        self.draft = []
-        self.touch(self.features_changed)
+        feature = self.draft_feature()
+        if closing is not None:
+            feature.kind = KIND_POLYGON
+            feature.segments = feature.segments + list(closing)
+        if not any(k is not None for k in feature.segments):
+            feature.segments = []
+        self._drop_draft()
+
+        def add():
+            self.project.features.append(feature)
+            self.selected, self.vertex = len(self.project.features) - 1, None
+        self.edit(add)
+        self.line_finished.emit(len(self.project.features) - 1)
 
     def undo_vertex(self) -> None:
-        if self.draft:
+        if self.pending_mid is not None:
+            self.pending_mid = None
+        elif self.draft:
             self.draft.pop()
-            self.features_changed.emit()
-
-    def cancel(self) -> None:
-        self.draft, self.selected = [], None
+            self.draft_sources.pop()
+            if self.draft_segments:
+                self.draft_segments.pop()
         self.features_changed.emit()
 
-    def select(self, index: int | None) -> None:
-        self.selected = index
+    def cancel(self) -> None:
+        """Drop the line being drawn; with none, clear the selection."""
+        if self.draft or self.pending_mid is not None:
+            self._drop_draft()
+        else:
+            self.selected = self.vertex = None
+        self.features_changed.emit()
+
+    # Editing -------------------------------------------------------------
+
+    def current(self) -> Feature | None:
+        """The selected line, if there is one and its layer may be changed."""
+        if self.selected is None or self.selected >= len(self.project.features):
+            return None
+        f = self.project.features[self.selected]
+        layer = self.project.layer(f.layer)
+        if layer and layer.locked:
+            self.message.emit(f"{layer.name} is locked.")
+            return None
+        return f
+
+    def remember(self) -> None:
+        """Keep the lines as they are now, for Undo."""
+        self._undo = (self._undo + [copy.deepcopy(self.project.features)])[-UNDO_LIMIT:]
+        self._redo = []
+
+    def forget(self) -> None:
+        self._undo, self._redo = [], []
+
+    def edit(self, change) -> None:
+        self.remember()
+        change()
+        self.touch(self.features_changed)
+
+    def _restore(self, source: list, keep: list) -> None:
+        if source:
+            keep.append(copy.deepcopy(self.project.features))
+            self.project.features = source.pop()
+            self.selected = self.vertex = None
+            self.touch(self.features_changed)
+
+    def undo(self) -> None:
+        if self.draft or self.pending_mid is not None:
+            self.undo_vertex()
+        else:
+            self._restore(self._undo, self._redo)
+
+    def redo(self) -> None:
+        self._restore(self._redo, self._undo)
+
+    def select(self, index: int | None, vertex: int | None = None) -> None:
+        self.selected, self.vertex = index, vertex
         self.features_changed.emit()
 
     def delete_selected(self) -> None:
-        if self.selected is not None:
-            del self.project.features[self.selected]
-            self.selected = None
-            self.touch(self.features_changed)
+        chosen = self.editable()
+        if not chosen:
+            self.current()  # says why
+            return
+
+        def drop():
+            for i in reversed(chosen):
+                del self.project.features[i]
+            self.selected = self.vertex = None
+        self.edit(drop)

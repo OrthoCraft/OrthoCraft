@@ -56,12 +56,58 @@ QPushButton[chip="true"]:hover {{ background: {TINT}; }}
 QPushButton[chip="true"]:checked {{ background: {ACCENT}; border-color: {ACCENT}; }}
 
 QPushButton[chip="true"]:disabled {{ background: {SOFT}; color: #9db0a2; }}
+QPushButton#sub {{ background: transparent; border: none; border-radius: 7px; color: #ffffff;
+                   text-align: left; padding: 5px 12px; }}
+QPushButton#sub:hover {{ background: #3b7d51; }}
+QPushButton#sub:checked {{ background: #468a5b; font-weight: 600; }}
+QScrollArea, QWidget#plain {{ background: transparent; }}
+QWidget#segment {{ background: {SOFT}; border-radius: 9px; }}
+QWidget#segment QPushButton[chip="true"] {{ background: transparent; border: none;
+    border-radius: 7px; padding: 4px 2px; min-width: 24px; }}
+QWidget#segment QPushButton[chip="true"]:hover {{ background: {TINT}; }}
+QWidget#segment QPushButton[chip="true"]:checked {{ background: {ACCENT}; font-weight: 600; }}
+QPushButton[chip="true"][empty="true"] {{ color: #9db0a2; }}
+QToolButton#gear {{ background: transparent; border: none; border-radius: 6px; padding: 2px 6px;
+    font-family: "Segoe MDL2 Assets"; font-size: 13pt; color: {STRONG}; }}
+QComboBox:disabled {{ color: #9aa39c; background: {SOFT}; }}
+QToolButton#gear:hover {{ background: {TINT}; }}
+QToolButton#gear::menu-indicator {{ image: none; width: 0; }}
+QPushButton#more {{ background: transparent; border: none; text-align: left; padding: 4px 0;
+    font-weight: 600; }}
+QRadioButton, QCheckBox {{ spacing: 7px; }}
+QRadioButton:disabled, QCheckBox:disabled {{ color: #9db0a2; }}
 QPushButton#danger {{ background: #fbe0da; border-color: #f1c1b7; color: #8c3024; }}
 QPushButton#danger:hover {{ background: #f7cec5; }}
-QPushButton#next {{ background: #2f7fe0; border: 1px solid #2f7fe0; color: #ffffff;
+QLabel#locked {{ background: #eef6ef; border: 1px solid {BORDER}; border-radius: 10px; padding: 8px 10px; color: {STRONG}; }}
+QFrame#changes {{ background: #fff6e3; border: 1px solid #e6bd5a; border-radius: 10px; }}
+QFrame#changes QLabel {{ color: #7a5200; background: transparent; border: none; }}
+QFrame#changes QTableWidget {{ background: transparent; border: none; color: #7a5200; selection-background-color: #fde3a7; selection-color: #5c3d00; }}
+QFrame#changes QHeaderView::section {{ background: #fff6e3; color: #7a5200; border: none; border-bottom: 1px solid #e6bd5a; font-weight: 600; }}
+QFrame#editor {{ border: 2px solid #e07b2a; border-radius: 10px; }}
+QFrame#editor[bad="true"] {{ border: 3px solid #c9352b; }}
+QFrame#editor QLabel {{ border: none; }}
+QFrame#editor QLabel#note[moved="true"] {{ color: #a85c00; font-weight: 700; }}
+QFrame#editor QLabel#warn {{ color: #c9352b; font-weight: 700; }}
+QPushButton#flat {{ background: transparent; border: none; font-size: 13pt; color: #647c6b; padding: 0; }}
+QPushButton#flat:hover {{ color: #1f2a22; }}
+QWidget#report {{ background: #eef6ef; }}
+QTextBrowser#log {{ background: #f8fbf8; border: 1px solid {BORDER}; border-radius: 8px; color: #1f2a22; }}
+QLabel#stale {{ background: #fdefc6; border: 1px solid #e6bd5a; border-radius: 9px; padding: 1px 8px; color: #8a5a00; font-weight: 600; }}
+QFrame#unlock {{ background: #fdecea; border: 2px solid #c9352b; border-radius: 12px; }}
+QFrame#unlock QLabel {{ color: #8f1f17; background: transparent; border: none; }}
+QFrame#unlock QLabel#unlockTitle {{ background: #c9352b; color: #ffffff; font-weight: 700; font-size: 12pt; padding: 12px 18px; border-top-left-radius: 9px; border-top-right-radius: 9px; }}
+QFrame#unlock QPushButton {{ background: #ffffff; border: 1px solid #e0b4ae; padding: 7px 18px; }}
+QFrame#unlock QPushButton#red {{ background: #c9352b; border-color: #c9352b; color: #ffffff; font-weight: 600; }}
+QFrame#unlock QPushButton#red:hover {{ background: #ab2a21; }}
+QPushButton#next, QPushButton#blue {{ background: #2f7fe0; border: 1px solid #2f7fe0; color: #ffffff;
                    font-weight: 600; padding: 6px 22px; }}
-QPushButton#next:hover {{ background: #256cc4; }}
+QPushButton#next:hover, QPushButton#blue:hover {{ background: #256cc4; }}
+QPushButton#blue:disabled {{ background: {SOFT}; border-color: {BORDER}; color: #9db0a2; }}
 
+QWidget#roles QPushButton[chip="true"] {{ padding: 2px 9px; border-radius: 11px;
+                                          min-height: 16px; }}
+
+QDialog#task {{ background: transparent; }}
 QDialog#sheet QPushButton {{ border-radius: 15px; padding: 6px 18px; min-height: 16px; }}
 QDialog#sheet QLineEdit, QDialog#sheet QComboBox {{ border-radius: 14px; padding: 5px 12px; }}
 QDialog#sheet QTableWidget, QDialog#sheet QListWidget {{ border-radius: 12px; }}
@@ -112,10 +158,18 @@ QScrollBar::add-line, QScrollBar::sub-line, QScrollBar::add-page, QScrollBar::su
 QMenu {{ background: {CARD}; border: 1px solid {BORDER}; padding: 4px; }}
 QMenu::item {{ padding: 6px 22px; border-radius: 6px; }}
 QMenu::item:selected {{ background: {TINT}; }}
+QMenu::item:disabled {{ color: #9db0a2; background: transparent; }}
+QPushButton#menudanger {{ background: transparent; border: none; border-radius: 6px;
+    padding: 6px 22px; text-align: left; color: #b32425; }}
+QPushButton#menudanger:hover {{ background: #fbe9e9; }}
+QPushButton#menudanger:disabled {{ color: #d9a9a9; }}
 QStatusBar {{ background: {PAGE}; color: {MUTED}; }}
 QProgressBar {{ background: {SOFT}; border: 1px solid {BORDER}; border-radius: 6px;
     text-align: center; }}
 QProgressBar::chunk {{ background: {ACCENT}; border-radius: 5px; }}
+QSlider::groove:horizontal {{ height: 4px; background: {BORDER}; border-radius: 2px; }}
+QSlider::handle:horizontal {{ background: {STRONG}; width: 14px; margin: -5px 0; border-radius: 7px; }}
+QSlider::handle:horizontal:disabled {{ background: #b7c4ba; }}
 """
 
 
