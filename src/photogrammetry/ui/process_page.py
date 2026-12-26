@@ -114,6 +114,9 @@ class ProcessPage(QWidget):
     dense_report_requested = Signal()
     area_requested = Signal()
     progressed = Signal(object)  # percentage text while running, None when idle
+    step_progress = Signal(float, str)
+    step_ended = Signal(str, str, str)  # step, "done", "cancelled" or "failed", and why
+    queue_requested = Signal()
 
     def __init__(self, state: AppState):
         super().__init__()
@@ -124,6 +127,8 @@ class ProcessPage(QWidget):
         self._task: _Task | None = None
         self._job, self._said, self._warned = "", "", False
         self._stop = False
+        self._quiet = False  # run by the queue: nobody is there to answer a message box
+        self.queue_active = lambda: False
         self._started = 0.0
         self._fraction = 0.0
         self._expected: float | None = None  # seconds, from a comparable earlier run
@@ -300,6 +305,8 @@ class ProcessPage(QWidget):
             grid.addWidget(run, row, 2, Qt.AlignmentFlag.AlignTop)
             self.buttons.append((stage, run))
         workflow.body.addLayout(grid)
+        self.queue_button = button("Overnight Queue", self.queue_requested.emit)
+        workflow.body.addWidget(self.queue_button, 0, Qt.AlignmentFlag.AlignRight)
         self.running = QWidget()  # progress, where the ring isn't on screen
         line = QHBoxLayout(self.running)
         line.setContentsMargins(0, 6, 0, 0)
@@ -556,6 +563,10 @@ class ProcessPage(QWidget):
             return False  # it is made from a calibration
         return not self.busy and sum(x.enabled for x in self.state.project.photos) >= 3
 
+    def made(self, stage: Stage) -> bool:
+        """Whether a step's result exists, current or not."""
+        return self._done(stage)
+
     def _done(self, stage: Stage) -> bool:
         project = self.state.project
         if stage.key == "align":
@@ -585,6 +596,12 @@ class ProcessPage(QWidget):
             if stage.key == "align" and self._locked and not self.busy:
                 run.setText("\U0001f512 Locked")
                 run.setEnabled(False)
+        calibrated = p.results.model is not None
+        self.queue_button.setEnabled(self.queue_active() or (calibrated and not self.busy))
+        self.queue_button.setText("Show Overnight Queue" if self.queue_active() else
+                                  "Overnight Queue")
+        self.queue_button.setToolTip("Runs the sparse cloud, dense cloud and orthomosaic one after "
+                                     "another." if calibrated else "Calibrate the project first.")
         if not self.busy:
             done = sum(step.done for step in self.steps)
             self._show_progress(done / len(STAGES),
@@ -602,17 +619,20 @@ class ProcessPage(QWidget):
 
     # Running -------------------------------------------------------------
 
-    def run(self, stage: Stage) -> None:
-        if self.busy:
-            return
+    def run(self, stage: Stage, queued: dict | None = None) -> bool:
+        """Start a step. queued: the settings the overnight queue holds. True if it started."""
+        if self.busy or (queued is not None and (self.state.path is None
+                                                 or not self._can_run(stage))):
+            return False
+        self._quiet = queued is not None
         if self.state.path is None:
             QMessageBox.information(self, stage.title, "Save the project first.")
-            return
+            return False
         source = self.state.project
         full = stage.run is align.run
         problems = preflight.warnings(source) if full else []
         if not self._confirm(problems):
-            return
+            return False
         used = sum(x.enabled for x in source.photos)
         detail = f" {used} photos."
         if full:
@@ -628,6 +648,11 @@ class ProcessPage(QWidget):
         self._started, self._fraction = time.monotonic(), 0.0
         self._clock.start()
         snapshot = copy.deepcopy(source)  # edits made meanwhile don't disturb the run
+        for name, value in (queued or {}).items():
+            if value is None:
+                snapshot.settings.pop(name, None)
+            else:
+                snapshot.settings[name] = copy.deepcopy(value)
         self._stop = False
 
         def work(progress):
@@ -652,6 +677,7 @@ class ProcessPage(QWidget):
         self.refresh()
         self._progress(stage, 0.0, "Starting")
         task.start()
+        return True
 
     def _confirm(self, problems: list[str]) -> bool:
         if not problems:
@@ -711,6 +737,7 @@ class ProcessPage(QWidget):
         self.running_text.setText(f"{int(fraction * 100)}%  {message}")
         self._tick()
         self.progressed.emit(f"{int(fraction * 100)}%")
+        self.step_progress.emit(fraction, message)
 
     def _finished(self, stage, task: _Task, source, snapshot) -> None:
         if task is not self._task:
@@ -728,16 +755,22 @@ class ProcessPage(QWidget):
         self.timing.setText("")
         self.progressed.emit(None)
         project = self.state.project
+        outcome, why, quiet = "failed", "The result was not kept.", self._quiet
+        self._quiet = False
         if stage is None or isinstance(task.error and task.error[0], Cancelled):
+            outcome, why = "cancelled", ""
             self.state.add_log(INFO, f"{job} was cancelled.", closes=job)
         elif task.error:
-            self.state.add_log(ERROR, explain(job, *task.error), closes=job)
+            why = explain(job, *task.error)
+            self.state.add_log(ERROR, why, closes=job)
         if stage is not None and project is source and task.result is not None:
             if project.crs != snapshot.crs:
                 self.state.add_log(WARNING, f"{job} result was not kept: the coordinate system "
                                             "changed while it was running.", closes=job)
-                QMessageBox.warning(self, stage.title, "The coordinate system changed while this "
-                                    "was running, so the result was not kept. Run it again.")
+                why = "The coordinate system changed while it was running."
+                if not quiet:
+                    QMessageBox.warning(self, stage.title, "The coordinate system changed while this "
+                                        "was running, so the result was not kept. Run it again.")
             else:
                 products, results = task.result
                 made = {"align": ("point_cloud", "confidence_cloud", "preview", "sparse"), "sparse": ("sparse",), "dense": ("dense",),
@@ -775,12 +808,15 @@ class ProcessPage(QWidget):
                     for text in report.suspects(project):
                         self.state.add_log(WARNING, text)
                 self.state.touch(self.state.products_changed)
+                outcome, why = "done", ""
         if stage is not None and stage.key == "ortho" and task.result is None:
             self.state.products_changed.emit()  # show the previous one again
         self.refresh()
-        if stage is not None and task.error and not isinstance(task.error[0], Cancelled):
+        if (stage is not None and task.error and not quiet
+                and not isinstance(task.error[0], Cancelled)):
             exc, detail = task.error
             box = QMessageBox(QMessageBox.Icon.Critical, stage.title,
                               str(exc) or type(exc).__name__, parent=self)
             box.setDetailedText(detail)
             box.exec()
+        self.step_ended.emit(stage.key if stage else "", outcome, why)

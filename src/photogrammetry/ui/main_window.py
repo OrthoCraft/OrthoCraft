@@ -24,6 +24,7 @@ from .new_project_dialog import NewProjectDialog
 from .photos_page import PhotosPage
 from .process_page import SECTIONS, ProcessPage
 from .recent import RecentCard
+from .queue_window import QueueWindow
 from .report_page import ReportWindow
 from .state import TOOL_PAN, AppState
 from .view3d import View3D
@@ -104,6 +105,10 @@ class MainWindow(QMainWindow):
         self.gcp_page.report_requested.connect(self.report_window.open)
         self.process_page.report_requested.connect(lambda: self.report_window.open())
         self.process_page.dense_report_requested.connect(lambda: self.report_window.open("dense"))
+        self.queue_window = QueueWindow(self.state, self.process_page, lambda: self._autosave(), self)
+        self.process_page.queue_active = lambda: self.queue_window.active
+        self.process_page.queue_requested.connect(self.queue_window.open)
+        self.queue_window.report_requested.connect(self.report_window.open)
         # Autosave: a moment after the last change, so a burst of edits is one write.
         self.autosave = QTimer(self, singleShot=True, interval=1500)
         self.autosave.timeout.connect(self._autosave)
@@ -320,6 +325,12 @@ class MainWindow(QMainWindow):
                                     B.Yes | B.Cancel, B.Cancel) != B.Yes:
                 return False
             self.process_page.cancel(wait=True)
+        elif self.queue_window.active:
+            B = QMessageBox.StandardButton
+            if QMessageBox.question(self, APP_NAME, "The overnight queue is waiting to start. "
+                                    "Cancel it?", B.Yes | B.Cancel, B.Cancel) != B.Yes:
+                return False
+            self.queue_window.stop()
         if not self.state.modified or (self.state.path and self._autosave()):
             return True
         B = QMessageBox.StandardButton
