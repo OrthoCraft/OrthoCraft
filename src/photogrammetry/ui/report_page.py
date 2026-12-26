@@ -9,15 +9,16 @@ from pathlib import Path
 from PySide6.QtCore import QMarginsF, QRectF, Qt, QTimer
 from PySide6.QtGui import (QColor, QFont, QKeySequence, QPageLayout, QPageSize, QPainter,
                            QPdfWriter, QShortcut, QTextDocument)
-from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QMessageBox, QTextBrowser, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLineEdit, QMessageBox, QTextBrowser,
+                               QVBoxLayout, QWidget)
 
-from photogrammetry.core import report_html
+from photogrammetry.core import asprs, report_html
+from photogrammetry.core.project import ROLE_CHECK, UNITS
 
 from . import actions
 from .new_project_dialog import settings
 from .state import AppState
-from .widgets import button, heading
+from .widgets import button, heading, muted
 from .workers import run_task
 
 
@@ -114,6 +115,7 @@ class ReportWindow(QWidget):
         self.state = state
         self._stale = True
         self._html = ""
+        self._points: list = []  # as they were when the report was built
         self.setObjectName("report")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         box = QVBoxLayout(self)
@@ -124,6 +126,27 @@ class ReportWindow(QWidget):
         bar.addStretch(1)
         bar.addWidget(button("Export PDF", self.export, primary=True))
         box.addLayout(bar)
+        row = QHBoxLayout()
+        self.classes: dict[str, QLineEdit] = {}
+        self.equals = {}
+        for key, name in (("h", "Horizontal"), ("v", "Vertical")):
+            label = muted(f"{name} Accuracy Class (cm)")
+            label.setWordWrap(False)
+            field = self.classes[key] = QLineEdit(placeholderText="Not set")
+            field.setFixedWidth(80)
+            field.editingFinished.connect(lambda key=key: self._typed(key))
+            for widget in (label, field):
+                widget.setToolTip(
+                    f"The largest {name.lower()} RMSE the job allows, for the ASPRS Accuracy "
+                    "Statement.\nThe standard uses centimetres. Leave it empty for no statement.")
+            self.equals[key] = muted()
+            self.equals[key].setWordWrap(False)
+            row.addWidget(label)
+            row.addWidget(field)
+            row.addWidget(self.equals[key])
+            row.addSpacing(16)
+        row.addStretch(1)
+        box.addLayout(row)
         self.view = QTextBrowser()
         # The report is a printed page, so its paper is always white.
         self.view.setStyleSheet("QTextBrowser { background: white; border: none; }")
@@ -135,6 +158,7 @@ class ReportWindow(QWidget):
         self._soon.timeout.connect(self.rebuild)
         for signal in (state.crs_changed, state.products_changed):
             signal.connect(self._invalidate)
+        state.points_changed.connect(self._points_changed)
         state.project_replaced.connect(self._replaced)
         self.resize(780, 860)
         saved = settings().value("report_window")
@@ -149,6 +173,7 @@ class ReportWindow(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+        self._show_classes()
         actions.ensure_preview(self.state, self)
         if self._stale:
             self.rebuild()
@@ -161,6 +186,39 @@ class ReportWindow(QWidget):
         self._stale = True
         self.close()
 
+    def _check_points(self) -> list:
+        """What the report says about check points beyond the results themselves."""
+        return [(p.name, p.role == ROLE_CHECK, p.e, p.n, p.z, p.acc_h, p.acc_v)
+                for p in self.state.project.points]
+
+    def _points_changed(self) -> None:
+        # Marking photos also lands here, and changes nothing in the report.
+        if self._check_points() != self._points:
+            self._invalidate()
+
+    def _show_classes(self) -> None:
+        unit = self.state.project.crs.unit
+        for key, value in asprs.classes(self.state.project).items():
+            self.classes[key].setText("" if value is None else f"{value:g}")
+            self.equals[key].setText("" if value is None else
+                                     f"= {value / 100 / UNITS[unit]:.3f} {unit}")
+
+    def _typed(self, key: str) -> None:
+        old = asprs.classes(self.state.project)[key]
+        text = self.classes[key].text().strip()
+        try:
+            value = float(text) if text else None
+            if value is not None and not 0 < value < 10_000:
+                raise ValueError
+        except ValueError:
+            self.state.message.emit(f"'{text}' isn't a valid accuracy class.")
+            value = old
+        if value != old:
+            asprs.set_class(self.state.project, key, value)
+            self.state.set_modified()
+            self._invalidate()
+        self._show_classes()
+
     def _invalidate(self) -> None:
         self._stale = True
         if self.isVisible():
@@ -170,10 +228,11 @@ class ReportWindow(QWidget):
         if not self._stale:
             return
         at = self.view.verticalScrollBar().value()
+        points = self._check_points()
         html = run_task(self, "Building report", lambda p: report_html.render(
             self.state.project, lambda f: p(f, "")))
         if html is not None:
-            self._html, self._stale = html, False
+            self._html, self._stale, self._points = html, False, points
             self.view.setHtml(html)
             self.view.verticalScrollBar().setValue(at)
 
@@ -182,6 +241,8 @@ class ReportWindow(QWidget):
         super().hideEvent(event)
 
     def export(self) -> None:
+        for key in self.classes:
+            self._typed(key)
         self.rebuild()
         start = str((self.state.path.parent if self.state.path else Path.home())
                     / f"{self.state.project.name} report.pdf")

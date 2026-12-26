@@ -20,7 +20,7 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 
 from .. import __version__
-from . import deliverables, densereport, georef, report, report_art, thin
+from . import asprs, deliverables, densereport, georef, report, report_art, thin
 from .changes import DENSE_STALE, ORTHO_STALE
 from .options import DENSITIES, ENGINES, CalibrationOptions
 from .log import duration
@@ -94,6 +94,8 @@ th {{ color: #1f4a32; font-weight: 600; text-align: left; }}
     add(_table(["Check", "Result", "Detail"],
                [[f"<b>{c.title}</b>", _Pill(c.status), escape(c.detail)] for c in checks]))
 
+    add(_asprs(project, dense))
+
     if CalibrationOptions.of(project).ortho_preview:
         add(_heading("Preview"))
         add(_preview(project))
@@ -163,6 +165,77 @@ th {{ color: #1f4a32; font-weight: 600; text-align: left; }}
     add(_deliverables(project))
     add("</body></html>")
     return "".join(parts)
+
+
+def _asprs(project: Project, dense) -> str:
+    """Tested accuracy the way the ASPRS standard has it reported."""
+    u, d = project.crs.unit, project.crs.decimals
+    out = [_heading("ASPRS Accuracy Statement", "asprs")]
+    a = asprs.assess(project, None if dense is None else dense.heights)
+    if a.held:
+        out.append(_callout(f"Left out of this test: {escape(', '.join(a.held))}. The alignment used "
+                            "them as control, so they aren't independent. Re-optimize to test "
+                            "them as check points."))
+    if a.horizontal is None:
+        out.append(_note("Accuracy was not tested, because there are no independent check points "
+                         "with results."))
+        return "".join(out)
+    if a.stale_cloud:
+        out.append(_callout("The calibration changed after the dense cloud was made, so vertical "
+                            "accuracy isn't stated. Run Dense Point Cloud again."))
+
+    if not project.results.simulated:
+        for t, name, vertical in ((a.horizontal, "horizontal", False),
+                                  (a.vertical, "vertical", True)):
+            if t is None:
+                continue
+            measured = vertical and a.from_cloud
+            words = asprs.statement(t, vertical, "This data set" if measured else
+                                    "The photo alignment of this data set")
+            if words:
+                out.append(_block(f"<b>{name.title()}.</b> {words}", BOLD_BG))
+            elif t.target is None:
+                out.append(_note(f"No {name} statement: no {name} accuracy class was set."))
+            else:
+                out.append(_callout(f"<b>No {name} statement.</b> The tested {t.rmse:.2f} cm does "
+                                    f"not meet the {t.target:g} cm class."))
+
+    cm = UNITS[u] * 100
+    both = lambda v: f"{v:.2f} cm ({v / cm:.{d}f} {u})"
+    body = []
+    for t, name in ((a.horizontal, "Horizontal"), (a.vertical, "Vertical")):
+        if t:
+            status = {None: report.NONE, True: report.PASS, False: report.FAIL}[t.meets]
+            body.append([name, str(t.count), both(t.fit), both(t.survey), f"<b>{both(t.rmse)}</b>",
+                         "Not set" if t.target is None else f"{t.target:g} cm", _Pill(status)])
+    if a.rmse_3d is not None:
+        body.append(["3D", "", "", "", f"<b>{both(a.rmse_3d)}</b>", "", ""])
+    out.append(_table(["", "Check points", "Fit to check points", "Survey accuracy",
+                       "Tested RMSE", "Class", "Result"], body))
+    concerns = [c for t in (a.horizontal, a.vertical) if t for c in t.concerns]
+    if concerns:
+        out.append(_callout("<br>".join(escape(c) for c in concerns)))
+    if a.starting:
+        out.append(_callout(f"The survey accuracy of every check point is still the starting value, "
+                            f"{asprs.STARTING:g} {u}. Enter what the survey achieved under Acc. H "
+                            "and Acc. V on the Control Points page."))
+
+    out.append(_subheading("Errors at the check points"))
+    show = lambda v, sign="+": "–" if v is None else f"{v:{sign}.{d}f}"
+    rows = [[escape(name), show(e), show(n), show(z)] for name, e, n, z in a.rows]
+    for name, values in asprs.statistics(a.rows):
+        sign = "" if name in ("Standard deviation", "RMSE") else "+"
+        rows.append([f"<b>{name}</b>", *(f"<b>{show(v, sign)}</b>" for v in values)])
+    out.append(_table(["Check point", f"Error E ({u})", f"Error N ({u})", f"Error Z ({u})"], rows))
+    out.append(_note(
+        "Tested RMSE combines the fit to the check points with the accuracy of their survey. "
+        "Control points are not used. "
+        + ("Heights are measured on the dense point cloud. " if a.from_cloud else
+           "Heights come from the photo alignment, not from a finished surface. ")
+        + "Horizontal errors come from the photo alignment. The standard asks for them to be "
+          "measured on the finished product, so check the orthomosaic too. Vertical accuracy "
+          "assumes the check points are on open ground."))
+    return "".join(out)
 
 
 def _dense_check(project: Project, dense) -> report.Check:
