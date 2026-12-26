@@ -15,7 +15,8 @@ from photogrammetry.pipeline import dense, ortho, outputs
 
 US = 1200 / 3937
 HAWAII = projected(6628, "NAVD88", "us-ft")
-SYSTEMS = [HAWAII, projected(6628, "NAVD88", "m"), projected(2229), projected(2229, "Ellipsoid height"),
+SYSTEMS = [HAWAII, projected(6628, "NAVD88", "m"), projected(2229),
+           projected(2229, "NAVD88"), projected(6628, "Orthometric", "us-ft"), projected(2229, "Ellipsoid height"),
            projected(26905, "EGM2008", "ft"), projected(26905, "EGM2008"),
            projected(26961, "Local / arbitrary", "us-ft")]
 METRES = {"m": 1.0, "ft": 0.3048, "us-ft": US}
@@ -55,8 +56,26 @@ def test_geotiffs_and_las_agree(tmp_path, cs):
 
 def test_hawaii_is_not_called_navd88():
     assert georef.vertical_name(HAWAII) == georef.HAWAII
-    assert georef.vertical_name(projected(26905)) == "NAVD88"  # UTM 5 also covers Alaska
-    assert _srs(georef.wkt(projected(2229))).GetAuthorityCode("VERT_CS") == "6360"
+    assert georef.vertical_name(projected(6628)) == "Hawaii Local Orthometric height (OPUS)"
+    assert georef.vertical_name(projected(26905, "NAVD88")) == "NAVD88"  # UTM 5 also covers Alaska
+    assert _srs(georef.wkt(projected(2229, "NAVD88"))).GetAuthorityCode("VERT_CS") == "6360"
+    from photogrammetry.core.project import Results
+    page = report_html.render(Project(crs=HAWAII, results=Results(gsd=0.03)))
+    assert "NAVD88" not in page
+
+
+def test_orthometric_is_offered_first_and_by_default():
+    from PySide6.QtWidgets import QApplication
+
+    from photogrammetry.core import crs
+    from photogrammetry.ui.crs_dialog import CrsPicker
+
+    app = QApplication.instance() or QApplication([])
+    assert projected(2229).vertical == "Orthometric" == crs.VERTICAL_DATUMS[0]
+    assert georef.vertical_name(projected(2229)) == "Orthometric height"
+    assert {"NAVD88", "Ellipsoid height", "EGM2008", "Local / arbitrary"} < set(crs.VERTICAL_DATUMS)
+    assert CrsPicker(Project()).vertical.currentText() == "Orthometric"
+    assert CrsPicker(Project(), current=HAWAII).vertical.currentText() == "NAVD88"  # a saved choice stays
 
 
 def test_the_dense_cloud_keeps_it_through_cleaning_and_thinning(tmp_path):

@@ -20,7 +20,7 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 
 from .. import __version__
-from . import deliverables, densereport, report, report_art, thin
+from . import deliverables, densereport, georef, report, report_art, thin
 from .changes import DENSE_STALE, ORTHO_STALE
 from .options import DENSITIES, ENGINES, CalibrationOptions
 from .log import duration
@@ -75,7 +75,7 @@ th {{ color: #1f4a32; font-weight: 600; text-align: left; }}
     add(_tiles(project))
     epsg = f" (EPSG:{crs.epsg})" if crs.epsg else ""
     rows = [["Coordinate system", escape(crs.name) + epsg],
-            ["Vertical datum", escape(crs.vertical) + (f" ({crs.geoid} applied to photo heights)"
+            ["Vertical datum", escape(georef.vertical_name(crs)) + (f" ({crs.geoid} applied to photo heights)"
                                                         if crs.geoid else "")], ["Unit", u]]
     rows.append(["App version", __version__])
     if r.gsd:

@@ -84,7 +84,7 @@ class CrsPicker(QWidget):
         row.addWidget(QLabel("Vertical Datum"))
         self.vertical = QComboBox()
         self.vertical.addItems(crs.VERTICAL_DATUMS)
-        self.vertical.setCurrentText("NAVD88" if current.is_local else current.vertical)
+        self.vertical.setCurrentText(crs.ORTHOMETRIC if current.is_local else current.vertical)
         row.addWidget(self.vertical, 1)
         datum.body.addLayout(row)
         self.geoid = QCheckBox("Convert photo heights with GEOID12B (Hawaii)")

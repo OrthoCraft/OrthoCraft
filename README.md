@@ -53,4 +53,6 @@ Fine Detail: outlines on the FINE layer are measured again on the full size phot
 
 Calibration names any photo click or survey point that disagrees with the rest.
 
+Vertical Datum in Coordinate System is Orthometric unless you change it. In Hawaii, where there is no official vertical datum, Orthometric and NAVD88 heights are both labeled "Hawaii Local Orthometric height (OPUS)" in the exported files and the report.
+
 GEOID12B (Hawaii): an option in Coordinate System converts photo heights with the grid in `tools/geoid/us_noaa_g2012bh0.tif`, from cdn.proj.org.

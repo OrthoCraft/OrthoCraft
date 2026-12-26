@@ -12,7 +12,9 @@ from pyproj.enums import PJType
 
 from .project import UNITS, CoordinateSystem, Photo
 
+ORTHOMETRIC = "Orthometric"  # above the geoid, with no datum claimed
 VERTICAL_DATUMS = (
+    ORTHOMETRIC,
     "NAVD88",
     "Ellipsoid height",
     "EGM2008",
@@ -84,7 +86,7 @@ def native_unit(epsg: int) -> str:
     return unit_of(CRS.from_epsg(epsg))
 
 
-def projected(epsg: int, vertical: str = "NAVD88", unit: str | None = None) -> CoordinateSystem:
+def projected(epsg: int, vertical: str = ORTHOMETRIC, unit: str | None = None) -> CoordinateSystem:
     """A project may use another unit than the zone's own, e.g. Hawaii zone 1
     is only registered in metres but is surveyed in US survey feet."""
     return CoordinateSystem("projected", epsg, CRS.from_epsg(epsg).name,

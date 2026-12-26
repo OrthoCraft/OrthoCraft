@@ -9,14 +9,14 @@ import struct
 
 from osgeo import gdal, osr
 
-from .crs import find, native_unit
+from .crs import ORTHOMETRIC, find, native_unit
 from .project import UNITS, CoordinateSystem
 
 osr.UseExceptions()
 
 NAMES = {"m": "metre", "ft": "foot", "us-ft": "US survey foot"}
 # NOAA defines no vertical datum for Hawaii, NAVD88 included.
-HAWAII = "Hawaii local orthometric height"
+HAWAII = "Hawaii Local Orthometric height (OPUS)"
 # Registered vertical systems: datum: (unit: EPSG code).
 _REGISTERED = {"NAVD88": {"m": 5703, "us-ft": 6360, "ft": 8228}, "EGM2008": {"m": 3855}}
 _KEYS = (34735, 34736, 34737)  # the GeoTIFF tags: directory, numbers, text
@@ -32,8 +32,10 @@ def in_hawaii(cs: CoordinateSystem) -> bool:
 
 
 def vertical_name(cs: CoordinateSystem) -> str:
-    """What the heights are, as files should say it."""
-    return HAWAII if cs.vertical == "NAVD88" and in_hawaii(cs) else cs.vertical
+    """What the heights are, as files and the report say it."""
+    if cs.vertical in (ORTHOMETRIC, "NAVD88") and in_hawaii(cs):
+        return HAWAII
+    return "Orthometric height" if cs.vertical == ORTHOMETRIC else cs.vertical
 
 
 def _vertical(cs: CoordinateSystem) -> osr.SpatialReference:
