@@ -8,16 +8,21 @@ from pathlib import Path
 import numpy as np
 
 from .preview import ORTHO_STALE, calibration_key
-from .project import ROLE_CONTROL, GroundPoint, Project
+from .project import ROLE_CONTROL, USE_BOTH, GroundPoint, Project
 
 SPARSE_STALE = "sparse_not_current"
 DENSE_STALE = "dense_not_current"
 REOPTIMIZED = "reoptimize_seconds"
 
 
+def _use(at: list) -> str:
+    return at[6] if len(at) > 6 else USE_BOTH
+
+
 def snapshot(project: Project) -> dict:
     """The points and marks a calibration is about to use."""
-    return {p.name: {"at": [p.role, p.e, p.n, p.z, p.acc_h, p.acc_v],
+    return {p.name: {"at": [p.role, p.e, p.n, p.z, p.acc_h, p.acc_v,
+                            *([p.use] if p.use != USE_BOTH else [])],
                      "marks": {Path(k).name: list(v) for k, v in p.marks.items()},
                      "auto": sorted(Path(k).name for k in p.auto)} for p in project.points}
 
@@ -62,14 +67,14 @@ def as_calibrated(project: Project) -> Project:
             points.append(p)
         elif at[0] == ROLE_CONTROL:
             points.append(replace(p, role=at[0], e=at[1], n=at[2], z=at[3], acc_h=at[4],
-                                  acc_v=at[5]))
+                                  acc_v=at[5], use=_use(at)))
         else:  # a check point was never fitted to, so a corrected survey value counts
-            points.append(replace(p, role=at[0]))
+            points.append(replace(p, role=at[0], use=_use(at)))
     here = {p.name for p in project.points}
     for name, was in used.items():
         if name not in here and name in project.results.points and was.get("at"):
-            role, e, n, z, acc_h, acc_v = was["at"]
-            points.append(GroundPoint(name, e, n, z, role, acc_h, acc_v))
+            role, e, n, z, acc_h, acc_v = was["at"][:6]
+            points.append(GroundPoint(name, e, n, z, role, acc_h, acc_v, use=_use(was["at"])))
     return replace(project, points=points)
 
 

@@ -137,7 +137,7 @@ def height_rows(project: Project, report: DenseReport) -> list:
     out = []
     for p in sorted(surveyed(project), key=lambda p: p.role != ROLE_CONTROL):
         z = report.heights.get(p.name)
-        out.append((p, z, None if z is None else z - p.z))
+        out.append((p, z, None if z is None or not p.uses_height else z - p.z))
     return out
 
 

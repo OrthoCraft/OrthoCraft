@@ -104,11 +104,11 @@ def assess(project: Project, cloud: dict[str, float | None] | None = None) -> As
                 if used[p.name]["at"][0] == "control":
                     held.append(p.name)
             continue
-        e, n, z = np.subtract(result.computed, (p.e, p.n, p.z))
+        e, n, z = p.off(result.computed)  # nan for a half the point doesn't use
         if cloud is not None:
             height = cloud.get(p.name)
-            z = None if height is None or stale else height - p.z
-        found.append((p, float(e), float(n), None if z is None else float(z)))
+            z = None if height is None or stale or not p.uses_height else height - p.z
+        found.append((p, float(e), float(n), None if z is None or z != z else float(z)))
     out = Assessment([(p.name, e, n, z) for p, e, n, z in found], from_cloud=cloud is not None,
                      stale_cloud=stale, held=held)
     if not found:
@@ -123,10 +123,12 @@ def assess(project: Project, cloud: dict[str, float | None] | None = None) -> As
         return Tested(len(points), fit, survey, goal,
                       _concerns([p.name for p in points], errors, survey, goal))
 
-    out.horizontal = tested([p for p, *_ in found],
-                            {"easting": [x[1] for x in found], "northing": [x[2] for x in found]},
-                            # Acc. H is in each of easting and northing; RMSE_H combines them.
-                            [p.acc_h * math.sqrt(2) for p, *_ in found], target["h"])
+    flat = [x for x in found if x[0].uses_position]
+    if flat:
+        out.horizontal = tested([x[0] for x in flat],
+                                {"easting": [x[1] for x in flat], "northing": [x[2] for x in flat]},
+                                # Acc. H is in each of easting and northing; RMSE_H combines them.
+                                [x[0].acc_h * math.sqrt(2) for x in flat], target["h"])
     high = [x for x in found if x[3] is not None]
     if high:
         out.vertical = tested([x[0] for x in high], {"height": [x[3] for x in high]},

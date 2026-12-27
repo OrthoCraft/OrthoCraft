@@ -48,15 +48,19 @@ def run(state: AppState, parent: QWidget) -> list | None:
 
 def _worst_first(rows) -> list:
     def size(r):
-        return 0.0 if r.across is None else max(r.across, abs(r.height))
+        return max(r.across or 0.0, abs(r.height or 0.0))
 
-    return sorted(rows, key=lambda r: (not (r.position_off or r.height_off), r.across is None,
+    return sorted(rows, key=lambda r: (not (r.position_off or r.height_off), not _tested(r),
                                        -size(r)))
+
+
+def _tested(r) -> bool:
+    return r.across is not None or r.height is not None
 
 
 def summary(rows) -> str:
     odd = [r.name for r in _worst_first(rows) if r.position_off or r.height_off]
-    tested = sum(r.across is not None for r in rows)
+    tested = sum(map(_tested, rows))
     if not odd:
         return f"All {tested} tested points agree."
     agree = tested - len(odd)
@@ -64,7 +68,7 @@ def summary(rows) -> str:
 
 
 class ControlTestWindow(QDialog):
-    """The result. `action` says which button closed it: "marks", "off" or None."""
+    """The result. `action` says which button closed it: "marks", "off", "position", "height" or None."""
 
     def __init__(self, rows: list, unit: str, parent=None):
         super().__init__(parent, objectName="sheet")
@@ -107,15 +111,16 @@ class ControlTestWindow(QDialog):
             off = r.position_off or r.height_off
             what = ("Position and Height" if r.position_off and r.height_off else
                     "Position" if r.position_off else "Height" if r.height_off else "")
-            if r.across is None:
+            if not _tested(r):
                 values = (r.name, "–", "–", "Not Tested", "Needs 2 marks")
             else:
-                values = (r.name, f"{r.across:.3f}", f"{r.height:+.3f}",
+                values = (r.name, "–" if r.across is None else f"{r.across:.3f}",
+                          "–" if r.height is None else f"{r.height:+.3f}",
                           "Check" if off else "Good", what)
             for col, value in enumerate(values):
                 item = QTableWidgetItem(value)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                if col == 3 and r.across is not None:
+                if col == 3 and _tested(r):
                     item.setBackground(QColor(theme.tone(CHECK_FILL) if off else theme.TINT))
                 table.setItem(row, col, item)
         column.addWidget(table, 1)
@@ -134,6 +139,17 @@ class ControlTestWindow(QDialog):
             self.off_button = button(f"Turn Off {worst} and Re-optimize",
                                      lambda: self._done("off"), primary=True)
             foot.addWidget(self.off_button)
+            first = self.odd[0]
+            # One half is wrong and the other is good: keep the good one.
+            keep = (None if first.use != "both" or first.position_off == first.height_off else
+                    "position" if first.height_off and first.across is not None else
+                    "height" if first.position_off and first.height is not None else None)
+            if keep:
+                half = self.half_button = button(f"Use {keep.title()} Only",
+                                                 lambda: self._done(keep))
+                half.setToolTip(f"{worst} keeps holding its {keep}; the other half is ignored. "
+                                "Then re-optimizes.")
+                foot.addWidget(half)
         foot.addWidget(button("Close", self.reject))
         for b in self.findChildren(type(marks)):
             b.setAutoDefault(False)
@@ -141,7 +157,7 @@ class ControlTestWindow(QDialog):
 
     def point(self) -> str | None:
         """The point the pressed button is about."""
-        if self.action == "off":
+        if self.action in ("off", "position", "height"):
             return self.odd[0].name
         row = self.table.currentRow()
         if row >= 0:

@@ -7,15 +7,17 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLayout,
+from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QDialog, QFileDialog, QHBoxLayout,
                                QHeaderView, QListWidget, QListWidgetItem,
                                QMessageBox, QSplitter, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
+from photogrammetry.core.report import rms_off
 from photogrammetry.core import crs as crs_mod
 from photogrammetry.core import gcp
 from photogrammetry.core.predict import Predictor
 from photogrammetry.core.project import (ROLE_CHECK, ROLE_CONTROL, ROLE_OFF, ROLES, UNITS,
+                                         USE_BOTH, USE_HEIGHT, USE_POSITION, USES,
                                          GroundPoint)
 from photogrammetry.pipeline import align, automark
 
@@ -34,8 +36,10 @@ ENOUGH, GOOD = 3, 5  # marks per point
 DISAGREES = 3.0      # metres; camera errors alone reach about 2 m before alignment
 FEW_COLOR, ENOUGH_COLOR, GOOD_COLOR = "#fdefc6", "#dff0e1", "#a3d3ad"
 BAD_COLOR, BAD_TEXT = "#fbe0da", "#8c3024"
-NAME, MARKS, NORTHING, EASTING, ELEV, ROLE, ACC_H, ACC_V, DESC = range(9)
-ERR_E, ERR_N, ERR_H, MISS = range(9, 13)
+NAME, MARKS, NORTHING, EASTING, ELEV, ROLE, USE, ACC_H, ACC_V, DESC = range(10)
+ERR_E, ERR_N, ERR_H, MISS = range(10, 14)
+USE_CHIPS = ((USE_BOTH, "Both", "Position and Height"), (USE_POSITION, "Position", "Position Only"),
+             (USE_HEIGHT, "Height", "Height Only"))
 COORDINATES = (NORTHING, EASTING, ELEV, ACC_H, ACC_V, DESC)
 ERRORS = (ERR_E, ERR_N, ERR_H, MISS)
 MISS_LIMIT = 6.0     # pixels; after alignment a good click is within this
@@ -89,7 +93,7 @@ class GcpPage(QWidget):
         self._seen_results = None  # to show errors when new ones arrive
         self._cameras: dict = {}  # as calibration found them
 
-        self.table = QTableWidget(0, 13)
+        self.table = QTableWidget(0, MISS + 1)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
@@ -188,9 +192,9 @@ class GcpPage(QWidget):
         self.table.blockSignals(True)
         row_now = self.table.currentRow()
         self.table.setHorizontalHeaderLabels(
-            ["Point", "Marks", f"Northing ({u})", f"Easting ({u})", f"Elevation ({u})", "Role",
-             "Acc. H", "Acc. V", "Description", f"East off ({u})", f"North off ({u})",
-             f"Height off ({u})", "Miss (px)"])
+            ["Point", "Marks", f"Northing ({u})", f"Easting ({u})", f"Elevation ({u})", "Role", "Use",
+             "Acc. H", "Acc. V", "Description", f"East off\n({u})", f"North off\n({u})",
+             f"Height off\n({u})", "Miss (px)"])
         self.table.horizontalHeaderItem(ACC_H).setToolTip(
             "How accurate the survey of this point is, in each of easting and northing")
         self.table.horizontalHeaderItem(ACC_V).setToolTip(
@@ -222,10 +226,21 @@ class GcpPage(QWidget):
             role.setCurrentIndex(ROLES.index(p.role))
             role.picked.connect(lambda i, point=p: self._set_role(point, ROLES[i]))
             self.table.setCellWidget(row, ROLE, role)
+            use = ChipRow(tuple((title, key) for key, title, _ in USE_CHIPS))
+            use.setObjectName("roles")
+            use.layout().setContentsMargins(6, 0, 6, 0)
+            use.layout().setSpacing(3)
+            for chip_button, (_, _, tip) in zip(use.findChildren(QAbstractButton), USE_CHIPS):
+                chip_button.setToolTip(tip)
+            use.setCurrentIndex(USES.index(p.use))
+            use.picked.connect(lambda i, point=p: self._set_use(point, USES[i]))
+            self.table.setCellWidget(row, USE, use)
         # Sizing to contents ignores what sits in a cell widget.
         if project.points:
             self.table.horizontalHeader().setSectionResizeMode(ROLE, QHeaderView.ResizeMode.Fixed)
             self.table.setColumnWidth(ROLE, self.table.cellWidget(0, ROLE).sizeHint().width() + 4)
+            self.table.horizontalHeader().setSectionResizeMode(USE, QHeaderView.ResizeMode.Fixed)
+            self.table.setColumnWidth(USE, self.table.cellWidget(0, USE).sizeHint().width() + 4)
         self.table.blockSignals(False)
         if 0 <= row_now < len(project.points):
             self.table.setCurrentCell(row_now, max(self.table.currentColumn(), 0))
@@ -250,9 +265,8 @@ class GcpPage(QWidget):
         self.table.blockSignals(True)
         for row, p in enumerate(project.points):
             found = results.points.get(p.name) if p.role != ROLE_OFF else None
-            off = (found.computed[0] - p.e, found.computed[1] - p.n,
-                   found.computed[2] - p.z) if found else None
-            values = [f"{v:+.{d}f}" for v in off] if off else ["–"] * 3
+            off = p.off(found.computed) if found else None
+            values = ([f"{v:+.{d}f}" if v == v else "–" for v in off] if off else ["–"] * 3)
             values.append(f"{found.reprojection_px:.1f}"
                           if found and found.reprojection_px is not None else "–")
             for col, value in zip(ERRORS, values):
@@ -295,12 +309,10 @@ class GcpPage(QWidget):
             return
         parts = []
         for role, title in ((ROLE_CONTROL, "Control"), (ROLE_CHECK, "Check")):
-            off = [[c - s for c, s in zip(results.points[p.name].computed, (p.e, p.n, p.z))]
-                   for p in project.points if p.role == role and p.name in results.points]
-            if off:
-                flat = math.sqrt(sum(x * x + y * y for x, y, _ in off) / len(off))
-                tall = math.sqrt(sum(z * z for _, _, z in off) / len(off))
-                parts.append(f"{title} RMS: {flat:.{d}f} H, {tall:.{d}f} V")
+            flat, tall = rms_off(project, role)
+            if flat is not None or tall is not None:
+                said = lambda v: "–" if v is None else f"{v:.{d}f}"
+                parts.append(f"{title} RMS: {said(flat)} H, {said(tall)} V")
         if parts:
             parts[-1] += f" ({unit})"
         if not results.points:
@@ -330,6 +342,10 @@ class GcpPage(QWidget):
             point = next(p for p in self.state.project.points if p.name == name)
             self._set_role(point, ROLE_OFF)
             self.reoptimize()
+        elif window.action in (USE_POSITION, USE_HEIGHT):
+            point = next(p for p in self.state.project.points if p.name == name)
+            self._set_use(point, window.action)
+            self.reoptimize()
 
     def _miss_limit(self) -> float:
         misses = sorted(m for r in self.state.project.results.points.values() for m in r.marks.values())
@@ -337,6 +353,10 @@ class GcpPage(QWidget):
 
     def _set_role(self, point: GroundPoint, role: str) -> None:
         point.role = role
+        self.state.touch(self.state.points_changed)
+
+    def _set_use(self, point: GroundPoint, use: str) -> None:
+        point.use = use
         self.state.touch(self.state.points_changed)
 
     def _edited(self, item) -> None:
@@ -667,8 +687,9 @@ class GcpPage(QWidget):
         if bad:
             notes.append("⚠ 1 mark looks off; check it." if bad == 1 else
                          f"⚠ {bad} marks look off; check them.")
-        if len(control) < 3:
-            notes.append("Use at least 3 control points.")
+        if min(sum(p.uses_position for p in control), sum(p.uses_height for p in control)) < 3:
+            notes.append("Use at least 3 control points." if len(control) < 3 else
+                         "Use at least 3 control points for position and 3 for height.")
         if not any(p.role == ROLE_CHECK for p in points):
             notes.append("No check points, so the accuracy report can't test the result.")
         short = sum(len(p.marks) < ENOUGH for p in used)

@@ -78,7 +78,8 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
                  and not project.settings.get(DENSE_STALE))
     progress(0.0, "Making the surface from " + ("the dense cloud" if dense else "tie points"))
     control = np.array([(np.array([p.e, p.n, p.z]) - origin) * unit
-                        for p in project.points if p.role == ROLE_CONTROL]).reshape(-1, 3)
+                        for p in project.points
+                        if p.role == ROLE_CONTROL and p.uses_height]).reshape(-1, 3)
     options = OrthoOptions.of(project)
     if dense:
         surface = _Surface.from_cloud(Path(project.products.dense), origin, unit, control,

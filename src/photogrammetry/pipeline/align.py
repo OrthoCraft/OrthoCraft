@@ -52,6 +52,7 @@ class ControlMiss:
     height: float | None
     position_off: bool
     height_off: bool
+    use: str = "both"
 
 
 def work_folder(project_path: Path) -> Path:
@@ -65,7 +66,8 @@ def has_alignment(folder: Path) -> bool:
 def fingerprint(project: Project) -> str:
     """Changes whenever a mark or control point does."""
     data = [(p.name, p.role, p.e, p.n, p.z, p.acc_h, p.acc_v,
-             sorted((Path(k).name, v) for k, v in p.marks.items())) for p in project.points]
+             sorted((Path(k).name, v) for k, v in p.marks.items()),
+             *([p.use] if p.use != "both" else [])) for p in project.points]
     if project.crs.geoid:  # the photo heights change with it
         data.append(project.crs.geoid)
     return hashlib.sha1(json.dumps(data).encode()).hexdigest()
@@ -351,34 +353,42 @@ def _fit(project: Project, folder: Path, progress) -> SimpleNamespace:
     if known.sum() >= 3:
         scale, turn, move = _similarity(C[known], tags[known])
     else:
-        found = [(locate(p.name, R, C, lens), surveyed[p.name]) for p in control]
+        found = [(locate(p.name, R, C, lens), surveyed[p.name]) for p in control if p.use == "both"]
         found = [(f[0], s) for f, s in found if f is not None]
         if len(found) < 3:
-            raise ValueError("Without GPS, mark at least 3 control points on 2 photos each.")
+            raise ValueError("Without GPS, mark at least 3 control points, using both position "
+                             "and height, on 2 photos each.")
         scale, turn, move = _similarity(np.array([f for f, _ in found]), np.array([s for _, s in found]))
     R, C, X = R @ turn.T, scale * C @ turn.T + move, scale * X @ turn.T + move
 
-    found = [(hit[0], surveyed[p.name]) for p in control if (hit := locate(p.name, R, C, lens))]
+    found = [(hit[0], surveyed[p.name], (p.uses_position, p.uses_position, p.uses_height))
+             for p in control if (hit := locate(p.name, R, C, lens))]
     shift, shift_sigma = np.zeros(3), None
+    # The height datum from height above take-off, for when no control gives a height.
+    takeoff = [p.alt - p.rel_alt for p in photos if p.alt is not None and p.rel_alt is not None]
+    heights = [p.z for p in points if p.uses_height]
+    datum = 0.0
+    if takeoff and heights and not cs.geoid:  # with a geoid, the photo heights stand
+        datum = float(np.median(takeoff)) - float(np.median(heights)) * unit
     if found:
         # Camera GPS alone can leave the block tilted, above all on a narrow flight. Turn it
         # onto the control first; the adjustment only creeps there from a tilted start.
-        here, there = np.array([f for f, _ in found]), np.array([s for _, s in found])
-        if _spread_out(there, C):
-            scale, turn, move = _similarity(here, there)
+        here, there = np.array([f for f, *_ in found]), np.array([s for _, s, _ in found])
+        uses = np.array([u for *_, u in found])
+        full = uses.all(axis=1)
+        if _spread_out(there[full], C):
+            scale, turn, move = _similarity(here[full], there[full])
             R, C, X = R @ turn.T, scale * C @ turn.T + move, scale * X @ turn.T + move
             here = scale * here @ turn.T + move
-        offsets = there - here
-        move = np.mean(offsets, axis=0)
+        count = uses.sum(axis=0)
+        move = np.where(uses, there - here, 0.0).sum(axis=0) / np.maximum(count, 1)
+        if not count[2]:
+            move[2] = -datum
         C, X, shift = C + move, X + move, -move
         shift_sigma = np.array([20.0, 20.0, 60.0])
-    else:
-        # No control yet: estimate only the height datum, from height above take-off.
-        takeoff = [p.alt - p.rel_alt for p in photos if p.alt is not None and p.rel_alt is not None]
-        if takeoff and points and not cs.geoid:  # with a geoid, the photo heights stand
-            datum = float(np.median(takeoff)) - float(np.median([p.z for p in points])) * unit
-            move = np.array([0.0, 0.0, -datum])
-            C, X, shift = C + move, X + move, -move
+    elif datum:
+        move = np.array([0.0, 0.0, -datum])
+        C, X, shift = C + move, X + move, -move
 
     # Which tie points to use.
     obs_cam, obs_point, obs_xy = model["obs_cam"], model["obs_point"], model["obs_xy"].astype(float)
@@ -402,7 +412,11 @@ def _fit(project: Project, folder: Path, progress) -> SimpleNamespace:
         if hit is None and not marks[p.name]:
             continue
         number = len(X)
-        X = np.vstack([X, surveyed[p.name]])
+        use = np.array([p.uses_position, p.uses_position, p.uses_height])
+        hit = None if use.all() else locate(p.name, R, C, lens)
+        # A half that isn't used starts where the photos put it, not at the survey.
+        X = np.vstack([X, surveyed[p.name] if hit is None else
+                       np.where(use, surveyed[p.name], hit[0])])
         colour = np.vstack([colour, np.array([255, 0, 0], np.uint8)])
         for cam, xy in marks[p.name]:
             obs_cam = np.append(obs_cam, cam)
@@ -411,7 +425,8 @@ def _fit(project: Project, folder: Path, progress) -> SimpleNamespace:
             obs_sigma = np.append(obs_sigma, 1.0)
         held.append(number)
         held_xyz.append(surveyed[p.name])
-        held_sigma.append([max(p.acc_h * unit, 0.005)] * 2 + [max(p.acc_v * unit, 0.005)])
+        held_sigma.append(np.where(use, [max(p.acc_h * unit, 0.005)] * 2
+                                   + [max(p.acc_v * unit, 0.005)], np.inf))  # inf: not held
 
     # How closely cameras must follow their GPS positions, after the common shift.
     accurate = options.pipeline == "accurate"  # trust the recorded positions and angles
@@ -480,7 +495,8 @@ def control_test(project: Project, folder: Path, progress) -> list[ControlMiss]:
     """
     control = [p for p in project.points if p.role == ROLE_CONTROL]
     enough = [p for p in control if len(p.marks) >= 2]
-    if len(enough) < LEAST_CONTROL:
+    halves = (sum(p.uses_position for p in enough), sum(p.uses_height for p in enough))
+    if max(halves) < LEAST_CONTROL:
         raise ValueError(f"Test Control needs at least {LEAST_CONTROL} control points, "
                          "each marked on 2 photos.")
     fit = _fit(project, folder, lambda f, m: progress(0.3 * f, m))
@@ -497,7 +513,14 @@ def control_test(project: Project, folder: Path, progress) -> list[ControlMiss]:
             progress(0.3 + 0.7 * (turn + i / len(trying)) / (turn + 1),
                      f"Leaving out {name} ({i + 1} of {len(trying)})")
             out = [number[n] for n in (*aside, name)]
-            found[name] = _left_out(fit, number[name], out) / unit
+            off = _left_out(fit, number[name], out) / unit
+            point = next(p for p in enough if p.name == name)
+            # Too few points for a half, or a half this point doesn't use: not tested.
+            if not (point.uses_position and halves[0] >= LEAST_CONTROL):
+                off[:2] = np.nan
+            if not (point.uses_height and halves[1] >= LEAST_CONTROL):
+                off[2] = np.nan
+            found[name] = off
         worst = judge({n: found[n] for n in trying}, gsd)
         if not worst or len(trying) <= LEAST_CONTROL:
             break
@@ -509,7 +532,9 @@ def control_test(project: Project, folder: Path, progress) -> list[ControlMiss]:
             rows.append(ControlMiss(p.name, None, None, False, False))
             continue
         across, height = float(np.hypot(*found[p.name][:2])), float(found[p.name][2])
-        rows.append(ControlMiss(p.name, across, height, across > limits[0], abs(height) > limits[1]))
+        rows.append(ControlMiss(p.name, None if np.isnan(across) else across,
+                                None if np.isnan(height) else height, across > limits[0],
+                                abs(height) > limits[1], p.use))
     return rows
 
 
@@ -517,14 +542,14 @@ def limits_for(misses: dict, gsd: float) -> tuple[float, float]:
     """How far across and in height a left-out point may land before it is doubted."""
     values = np.abs(np.array(list(misses.values())))
     across, height = np.hypot(values[:, 0], values[:, 1]), values[:, 2]
-    return (max(3.5 * float(np.median(across)), 5 * gsd),
-            max(3.5 * float(np.median(height)), 9 * gsd))
+    median = lambda v: float(np.median(v[np.isfinite(v)])) if np.isfinite(v).any() else 0.0
+    return (max(3.5 * median(across), 5 * gsd), max(3.5 * median(height), 9 * gsd))
 
 
 def judge(misses: dict, gsd: float) -> list[str]:
     """Names over the limits, the worst first."""
     limits = limits_for(misses, gsd)
-    over = {n: max(float(np.hypot(*m[:2])) / limits[0], abs(float(m[2])) / limits[1])
+    over = {n: float(np.fmax(np.hypot(*m[:2]) / limits[0], abs(m[2]) / limits[1]))
             for n, m in misses.items()}
     return sorted((n for n, v in over.items() if v > 1), key=lambda n: -over[n])
 
@@ -690,17 +715,20 @@ def _without_control(block: ba.Block, centres, progress) -> ba.Block:
     block.lens_free = np.zeros(9, bool)
     # Without control nothing pins the block down, so move it back onto control.
     offsets = []
-    for point, surveyed in zip(block.held_point, block.held_xyz):
+    used = np.isfinite(block.held_sigma)
+    for point, surveyed, use in zip(block.held_point, block.held_xyz, used):
         seen = block.obs_point == point
         cam = block.obs_cam[seen]
         hit = ba.triangulate(block.R[cam], block.C[cam], block.lens[block.group[cam]],
                              block.obs_xy[seen])
         if hit:
-            offsets.append(surveyed - hit[0])
+            offsets.append(np.where(use, surveyed - hit[0], np.nan))
     if offsets:
-        move = np.mean(offsets, axis=0)
+        offsets = np.array(offsets)
+        count = np.isfinite(offsets).sum(axis=0)
+        move = np.nansum(offsets, axis=0) / np.maximum(count, 1)
         block.C, block.X, block.shift = block.C + move, block.X + move, block.shift - move
-    block.X[block.held_point] = block.held_xyz
+    block.X[block.held_point] = np.where(used, block.held_xyz, block.X[block.held_point])
     return block
 
 

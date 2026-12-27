@@ -452,10 +452,8 @@ class ProcessPage(QWidget):
                      ("Reprojection Error", f"{results.reprojection_px:.2f} px"),
                      ("Ground Sample Distance", f"{results.gsd:.3f} {unit}")]
             for role, title in ((ROLE_CONTROL, "Control RMS"), (ROLE_CHECK, "Check RMS")):
-                off = [math.dist(results.points[p.name].computed, (p.e, p.n, p.z))
-                       for p in project.points if p.role == role and p.name in results.points]
-                if off:
-                    rms = math.sqrt(sum(v * v for v in off) / len(off))
+                rms = report.rms_3d(project, role)
+                if rms is not None:
                     facts.append((title, f"{rms:.3f} {unit}"))
                     if role == ROLE_CONTROL:
                         flags[title] = rms <= 3 * results.gsd

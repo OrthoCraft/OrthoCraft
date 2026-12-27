@@ -285,7 +285,7 @@ def shots(project: Project, xyz: np.ndarray, classes: np.ndarray, corner: np.nda
         ground = near[classes[near] == GROUND]
         # The height from the closest ground only, or a curb's lower side would be read.
         close = ground[np.hypot(*(xyz[ground, :2] - at).T) < 0.12]
-        off = float(np.median(xyz[close, 2]) / unit + corner[2] - p.z) if len(close) else None
+        off = float(np.median(xyz[close, 2]) / unit + corner[2] - p.z) if len(close) and p.uses_height else None
         rows.append({"name": p.name, "role": p.role, "share": len(ground) / len(near),
                      "off": off})
     return rows

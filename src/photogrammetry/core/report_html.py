@@ -326,8 +326,9 @@ def _coordinates(project: Project) -> str:
             found = project.results.points.get(p.name)
             if p.role != role or found is None:
                 continue
-            body.append([escape(p.name), f"{title}, surveyed", f"{p.e:.{d}f}", f"{p.n:.{d}f}",
-                         f"{p.z:.{d}f}", f"{p.acc_h:g}", f"{p.acc_v:g}"])
+            half = {"position": ", position only", "height": ", height only"}.get(p.use, "")
+            body.append([escape(p.name), f"{title}{half}, surveyed", f"{p.e:.{d}f}",
+                         f"{p.n:.{d}f}", f"{p.z:.{d}f}", f"{p.acc_h:g}", f"{p.acc_v:g}"])
             body.append(["", "computed", *(f"{v:.{d}f}" for v in found.computed), "", ""])
     if not body:
         return ""
@@ -634,7 +635,7 @@ def _dense(project: Project, dense) -> str:
         return "".join(out)
     body = [[escape(p.name), "Control" if p.role == ROLE_CONTROL else "Check", f"{p.z:.{d}f}",
              "–" if z is None else f"{z:.{d}f}", "–" if x is None else f"{x:+.{d}f}"]
-            for p, z, x in heights]
+            for p, z, x in heights]  # no difference for a point that doesn't use its height
     for role, name in ((ROLE_CONTROL, "control"), (ROLE_CHECK, "check")):
         found = densereport.rms(heights, role)
         if found:
@@ -706,7 +707,7 @@ def _deliverables(project: Project) -> str:
     if read:
         out.append(_subheading(f"Heights at surveyed points (file minus surveyed, {u})"))
         kind = lambda p: "Control" if p.role == ROLE_CONTROL else "Check"
-        off = {name: [(p, z, None if z is None else z - p.z) for p, z in values]
+        off = {name: [(p, z, None if z is None or not p.uses_height else z - p.z) for p, z in values]
                for name, values in read.items()}
         body = [[escape(p.name), kind(p),
                  *("–" if rows[i][2] is None else f"{rows[i][2]:+.{d}f}" for rows in off.values())]
@@ -853,10 +854,8 @@ def _tiles(project: Project) -> str:
         tiles.append(("Ground sampling distance", f"{r.gsd:.3f}", u))
     for role, title in ((ROLE_CONTROL, "Control error, 3D RMS"),
                         (ROLE_CHECK, "Check error, 3D RMS")):
-        off = [math.dist(r.points[p.name].computed, (p.e, p.n, p.z))
-               for p in project.points if p.role == role and p.name in r.points]
-        if off:
-            rms = math.sqrt(sum(v * v for v in off) / len(off))
+        rms = report.rms_3d(project, role)
+        if rms is not None:
             tiles.append((title, f"{rms:.{d}f}", u))
     cells = "".join(
         f"<td align='center' bgcolor='{BOLD_BG}' width='{WIDTH // len(tiles) - 8}'>"
@@ -881,17 +880,21 @@ def _points(project: Project, role: str) -> str:
     if not rows:
         return _note("None.")
     u, d = project.crs.unit, project.crs.decimals
-    body = [[escape(x.name), *(f"{v:+.{d}f}" for v in x.error),
+    cell = lambda v, sign="+": "–" if np.isnan(v) else f"{v:{sign}.{d}f}"
+    use = {p.name: p.use for p in project.points}
+    body = [[escape(x.name) + {"position": " (position only)", "height": " (height only)"}.get(
+                 use.get(x.name), ""), *(cell(v) for v in x.error),
              "–" if x.reprojection_px is None else f"{x.reprojection_px:.2f}", str(x.images)]
             for x in rows]
     s = report.axis_stats([x.error for x in rows])
-    spread = np.std([x.error for x in rows], axis=0, ddof=1) if len(rows) > 1 else None
+    spread = np.array([np.std(c[np.isfinite(c)], ddof=1) if np.isfinite(c).sum() > 1 else np.nan
+                       for c in np.array([x.error for x in rows]).T]) if len(rows) > 1 else None
     for label, vals, sign in (("Mean", s.mean, "+"), ("Standard deviation", spread, ""),
                               ("RMS error", s.rms, "")):
         if vals is None:
             body.append([f"<b>{label}</b>", "–", "–", "–", "", ""])
             continue
-        body.append([f"<b>{label}</b>", *(f"<b>{v:{sign}.{d}f}</b>" for v in vals), "", ""])
+        body.append([f"<b>{label}</b>", *(f"<b>{cell(v, sign)}</b>" for v in vals), "", ""])
     return _table(["Point", f"Error E ({u})", f"Error N ({u})", f"Error Z ({u})",
                    "Reprojection (px)", "Images"], body)
 

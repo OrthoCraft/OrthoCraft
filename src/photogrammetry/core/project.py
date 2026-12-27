@@ -20,6 +20,10 @@ ROLE_CHECK = "check"
 ROLE_OFF = "off"
 ROLES = (ROLE_CONTROL, ROLE_CHECK, ROLE_OFF)
 
+# Which half of a point's survey counts.
+USE_BOTH, USE_POSITION, USE_HEIGHT = "both", "position", "height"
+USES = (USE_BOTH, USE_POSITION, USE_HEIGHT)
+
 KIND_LINE = "line"
 KIND_POLYGON = "polygon"
 KIND_POINT = "point"
@@ -95,6 +99,22 @@ class GroundPoint:
     auto: list[str] = field(default_factory=list)  # marked photos found by auto-mark
     # Auto-mark's spot on photos marked by hand. Only shown, never used in any calculation.
     compare: dict[str, list[float]] = field(default_factory=dict)
+    use: str = USE_BOTH
+
+    @property
+    def uses_position(self) -> bool:
+        return self.use != USE_HEIGHT
+
+    @property
+    def uses_height(self) -> bool:
+        return self.use != USE_POSITION
+
+    def off(self, computed) -> tuple[float, float, float]:
+        """computed minus surveyed, with nan for a half of the survey that isn't used."""
+        nan = float("nan")
+        return (computed[0] - self.e if self.uses_position else nan,
+                computed[1] - self.n if self.uses_position else nan,
+                computed[2] - self.z if self.uses_height else nan)
 
     def set_mark(self, path: str, value: list[float] | None) -> None:
         """A mark made by hand, or with None, cleared."""

@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QSplitter, QSplitterHandle, QAbstractItemView, QC
                                QHeaderView, QLabel, QStackedWidget, QTableWidget,
                                QTableWidgetItem, QVBoxLayout, QWidget)
 
+from photogrammetry.core import report
 from photogrammetry.core.changes import (REOPTIMIZED, SPARSE_STALE, changed_points)
 from photogrammetry.core.log import Entry
 from photogrammetry.core.project import ROLE_CHECK, ROLE_CONTROL, ROLE_OFF
@@ -314,10 +315,8 @@ class SparsePage(QWidget):
         if show:
             facts = [("Reprojection Error", f"{results.reprojection_px:.2f} px")]
             for role, title in ((ROLE_CONTROL, "Control RMS"), (ROLE_CHECK, "Check RMS")):
-                off = [math.dist(results.points[p.name].computed, (p.e, p.n, p.z))
-                       for p in project.points if p.role == role and p.name in results.points]
-                if off:
-                    rms = math.sqrt(sum(v * v for v in off) / len(off))
+                rms = report.rms_3d(project, role)
+                if rms is not None:
                     facts.append((title, f"{rms:.3f} {project.crs.unit}"))
             facts.append(("Run Time", f"{int(reoptimized) // 60} min {int(reoptimized) % 60:02d} s"))
             _rows(self.calibration_facts, facts)

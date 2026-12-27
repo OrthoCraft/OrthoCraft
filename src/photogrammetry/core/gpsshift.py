@@ -62,7 +62,7 @@ def height_note(project: Project, shift: Shift) -> str:
     off = shift.unexplained
     if not shift.fixed or off is None or shift.large_height or abs(off) * unit <= NOTABLE:
         return ""
-    if not any(p.role == "control" and p.name in project.results.points for p in project.points):
+    if not any(p.role == "control" and p.uses_height and p.name in project.results.points for p in project.points):
         return ""
     text = (f"The photo heights sit {abs(off):.2f} {project.crs.unit} "
             f"{'above' if off > 0 else 'below'} where control puts them, more than RTK photos "

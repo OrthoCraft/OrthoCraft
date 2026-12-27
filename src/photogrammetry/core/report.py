@@ -56,11 +56,15 @@ def suspects(project: Project) -> list[str]:
                               f"others. Check that mark."))
     used = [p for p in project.points if p.role != ROLE_OFF and p.name in results]
     if len(used) >= 5 and project.results.gsd:
-        error = np.array([np.subtract(results[p.name].computed, (p.e, p.n, p.z)) for p in used])
-        away = error - np.median(error, axis=0)
+        error = np.array([p.off(results[p.name].computed) for p in used])
+        middle = [np.median(c[np.isfinite(c)]) if np.isfinite(c).any() else 0.0 for c in error.T]
+        away = error - middle
         for part, what in ((np.hypot(away[:, 0], away[:, 1]), "position"),
                            (np.abs(away[:, 2]), "height")):
-            limit = max(4 * 1.48 * float(np.median(part)), 5 * project.results.gsd)
+            known = part[np.isfinite(part)]
+            if not len(known):
+                continue
+            limit = max(4 * 1.48 * float(np.median(known)), 5 * project.results.gsd)
             for p, value in zip(used, part):
                 if value > limit:
                     found.append((value / limit,
@@ -70,15 +74,44 @@ def suspects(project: Project) -> list[str]:
     return [text for _, text in sorted(found, reverse=True)]
 
 
+def _number(value: float) -> str:
+    return "–" if np.isnan(value) else f"{value:.3f}"
+
+
 def axis_stats(errors) -> AxisStats | None:
+    """nan marks a half a point doesn't use; an axis nothing uses comes out nan."""
     a = np.asarray(errors, float).reshape(-1, 3)
     if len(a) == 0:
         return None
-    return AxisStats(len(a), a.mean(0), a.std(0), np.sqrt((a**2).mean(0)))
+    used = np.isfinite(a)
+    n = used.sum(0)
+
+    def mean(v):
+        return np.where(n, np.where(used, v, 0.0).sum(0) / np.maximum(n, 1), np.nan)
+
+    middle = mean(a)
+    return AxisStats(len(a), middle, np.sqrt(mean((a - middle) ** 2)), np.sqrt(mean(a ** 2)))
 
 
 def horizontal_rms(s: AxisStats) -> float:
     return float(np.hypot(s.rms[0], s.rms[1]))
+
+
+def rms_off(project: Project, role: str) -> tuple[float | None, float | None]:
+    """(horizontal, vertical) RMS of the points of one role, each over the points that use it."""
+    rows = [p.off(project.results.points[p.name].computed) for p in project.points
+            if p.role == role and p.name in project.results.points]
+    flat = [x * x + y * y for x, y, _ in rows if x == x]
+    tall = [z * z for _, _, z in rows if z == z]
+    return tuple(float(np.sqrt(np.mean(v))) if v else None for v in (flat, tall))
+
+
+def rms_3d(project: Project, role: str) -> float | None:
+    """3D RMS over points of one role; a half that isn't used adds nothing."""
+    flat, tall = rms_off(project, role)
+    if flat is None and tall is None:
+        return None
+    return float(np.hypot(flat or 0.0, tall or 0.0))
 
 
 def point_rows(project: Project, role: str) -> list[PointRow]:
@@ -87,7 +120,7 @@ def point_rows(project: Project, role: str) -> list[PointRow]:
     for p in project.points:
         r = project.results.points.get(p.name)
         if p.role == role and r:
-            rows.append(PointRow(p.name, np.array(r.computed) - (p.e, p.n, p.z),
+            rows.append(PointRow(p.name, np.array(p.off(r.computed)),
                                  r.images, r.reprojection_px))
     return rows
 
@@ -164,17 +197,18 @@ def quality_checks(project: Project) -> list[Check]:
         out.append(Check("Marks and survey points", WARN, " ".join(odd[:4])))
     control = point_rows(project, ROLE_CONTROL)
     s = axis_stats([x.error for x in control])
-    status = PASS if len(control) >= 3 else WARN
+    enough = min((sum(np.isfinite(x.error[k]) for x in control) for k in (0, 2)), default=0)
+    status = PASS if enough >= 3 else WARN
     if s and r.gsd:  # enough points is not enough: they must also fit
-        worst = max(horizontal_rms(s), float(s.rms[2]))
+        worst = float(np.fmax(horizontal_rms(s), s.rms[2]))
         if worst > 6 * r.gsd:
             status = FAIL
         elif worst > 3 * r.gsd:
             status = WARN
     out.append(Check("Ground control", status,
                      f"{len(control)} control points"
-                     + (f", RMSE {horizontal_rms(s):.3f} {unit} horizontal, "
-                        f"{s.rms[2]:.3f} {unit} vertical" if s else "; at least 3 are needed")
+                     + (f", RMSE {_number(horizontal_rms(s))} {unit} horizontal, "
+                        f"{_number(s.rms[2])} {unit} vertical" if s else "; at least 3 are needed")
                      + (f" (target: within 3 x GSD, {3 * r.gsd:.3f} {unit})" if s and r.gsd else "")))
     check = point_rows(project, ROLE_CHECK)
     s = axis_stats([x.error for x in check])
@@ -184,13 +218,13 @@ def quality_checks(project: Project) -> list[Check]:
     else:
         status, limit = NONE, ""
         if r.gsd:
-            worst = max(horizontal_rms(s), float(s.rms[2]))
+            worst = float(np.fmax(horizontal_rms(s), s.rms[2]))
             status = PASS if worst <= 3 * r.gsd else WARN if worst <= 6 * r.gsd else FAIL
             limit = f" (target: within 3 x GSD, {3 * r.gsd:.3f} {unit})"
         status, why = with_concerns(status, coverage.of(project))
         out.append(Check("Check points", status,
-                         f"{len(check)} check point{'' if len(check) == 1 else 's'}, RMSE {horizontal_rms(s):.3f} {unit} horizontal, "
-                         f"{s.rms[2]:.3f} {unit} vertical{limit}{why}"))
+                         f"{len(check)} check point{'' if len(check) == 1 else 's'}, RMSE {_number(horizontal_rms(s))} {unit} horizontal, "
+                         f"{_number(s.rms[2])} {unit} vertical{limit}{why}"))
     if (shift := gpsshift.assess(project)) and (shift.large_horizontal or shift.large_height):
         parts = ([f"{shift.horizontal:.2f} {unit} horizontal"] if shift.large_horizontal else []) + (
             [f"{shift.unexplained:+.2f} {unit} of height the geoid doesn't explain"]

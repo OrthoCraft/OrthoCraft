@@ -56,9 +56,16 @@ def warnings(project: Project) -> list[str]:
     on = {p.path for p in photos}
     used = [p for p in project.points if p.role != ROLE_OFF]
     seen = {p.name: sum(k in on for k in p.marks) for p in used}
-    control = sum(p.role == ROLE_CONTROL and seen[p.name] >= 2 for p in used)
+    marked = [p for p in used if p.role == ROLE_CONTROL and seen[p.name] >= 2]
+    control = len(marked)
     if control < 3:
         out.append(f"Only {control} control points are marked on 2 or more photos. Use at least 3.")
+    else:
+        for half, count in (("position", sum(p.uses_position for p in marked)),
+                            ("height", sum(p.uses_height for p in marked))):
+            if count < 3:
+                out.append(f"Only {count} marked control points are used for {half}. "
+                           "Use at least 3.")
     single = [p.name for p in used if seen[p.name] == 1]
     if single:
         out.append(f"Marked on only one photo: {', '.join(single)}. Mark each on 2 or more.")
