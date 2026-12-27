@@ -16,6 +16,16 @@ def outlines(project: Project) -> list[tuple[int, Feature]]:
             if f.layer == FINE and f.kind == KIND_POLYGON and len(f.vertices) >= 3]
 
 
+def name_outlines(project: Project) -> None:
+    """Give each outline without a name the next number. Numbers are never handed out twice."""
+    seen: set[str] = set()
+    for _, feature in outlines(project):
+        if not feature.name or feature.name in seen:
+            project.settings["fine_named"] = project.settings.get("fine_named", 0) + 1
+            feature.name = f"Outline {project.settings['fine_named']}"
+        seen.add(feature.name)
+
+
 def key(feature: Feature) -> str:
     """Changes when the outline is edited on the ground; heights don't matter."""
     shape = [[round(e, 2), round(n, 2)] for e, n, _ in feature.vertices], [

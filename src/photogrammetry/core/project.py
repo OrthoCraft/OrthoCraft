@@ -155,6 +155,7 @@ class Feature:
     typed: list[int] = field(default_factory=list)  # vertices whose elevation was typed in
     sources: list[str] = field(default_factory=list)  # where each elevation came from: see
     # core.linework.SOURCES. Empty in projects from before it was recorded.
+    name: str = ""  # Fine Detail outlines only: stays with the outline when others are deleted
 
 
 @dataclass

@@ -33,7 +33,9 @@ class Card(QWidget):
         qp.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(SHADOW, SHADOW, -SHADOW, -SHADOW)
         qp.setPen(Qt.PenStyle.NoPen)
-        qp.setBrush(QColor(47, 125, 74, 9))
+        shadow = QColor(theme.RAIL)  # dark in every theme
+        shadow.setAlpha(9)
+        qp.setBrush(shadow)
         for spread in range(SHADOW, 0, -1):
             qp.drawRoundedRect(rect.adjusted(-spread, -spread + 1, spread, spread + 1),
                                12 + spread, 12 + spread)

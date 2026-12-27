@@ -206,7 +206,7 @@ QPushButton#next, QPushButton#blue {{ background: {BLUE}; border: 1px solid {BLU
 QPushButton#next:hover, QPushButton#blue:hover {{ background: #256cc4; }}
 QPushButton#next:disabled, QPushButton#blue:disabled {{ background: {SOFT}; border-color: {BORDER}; color: #9db0a2; }}
 
-QWidget#roles QPushButton[chip="true"] {{ padding: 2px 9px; border-radius: 11px;
+QWidget#roles QPushButton[chip="true"] {{ padding: 2px 6px; border-radius: 11px;
                                           min-height: 16px; }}
 
 QDialog#task {{ background: transparent; }}

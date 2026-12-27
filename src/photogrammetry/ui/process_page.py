@@ -103,7 +103,7 @@ class Ring(QWidget):
         pen.setCapStyle(Qt.PenCapStyle.FlatCap)
         qp.setPen(pen)
         qp.drawEllipse(rect)
-        pen.setColor(QColor("#3c8a3f"))
+        pen.setColor(QColor(theme.STRONG))
         qp.setPen(pen)
         qp.drawArc(rect, 90 * 16, -round(self.fraction * 360 * 16))
 

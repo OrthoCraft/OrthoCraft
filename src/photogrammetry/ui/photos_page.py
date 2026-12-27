@@ -6,7 +6,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QImageReader, QPixmap
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
                                QMessageBox, QSplitter, QTableWidget,
@@ -85,6 +85,10 @@ class PhotosPage(QWidget):
         self.table.itemSelectionChanged.connect(self._selected)
         self.table.itemChanged.connect(self._checked)
         images.body.addWidget(self.table, 1)
+        self.drop_hint = muted("Drop photos or a folder here, or click Add Photos")
+        self.drop_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.drop_hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        QVBoxLayout(self.table.viewport()).addWidget(self.drop_hint)
 
         right = QSplitter(Qt.Orientation.Vertical)
         positions = Card("Camera Positions")
@@ -134,6 +138,15 @@ class PhotosPage(QWidget):
         else:
             self.refresh()
 
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.EnabledChange:
+            self._show_hint()
+
+    def _show_hint(self) -> None:
+        # Dropping only works with a project open, which is when the page is enabled.
+        self.drop_hint.setVisible(self.isEnabled() and not self.state.project.photos)
+
     def retheme(self) -> None:
         self.refresh()
 
@@ -161,6 +174,7 @@ class PhotosPage(QWidget):
         # The round toggle is wider than the sizing allows for; don't cut names short.
         self.table.setColumnWidth(0, self.table.columnWidth(0) + 16)
         self.table.blockSignals(False)
+        self._show_hint()
         self.map.placeholder = ("These photos have no GPS positions." if photos else
                                 "Camera positions appear here once photos with GPS are added.")
         self._summarise()

@@ -357,6 +357,11 @@ class MainWindow(QMainWindow):
         opened = getattr(self, "stage", "start") == "all"
         self.nav.items[PAGES.index("Processing")].setEnabled(opened and ready)
         self.sub_nav.setEnabled(opened and ready)
+        why = ("" if opened and ready else "Open or create a project first" if not opened else
+               "Press Next on Control Points first" if project.points else
+               "Add control points, then press Next on Control Points")
+        for item in (self.nav.items[PAGES.index("Processing")], *self.sub_nav.buttons.values()):
+            item.setToolTip(why)
         can_go = calibrated or bool(project.points)
         self.gcp_page.next_button.setEnabled(can_go)
         self.gcp_page.next_button.setToolTip("" if can_go else "Add control points first")

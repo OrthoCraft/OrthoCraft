@@ -33,14 +33,15 @@ from .state import AppState
 from .widgets import Card, ChipRow, button, chip, muted, scroll_below_header
 
 ROLE_TITLES = {ROLE_CONTROL: "Control", ROLE_CHECK: "Check", ROLE_OFF: "Off"}
+ROLE_SHORT = {ROLE_CONTROL: "Ctrl", ROLE_CHECK: "Chk", ROLE_OFF: "Off"}  # in the table
 ENOUGH, GOOD = 3, 5  # marks per point
 DISAGREES = 3.0      # metres; camera errors alone reach about 2 m before alignment
 FEW_COLOR, ENOUGH_COLOR, GOOD_COLOR = "#fdefc6", "#dff0e1", "#a3d3ad"
 BAD_COLOR, BAD_TEXT = "#fbe0da", "#8c3024"
 NAME, MARKS, NORTHING, EASTING, ELEV, ROLE, USE, ACC_H, ACC_V, DESC = range(10)
 ERR_E, ERR_N, ERR_H, MISS = range(10, 14)
-USE_CHIPS = ((USE_BOTH, "Both", "Position and Height"), (USE_POSITION, "Position", "Position Only"),
-             (USE_HEIGHT, "Height", "Height Only"))
+USE_CHIPS = ((USE_BOTH, "XYZ", "Both: Position and Height"), (USE_POSITION, "XY", "Position Only"),
+             (USE_HEIGHT, "Z", "Height Only"))
 COORDINATES = (NORTHING, EASTING, ELEV, ACC_H, ACC_V, DESC)
 ERRORS = (ERR_E, ERR_N, ERR_H, MISS)
 MISS_LIMIT = 6.0     # pixels; after alignment a good click is within this
@@ -226,17 +227,19 @@ class GcpPage(QWidget):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight
                                           | Qt.AlignmentFlag.AlignVCenter)
                 self.table.setItem(row, col, item)
-            role = ChipRow(tuple((ROLE_TITLES[key], key) for key in ROLES))
+            role = ChipRow(tuple((ROLE_SHORT[key], key) for key in ROLES))
             role.setObjectName("roles")
-            role.layout().setContentsMargins(6, 0, 6, 0)
-            role.layout().setSpacing(3)
+            role.layout().setContentsMargins(4, 0, 4, 0)
+            role.layout().setSpacing(2)
+            for chip_button, key in zip(role.findChildren(QAbstractButton), ROLES):
+                chip_button.setToolTip(ROLE_TITLES[key])
             role.setCurrentIndex(ROLES.index(p.role))
             role.picked.connect(lambda i, point=p: self._set_role(point, ROLES[i]))
             self.table.setCellWidget(row, ROLE, role)
             use = ChipRow(tuple((title, key) for key, title, _ in USE_CHIPS))
             use.setObjectName("roles")
-            use.layout().setContentsMargins(6, 0, 6, 0)
-            use.layout().setSpacing(3)
+            use.layout().setContentsMargins(4, 0, 4, 0)
+            use.layout().setSpacing(2)
             for chip_button, (_, _, tip) in zip(use.findChildren(QAbstractButton), USE_CHIPS):
                 chip_button.setToolTip(tip)
             use.setCurrentIndex(USES.index(p.use))

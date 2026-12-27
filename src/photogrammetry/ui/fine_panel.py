@@ -6,8 +6,8 @@ import copy
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QAbstractButton, QHBoxLayout, QListWidget, QListWidgetItem,
-                               QVBoxLayout)
+from PySide6.QtWidgets import (QAbstractButton, QHBoxLayout, QLabel, QListWidget,
+                               QListWidgetItem)
 
 from photogrammetry.core import area, finedetail
 from photogrammetry.core.options import DenseOptions
@@ -16,6 +16,7 @@ from photogrammetry.core.project import KIND_POLYGON, Layer
 from photogrammetry.pipeline import dense
 from photogrammetry.pipeline.align import work_folder
 
+from . import theme
 from .dense_options import HELP, segment_line
 from .state import TOOL_PAN, AppState
 from .widgets import Card, button, muted
@@ -38,8 +39,8 @@ class FinePanel(Card):
         self.draw = button("Draw Outline", self._draw, primary=True)
         self.draw.setToolTip(HELP["fine"])
         column.addWidget(self.draw)
-        self.hint = self._words("")
-        self.hint.setStyleSheet("font-weight: 600;")
+        self.hint = QLabel(wordWrap=True)
+        theme.set_tone(self.hint, "strong")
         column.addWidget(self.hint)
         column.addWidget(muted("Outlines"))
         self.list = QListWidget()
@@ -49,6 +50,7 @@ class FinePanel(Card):
         line = QHBoxLayout()
         self.zoom = button("Zoom To", self._zoom)
         self.delete = button("Delete", self._delete)
+        self.delete.setObjectName("danger")
         self.delete.setToolTip("Removes the outline. Points already added stay in the cloud.")
         line.addWidget(self.zoom)
         line.addWidget(self.delete)
@@ -66,6 +68,7 @@ class FinePanel(Card):
         state.features_changed.connect(self.reload)
         state.project_replaced.connect(self.reload)
         state.products_changed.connect(self.reload)
+        state.crs_changed.connect(self.reload)
         state.line_finished.connect(self._finished)
 
     @staticmethod
@@ -80,6 +83,8 @@ class FinePanel(Card):
 
     def reload(self) -> None:
         row = self.list.currentRow()
+        finedetail.name_outlines(self.state.project)
+        self._label_blend()
         options = DenseOptions.of(self.state.project)
         for name, (chips, values) in self._rows.items():
             value = getattr(options, name)
@@ -87,9 +92,9 @@ class FinePanel(Card):
         cloud = self._cloud()
         done = finedetail.measured(cloud) if cloud else set()
         self.list.clear()
-        for n, (index, feature) in enumerate(finedetail.outlines(self.state.project), 1):
+        for index, feature in finedetail.outlines(self.state.project):
             said = "\u2713 In Cloud" if finedetail.key(feature) in done else "Not Added Yet"
-            item = QListWidgetItem(f"Outline {n}    {said}")
+            item = QListWidgetItem(f"{feature.name}    {said}")
             item.setData(Qt.ItemDataRole.UserRole, index)
             self.list.addItem(item)
         self.list.setCurrentRow(min(row, self.list.count() - 1))
@@ -102,7 +107,18 @@ class FinePanel(Card):
         chosen = self.list.currentItem() is not None
         self.zoom.setEnabled(chosen)
         self.delete.setEnabled(chosen)
-        self.add.setEnabled(bool(self._cloud()) and self.list.count() > 0)
+        why = ("Run Dense Point Cloud first." if not self._cloud() else
+               "Draw an outline first." if not self.list.count() else "")
+        self.add.setEnabled(not why)
+        self.add.setToolTip(why or "Measures the outlines on the full size photos and swaps those "
+                                   "points into the cloud.")
+
+    def _label_blend(self) -> None:
+        """Edge Blend widths are kept in metres; show them in the project's unit."""
+        metric = self.state.project.crs.unit == "m"
+        chips, values = self._rows["blend"]
+        for b, value in zip(chips.findChildren(QAbstractButton), values):
+            b.setText(f"{value:.2f} m" if metric else f"{round(value / 0.3048, 1):g} ft")
 
     def _set(self, name: str, value) -> None:
         options = DenseOptions.of(self.state.project)
