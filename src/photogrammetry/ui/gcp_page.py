@@ -96,6 +96,7 @@ class GcpPage(QWidget):
         self._cameras: dict = {}  # as calibration found them
 
         self.table = QTableWidget(0, MISS + 1)
+        self.table.setObjectName("points")  # its chosen row is marked more strongly
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)

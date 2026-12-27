@@ -251,6 +251,7 @@ QComboBox QAbstractItemView {{ background: {CARD}; selection-background-color: {
 QTableWidget, QListWidget {{ background: {CARD}; alternate-background-color: {SOFT};
     border: 1px solid {BORDER}; border-radius: 8px; gridline-color: {BORDER};
     selection-background-color: {TINT}; selection-color: {INK}; outline: none; }}
+QTableWidget#points {{ selection-background-color: #ffd84d; selection-color: #10180f; }}
 QTableWidget QComboBox {{ border: none; background: transparent; }}
 QListWidget::item {{ padding: 4px; }}
 QListWidget::item:selected {{ background: {TINT}; color: {INK}; }}
