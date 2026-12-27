@@ -140,6 +140,8 @@ class ImageMarker(QWidget):
         mine, auto = (None, self.mark) if self.auto else (self.mark, self.compare)
         for kind, value in (("mine", mine), ("auto", auto), ("calculated", self.calculated)):
             if value:
+                # Beside your own mark, auto-mark's spot is only for comparison: fainter.
+                qp.setOpacity(0.45 if kind == "auto" and not self.auto else 1.0)
                 draw_mark(qp, self._offset + QPointF(*value) * self._zoom, kind, 1.25)
 
     def wheelEvent(self, event):

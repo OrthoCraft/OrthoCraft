@@ -24,7 +24,10 @@ HALF = 30  # the pattern is (2 * HALF + 1) pixels square
 SMALL = 12  # tried when the large one fails: a nail on a kerb is lost among the edges
 REACH = 6  # pixels searched either side of where calibration puts the spot
 ALIKE = 0.65  # correlation needed to accept a match
-MISS = 2.0  # pixels an automatic mark may disagree with the rest
+FINE_REACH = 3  # pixels the small, middle-weighted pattern may move the first match
+AGREE = 0.5  # pixels two of the clicked photos must place a mark within
+MISS = 1.0  # pixels an automatic mark may disagree with the rest
+WIDE, SURE = 12, 0.75  # second look for missed photos: searched wider, so it must be more alike
 MOST = 60  # photos tried per point, the best placed first
 REFERENCES = 3
 EDGE = 0.10  # auto-mark leaves this much of every side of a photo alone
@@ -129,7 +132,24 @@ def narrow(project: Project, point: GroundPoint, photos: dict) -> bool:
 
 def _load(path: str) -> np.ndarray:
     with Image.open(path) as im:
-        return np.asarray(im.convert("L"))
+        return np.asarray(im.convert("RGB"))
+
+
+def _plane(image: np.ndarray, channel: int, at: np.ndarray) -> np.ndarray:
+    """One colour of the image at (..., 2) pixel positions; only the part needed is copied."""
+    low = np.clip(np.floor(at.reshape(-1, 2).min(axis=0)).astype(int) - 2, 0, None)
+    high = np.ceil(at.reshape(-1, 2).max(axis=0)).astype(int) + 3
+    part = image[low[1]:high[1], low[0]:high[0], channel]
+    if not part.size:
+        return np.zeros(at.shape[:-1], np.float32)
+    return _sample(part, at - low)
+
+
+def _contrast(pictures: dict, marks: dict) -> int:
+    """The colour in which the clicked spot stands out most."""
+    spread = sum(np.array([_plane(pictures[k], c, np.asarray(marks[k]) + _grid(SMALL // 2)).std()
+                           for c in range(3)]) for k in pictures)
+    return int(np.argmax(spread))
 
 
 def _sample(image: np.ndarray, at: np.ndarray) -> np.ndarray:
@@ -173,22 +193,25 @@ def _grid(half: int) -> np.ndarray:
     return np.stack(np.meshgrid(line, line), axis=-1)
 
 
-def _match(search: np.ndarray, pattern: np.ndarray):
+def _match(search: np.ndarray, pattern: np.ndarray, weight: np.ndarray | None = None,
+           alike: float = ALIKE):
     """(likeness, shift from the centre) of the best fit, or None when doubtful."""
-    pattern = pattern - pattern.mean()
-    size = float(np.linalg.norm(pattern))
-    if size < 3 * pattern.shape[0]:  # featureless
+    weight = np.ones(pattern.shape) if weight is None else weight
+    total_weight = weight.sum()
+    pattern = pattern - (weight * pattern).sum() / total_weight
+    size = float(np.sqrt((weight * pattern ** 2).sum()))
+    if size < 3 * math.sqrt(total_weight):  # featureless
         return None
     search = search.astype(np.float64)
-    ones = np.ones(pattern.shape)
-    total = signal.fftconvolve(search, ones, "valid")
-    spread = signal.fftconvolve(search * search, ones, "valid") - total * total / pattern.size
-    score = signal.fftconvolve(search, pattern[::-1, ::-1], "valid") / (
+    flipped = weight[::-1, ::-1]
+    total = signal.fftconvolve(search, flipped, "valid")
+    spread = signal.fftconvolve(search * search, flipped, "valid") - total * total / total_weight
+    score = signal.fftconvolve(search, (weight * pattern)[::-1, ::-1], "valid") / (
         size * np.sqrt(np.maximum(spread, 1.0)))
     row, col = np.unravel_index(np.argmax(score), score.shape)
     best = float(score[row, col])
     last = score.shape[0] - 1
-    if best < ALIKE or row in (0, last) or col in (0, last):
+    if best < alike or row in (0, last) or col in (0, last):
         return None
 
     def peak(before, after):
@@ -200,10 +223,31 @@ def _match(search: np.ndarray, pattern: np.ndarray):
     return best, shift
 
 
+def _middle(half: int) -> np.ndarray:
+    """Weights that let the target in the middle count for more than the ground round it."""
+    offsets = _grid(half)
+    return np.exp(-(offsets ** 2).sum(axis=-1) / (2 * (half / 2) ** 2))
+
+
+def _agreed(hits: list) -> np.ndarray | None:
+    """One position from several clicked photos' answers, or None if no two agree."""
+    if len(hits) == 1:
+        return hits[0][1]
+    best = []
+    for _, at in hits:
+        near = [h for h in hits if math.dist(h[1], at) <= AGREE]
+        if (len(near), sum(h[0] for h in near)) > (len(best), sum(h[0] for h in best)):
+            best = near
+    if len(best) < 2:
+        return None
+    return np.average([at for _, at in best], axis=0, weights=[score for score, _ in best])
+
+
 class Found(NamedTuple):
     marks: dict[str, list[float]]  # new auto marks, photo path to pixel
     compare: dict[str, list[float]]  # auto-mark's spot on photos marked by hand
     edge: int  # photos left out because the point is too near their edge
+    why: dict[str, str] = {}  # other photos left without a mark, and the reason
 
 
 def find(project: Project, point: GroundPoint, progress) -> Found:
@@ -249,36 +293,68 @@ def find(project: Project, point: GroundPoint, progress) -> Found:
     best_placed = sorted(manual, key=lambda k: off_centre(k, manual[k]))
     progress(0.02, "Reading your marked photos")
     pictures = {k: _load(k) for k in best_placed[:REFERENCES + 1]}
+    channel = _contrast(pictures, manual)
 
-    def search(candidate):
+    def search(candidate, reach=REACH, alike=ALIKE):
         _, path, at, others, height = candidate
         try:
             image = _load(path)
         except OSError:
-            return path, None
-        best = None
-        for half in (HALF, SMALL):
-            area = _sample(image, at + _grid(half + REACH))
-            for ref in [r for r in best_placed if r in others][:REFERENCES]:
-                shape = _shape(cams[ref], cams[path], manual[ref], height)
-                if shape is None:
-                    continue
-                offsets = _grid(half) @ np.linalg.inv(shape).T
-                hit = _match(area, _sample(pictures[ref], np.asarray(manual[ref]) + offsets))
-                if hit and (best is None or hit[0] > best[0]):
-                    best = hit
-            if best:
-                break
-        return path, None if best is None else [float(v) for v in at + best[1]]
+            return path, None, "Photo Can't Be Read"
+        refs = [r for r in best_placed if r in others][:REFERENCES]
+        shapes = {r: _shape(cams[r], cams[path], manual[r], height) for r in refs}
+        refs = [r for r in refs if shapes[r] is not None]
 
-    found, compare = {}, {}
+        def look(ref, half, centre, reach, weight=None):
+            offsets = _grid(half) @ np.linalg.inv(shapes[ref]).T
+            hit = _match(_plane(image, channel, centre + _grid(half + reach)),
+                         _plane(pictures[ref], channel, np.asarray(manual[ref]) + offsets),
+                         weight, alike)
+            return None if hit is None else (hit[0], centre + hit[1])
+
+        # Find the place with the wide pattern, which the surroundings help to recognise.
+        first = None
+        for half in (HALF, SMALL):
+            found = [hit for r in refs if (hit := look(r, half, at, reach))]
+            if found:
+                first = max(found, key=lambda h: h[0])[1]
+                break
+        if first is None:
+            return path, None, "No Clear Match"
+        # Then place it on the target itself, which the ground round it must not outvote.
+        fine = [hit for r in refs if (hit := look(r, SMALL, first, FINE_REACH, _middle(SMALL)))]
+        if not fine:
+            return path, None, "No Clear Match"
+        pixel = _agreed(fine)
+        if pixel is None:
+            return path, None, "Didn't Agree"
+        return path, [float(v) for v in pixel], ""
+
+    found, compare, why = {}, {}, {}
     with ThreadPoolExecutor(4) as pool:
         jobs = pool.map(search, candidates)
-        for i, (path, pixel) in enumerate(jobs):
-            progress(0.05 + 0.95 * (i + 1) / len(candidates),
+        for i, (path, pixel, reason) in enumerate(jobs):
+            progress(0.05 + 0.75 * (i + 1) / len(candidates),
                      f"Looking in photo {i + 1} of {len(candidates)}")
             if pixel and not too_near(path, pixel):
                 (compare if path in manual else found)[path] = pixel
+            elif reason and path not in manual:
+                why[path] = reason
+
+        # Second look: the marks found so far predict the missed photos better.
+        better = locate(cams, {**manual, **found}) if found else None
+        again = []
+        for _, path, _, others, _ in candidates:
+            if better and path in why:
+                at = _project(cams[path], better[0])
+                if at is not None and not too_near(path, at):
+                    again.append((0.0, path, at, others, better[0][2]))
+        for i, (path, pixel, reason) in enumerate(
+                pool.map(lambda c: search(c, WIDE, SURE), again)):
+            progress(0.8 + 0.2 * (i + 1) / len(again), "Looking again in missed photos")
+            if pixel and not too_near(path, pixel):
+                found[path] = pixel
+                del why[path]
 
     # Drop matches that disagree with the rest, worst first.
     while found:
@@ -289,8 +365,10 @@ def find(project: Project, point: GroundPoint, progress) -> Found:
         if hit[1][worst] <= MISS:
             break
         del found[worst]
+        why[worst] = "Didn't Agree"
     for path, pixel in list(compare.items()):
         hit = locate(cams, {**manual, **found, path: pixel})
         if hit is None or hit[1][path] > MISS:
             del compare[path]
-    return Found(found, compare, len(skipped))
+    why = {k: v for k, v in why.items() if k not in skipped}
+    return Found(found, compare, len(skipped), why)

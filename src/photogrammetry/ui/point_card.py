@@ -216,8 +216,13 @@ def legend_row() -> QHBoxLayout:
     """What the three mark styles mean."""
     row = QHBoxLayout()
     for kind, text in (("mine", "My Mark"), ("calculated", "Calculated"), ("auto", "Auto-Mark")):
-        row.addWidget(_Legend(kind))
-        row.addWidget(QLabel(text))
+        symbol, label = _Legend(kind), QLabel(text)
+        if kind == "auto":
+            for widget in (symbol, label):
+                widget.setToolTip("A mark Auto-Mark made. A faint one beside your own mark is "
+                                  "only for comparison; no calculation uses it.")
+        row.addWidget(symbol)
+        row.addWidget(label)
         row.addSpacing(4)
     row.addStretch(1)
     return row

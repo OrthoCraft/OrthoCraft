@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QDialog, QFil
 from photogrammetry.core.report import rms_off
 from photogrammetry.core import crs as crs_mod
 from photogrammetry.core import gcp
+from photogrammetry.core.log import INFO
 from photogrammetry.core.predict import Predictor
 from photogrammetry.core.project import (ROLE_CHECK, ROLE_CONTROL, ROLE_OFF, ROLES, UNITS,
                                          USE_BOTH, USE_HEIGHT, USE_POSITION, USES,
@@ -347,8 +348,24 @@ class GcpPage(QWidget):
             self._set_use(point, window.action)
             self.reoptimize()
 
-    def _miss_limit(self) -> float:
-        misses = sorted(m for r in self.state.project.results.points.values() for m in r.marks.values())
+    def _live_misses(self) -> dict[str, dict[str, float]]:
+        """Point name to {photo path: pixels between the mark and the calculated spot}."""
+        project = self.state.project
+        if not project.results.model:
+            return {}
+        cams = automark.cameras(project)
+        if not cams:
+            return {p.name: {path: found.marks[Path(path).name] for path in p.marks
+                             if Path(path).name in found.marks}
+                    for p in project.points if (found := project.results.points.get(p.name))}
+        out = {}
+        for p in project.points:
+            if p.role != ROLE_OFF and (hit := automark.locate(cams, p.marks)):
+                out[p.name] = {path: float(miss) for path, miss in hit[1].items()}
+        return out
+
+    def _miss_limit(self, measured: dict) -> float:
+        misses = sorted(m for marks in measured.values() for m in marks.values())
         return max(MISS_LIMIT, 3 * misses[len(misses) // 2]) if misses else MISS_LIMIT
 
     def _set_role(self, point: GroundPoint, role: str) -> None:
@@ -570,15 +587,15 @@ class GcpPage(QWidget):
         bad = {key: d for key, d in apart.items() if d * UNITS[unit] > DISAGREES} \
             if not project.crs.is_local else {}
 
-        # After alignment each mark has a measured miss in place of the rough check.
-        results = project.results.points if project.results.model else {}
-        limit = self._miss_limit()
+        # After alignment each mark has a miss measured with the calibrated cameras, from the
+        # marks as they are now. Without cameras, the calibration's own figures stand.
+        measured = self._live_misses()
+        limit = self._miss_limit(measured)
         photos = {p.path: p for p in project.photos}
         close = [p.name for p in project.points
                  if p.role != ROLE_OFF and automark.narrow(project, p, photos)]
-        misses = {(p.name, path): results[p.name].marks[Path(path).name]
-                  for p in project.points if p.name in results
-                  for path in p.marks if Path(path).name in results[p.name].marks}
+        misses = {(name, path): miss for name, marks in measured.items()
+                  for path, miss in marks.items()}
         bad.update({key: miss for key, miss in misses.items() if miss > limit})
 
         self.table.blockSignals(True)
@@ -606,6 +623,9 @@ class GcpPage(QWidget):
                     tip = "Not marked yet"
             item.setData(Qt.ItemDataRole.BackgroundRole, QColor(theme.tone(color)) if color else None)
             item.setToolTip(tip)
+            own = measured.get(p.name)
+            if (cell := self.table.item(row, MISS)) is not None and p.role != ROLE_OFF:
+                cell.setText(f"{sum(own.values()) / len(own):.1f}" if own else "–")
         self.table.blockSignals(False)
 
         point = self.current_point()
@@ -674,8 +694,13 @@ class GcpPage(QWidget):
         if point is None or not (point.auto or point.compare):
             return
         self._was = None
+        used = len(point.auto)
         point.clear_auto()
+        said = (f"Removed {used} auto-mark{'' if used == 1 else 's'} from {point.name}." if used else
+                f"No auto-marks in use on {point.name}; only the comparison circles were cleared.")
+        self.state.add_log(INFO, said)
         self.state.touch(self.state.points_changed)
+        self.state.message.emit(said)
 
     def _readiness(self, bad: int) -> str:
         points = self.state.project.points

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections import Counter
 
 from PySide6.QtWidgets import QMessageBox, QWidget
 
@@ -97,6 +98,10 @@ def auto_mark(state: AppState, parent: QWidget, point: GroundPoint) -> bool:
     if found.edge:
         lines.append(f"Skipped {found.edge} photo{'s' if found.edge > 1 else ''} with the point "
                      "too near the edge.")
+    if found.why:
+        lines.append("Not marked: " + ", ".join(
+            f"{count} {reason}" for reason, count in Counter(found.why.values()).most_common())
+            + ".")
     state.add_log(INFO, " ".join(lines))
     state.touch(state.points_changed)
     short = (f"Auto-marked {len(found.marks)} photos for {point.name}" if found.marks else
