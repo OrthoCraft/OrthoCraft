@@ -5,8 +5,8 @@ from __future__ import annotations
 import math
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QLineEdit,
                                QHeaderView, QListWidget, QListWidgetItem,
                                QMessageBox, QSplitter, QTableWidget, QTableWidgetItem,
@@ -46,6 +46,23 @@ COORDINATES = (NORTHING, EASTING, ELEV, ACC_H, ACC_V, DESC)
 ERRORS = (ERR_E, ERR_N, ERR_H, MISS)
 MISS_LIMIT = 6.0     # pixels; after alignment a good click is within this
 NUMBERS = {NORTHING: "n", EASTING: "e", ELEV: "z", ACC_H: "acc_h", ACC_V: "acc_v"}
+
+
+def _swatch(role: str) -> QIcon:
+    """The point's shape and colour, as on the map."""
+    picture = QPixmap(32, 32)
+    picture.fill(Qt.GlobalColor.transparent)
+    qp = QPainter(picture)
+    qp.setRenderHint(QPainter.RenderHint.Antialiasing)
+    qp.setPen(QPen(QColor("white"), 3))
+    qp.setBrush(QColor({ROLE_CONTROL: theme.CONTROL_PIN,
+                        ROLE_CHECK: theme.CHECK_PIN}.get(role, theme.OFF_PIN)))
+    if role == ROLE_CHECK:
+        qp.drawRect(QRectF(5, 5, 22, 22))
+    else:
+        qp.drawPolygon(QPolygonF([QPointF(16, 3), QPointF(29, 27), QPointF(3, 27)]))
+    qp.end()
+    return QIcon(picture)
 
 
 class GcpPage(QWidget):
@@ -228,6 +245,7 @@ class GcpPage(QWidget):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight
                                           | Qt.AlignmentFlag.AlignVCenter)
                 self.table.setItem(row, col, item)
+            self.table.item(row, NAME).setIcon(_swatch(p.role))
             role = ChipRow(tuple((ROLE_SHORT[key], key) for key in ROLES))
             role.setObjectName("roles")
             role.layout().setContentsMargins(4, 0, 4, 0)

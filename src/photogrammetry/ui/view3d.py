@@ -140,6 +140,13 @@ class View3D(QWidget):
         self.size.setToolTip("Smallest size. Points grow as you zoom in, to close the gaps.")
         self.size.valueChanged.connect(self._resize_points)
         bar.addWidget(self.size)
+        self.exaggerate = chip("Errors \u00d750")
+        self.exaggerate.setAutoExclusive(False)
+        self.exaggerate.setToolTip("Exaggerate Errors: moves each green computed pin 50 times as "
+                                   "far from its surveyed pin.")
+        self.exaggerate.toggled.connect(lambda _: self._draw_points())
+        if source is None:
+            bar.addWidget(self.exaggerate)
         self.linework_slot = QHBoxLayout()
         bar.addLayout(self.linework_slot)
         self.fine_button = chip("Fine Detail")
@@ -394,16 +401,19 @@ class View3D(QWidget):
             if tab == "point_cloud":  # the sparse cloud also shows the cameras
                 poses = [(R, C + shift) for R, C, _ in cams.values()]
             for p in project.points:
-                if p.role == ROLE_OFF:
-                    continue
+                off = p.role == ROLE_OFF
                 seen = ([cams[k][1] + shift for k in p.marks if k in cams]
-                        if tab == "point_cloud" else [])
-                entries.append((p.name, p.role, np.array([p.e, p.n, p.z]) - self.model.origin,
-                                seen))
+                        if tab == "point_cloud" and not off else [])
+                found = None if off else project.results.points.get(p.name)
+                entries.append((p.name, p.role, np.array([p.e, p.n, p.z]) - self.model.origin, seen,
+                                None if found is None
+                                else np.array(found.computed) - self.model.origin))
         if self.card_open:
             self.markers.selected = self.card.name
         self.markers.set_cameras(poses)
-        self.markers.set_points(entries)
+        self.markers.exaggerate = self.exaggerate.isChecked()
+        self.markers.set_points(entries, project.crs.unit)
+        self.exaggerate.setVisible(tab in MARKED_TABS)
         self.markers.apply()
 
     def open_point(self, name: str) -> None:

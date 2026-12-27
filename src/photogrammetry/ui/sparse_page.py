@@ -23,7 +23,7 @@ from photogrammetry.pipeline.align import fingerprint
 from .point_card import PointCard
 from .new_project_dialog import settings
 from .state import AppState
-from .widgets import Card, OnOff, button, heading, muted, rule
+from .widgets import Card, OnOff, button, chip, heading, muted, rule
 
 SHOW = (("points", "Points"), ("cameras", "Cameras"), ("lines", "Camera Lines to Points"),
         ("control", "Control Points"))
@@ -103,6 +103,12 @@ class SparsePage(QWidget):
         head.addStretch(1)
         head.addWidget(heading("3D Viewer"))
         head.addStretch(1)
+        self.exaggerate = chip("Exaggerate Errors \u00d750")
+        self.exaggerate.setAutoExclusive(False)
+        self.exaggerate.setToolTip("Moves each green computed pin 50 times as far from its "
+                                   "surveyed pin, so the direction of the error shows.")
+        self.exaggerate.toggled.connect(lambda on: self.view and self.view.set_exaggerate(on))
+        head.addWidget(self.exaggerate)
         head.addWidget(button("Top View", lambda: self.view and self.view.top()))
         head.addWidget(button("Front", lambda: self.view and self.view.controls.view("front")))
         head.addWidget(button("Side", lambda: self.view and self.view.controls.view("side")))
@@ -361,13 +367,16 @@ class SparsePage(QWidget):
             count, made = self._count, self._made
             for p in project.points:
                 marked = [cams[k][1] for k in p.marks if k in cams]
+                found = project.results.points.get(p.name) if p.role != ROLE_OFF else None
                 entries.append((p.name, p.role, np.array([p.e, p.n, p.z]) - origin,
-                                marked if p.role != ROLE_OFF else []))
+                                marked if p.role != ROLE_OFF else [],
+                                None if found is None else np.array(found.computed) - origin))
         elif new:
             self.view.set_cloud(None, None)
         if new or self._loaded[1] != poses:
             self.view.set_cameras([(R, C) for R, C, _ in cams.values()])
-        self.view.set_points(entries)
+        self.view.set_points(entries, project.crs.unit)
+        self.view.set_exaggerate(self.exaggerate.isChecked())
         self.view.set_note("" if path else "No sparse point cloud yet." if project.results.model
                            else "Run Calibration first.")
         if new and path:

@@ -53,8 +53,12 @@ class SparseView(QWidget):
         self.markers.set_cameras(poses)
         self._apply()
 
-    def set_points(self, points: list) -> None:
-        self.markers.set_points(points)
+    def set_exaggerate(self, on: bool) -> None:
+        self.markers.exaggerate = on
+        self.markers.apply()
+
+    def set_points(self, points: list, unit: str = "") -> None:
+        self.markers.set_points(points, unit)
         self._apply()
 
     def select(self, name: str | None) -> None:

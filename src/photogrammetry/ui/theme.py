@@ -117,6 +117,10 @@ def _use(name: str) -> None:
 
 _use("light")
 
+# Ground point colours, the same in every theme: map, 3D views and lists.
+CONTROL_PIN, CHECK_PIN, OFF_PIN = "#1e3a8a", "#06c5de", "#9c9c9c"
+COMPUTED_PIN = "#22c55e"  # where the photos put a point
+
 
 def _down() -> str:
     return (RESOURCES / f"chevron-down{'' if current in LIGHT else '-dark'}.svg").as_posix()

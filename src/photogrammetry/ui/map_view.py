@@ -437,7 +437,8 @@ class MapView(QWidget):
         taken = [QRectF(c.x() - 8, c.y() - 8, 16, 16) for c in spots]
         labels = []
         for p, c in zip(points, spots):
-            color = {ROLE_CONTROL: CONTROL_COLOR, ROLE_CHECK: CHECK_COLOR}.get(p.role, OFF_COLOR)
+            color = QColor({ROLE_CONTROL: theme.CONTROL_PIN,
+                            ROLE_CHECK: theme.CHECK_PIN}.get(p.role, theme.OFF_PIN))
             r = 10 if p.name == self.highlight_point else 8
             qp.setPen(QPen(QColor("white"), 1.5))
             qp.setBrush(color)
