@@ -4,16 +4,20 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import laspy
+import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QMessageBox, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QVBoxLayout,
+                               QWidget)
 
 from photogrammetry.core import crs as crs_mod, tone
+from photogrammetry.core.preview import preview_is_current
 from photogrammetry.core.raster import Raster
 
 from .color_panel import TITLE, ColorPanel
 from .export_window import ExportWindow
 from .local_panel import LocalPanel
-from .map_view import MapView
+from .map_view import MapView, to_qimage
 from .mosaic_panel import MosaicPanel
 from .state import AppState
 from .widgets import Card, ChipRow, button, chip
@@ -22,8 +26,32 @@ LAYERS = (("Orthomosaic", "orthomosaic"), ("Surface model (DSM)", "dsm"),
           ("Sparse DSM", "sparse_dsm"))
 
 
+def _cloud_picture(path: str, width: int = 1800):
+    """The sparse cloud seen from above, in colour: (QImage, extent)."""
+    with laspy.open(path) as reader:
+        points = reader.read()
+    x, y = np.asarray(points.x), np.asarray(points.y)
+    # A stray tie point far away must not shrink the site to a dot.
+    (w, e), (s, n) = (np.percentile(v, (0.2, 99.8)) for v in (x, y))
+    scale = width / max(e - w, 1e-6)
+    height = max(int((n - s) * scale), 1)
+    keep = (x >= w) & (x < e) & (y > s) & (y <= n)
+    col = ((x[keep] - w) * scale).astype(int)
+    row = np.minimum(((n - y[keep]) * scale).astype(int), height - 1)
+    colour = np.column_stack([points.red, points.green, points.blue])[keep]
+    if colour.size and colour.max() > 255:
+        colour = colour >> 8
+    rgba = np.zeros((height, width, 4), np.uint8)
+    for dy in range(5):
+        for dx in range(5):  # each point a small square, so the ground reads as ground
+            r, c = np.minimum(row + dy, height - 1), np.minimum(col + dx, width - 1)
+            rgba[r, c, :3], rgba[r, c, 3] = colour, 255
+    return to_qimage(rgba), (w, e, s, n)
+
+
 class MapPage(QWidget):
     cursor_moved = Signal(str)
+    back_requested = Signal()  # done drawing the area
 
     def __init__(self, state: AppState):
         super().__init__()
@@ -61,6 +89,14 @@ class MapPage(QWidget):
         fit = button("Fit", lambda: self.map.fit())
         bar.addWidget(fit)
         card.body.addLayout(bar)
+        self.drawing = False  # outlining the processing area, sent here by Draw Area
+        self.banner = QFrame(objectName="changes")
+        banner = QHBoxLayout(self.banner)
+        self.banner_text = QLabel(wordWrap=True)
+        banner.addWidget(self.banner_text, 1)
+        banner.addWidget(button("Back to Dense Point Cloud", self.back_requested.emit, primary=True))
+        self.banner.hide()
+        card.body.addWidget(self.banner)
         self.map = MapView(state)
         self.map.cursor_moved.connect(self.cursor_moved)
         self._add_bounds_buttons()
@@ -91,7 +127,62 @@ class MapPage(QWidget):
         state.project_replaced.connect(self.reload)
         state.products_changed.connect(self.reload)
         state.release_files.connect(self._release)
+        state.features_changed.connect(self._say)
+        self._outlines = 0  # how many there were when drawing began
+        self._kind = ""  # what the picture being drawn on is
         self.reload()
+
+    # Drawing the processing area ---------------------------------------------
+
+    def start_area(self) -> None:
+        self.drawing = True
+        self._outlines = self._count()
+        self.source.setCurrentIndex(self.source.findData("orthomosaic"))
+        self.reload()
+
+    def stop_area(self) -> None:
+        if self.drawing:
+            self.drawing = False
+            self.reload()
+
+    def _count(self) -> int:
+        layer = self.state.active_layer
+        return sum(f.layer == layer for f in self.state.project.features)
+
+    def _backdrop(self) -> None:
+        """The best picture to draw on when there is no orthomosaic yet."""
+        project = self.state.project
+        self._kind = ""
+        if preview_is_current(project):
+            try:
+                raster = Raster(project.products.preview)
+                w, s, e, n = raster.bounds
+                self.map.set_backdrop(raster.bounds, to_qimage(raster.read_rgba(2048)[0]))
+                self._kind = "Low-Resolution Preview, for Drawing the Area"
+                return
+            except (RuntimeError, ValueError, TypeError) as exc:
+                self.state.message.emit(str(exc))
+        path = project.products.sparse
+        if path and Path(path).exists():
+            image, (w, e, s, n) = _cloud_picture(path)
+            self.map.set_backdrop((w, s, e, n), image)
+            self._kind = "Sparse Point Cloud from Above, for Drawing the Area"
+            return
+        cs = project.crs
+        places = [] if cs.is_local else [crs_mod.photo_position(p, cs) for p in project.photos]
+        xy = np.array([p[:2] for p in places if p])
+        if len(xy):
+            low, high = xy.min(0), xy.max(0)
+            self.map.set_backdrop((*low, *high), satellite=True)
+            self._kind = "Satellite Picture: Only a Rough Guide to Where the Ground Is"
+
+    def _say(self) -> None:
+        self.banner.setVisible(self.drawing)
+        if not self.drawing:
+            return
+        words = ("Area outlined. Draw another, or go back." if self._count() > self._outlines else
+                 "Click around the ground you want, then press Enter to close the outline.")
+        self.banner_text.setText(f"<b>{words}</b>" + (f"<br>{self._kind}" if self._kind else ""))
 
     def _edit(self, on: bool) -> None:
         if on and not self.editor.open():
@@ -212,7 +303,12 @@ class MapPage(QWidget):
         imagery = self._lighting is not None
         self.color_button.setEnabled(imagery)
         self.color.setVisible(imagery and self.color_button.isChecked())
+        self.map.set_backdrop()
         self.map.set_raster(raster)
+        self._kind = ""
+        if raster is None and self.drawing and not self.state.rewriting:
+            self._backdrop()
+        self._say()
         self.export_button.setEnabled(raster is not None)
         self.map.set_cropping(False)
         self.bounds_button.setChecked(False)
@@ -228,6 +324,11 @@ class MapPage(QWidget):
             and self.state.project.results.model is not None)
         if self.dock is not None:
             self.dock.apply()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if not event.spontaneous():  # left the page, not just minimised
+            self.stop_area()
 
     def showEvent(self, event):
         super().showEvent(event)

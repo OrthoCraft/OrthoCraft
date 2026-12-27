@@ -87,6 +87,7 @@ class MapView(QWidget):
         self._overlay = None  # (QImage, extent) of the edit being previewed
         self._filled: list = []  # outlines of generated areas, shown while editing
         self._positions: list = []
+        self._backdrop = None  # extent of a picture shown to draw on, where there is no raster
         self._cs = state.project.crs  # system the view is drawn in
         self._tiles = Tiles(self) if basemap else None
         if self._tiles:
@@ -110,6 +111,22 @@ class MapView(QWidget):
         if raster is not None:
             self._plain["overview"] = raster.read_rgba(2048)
             self._overview = self._toned("overview")
+        self.fit()
+
+    def set_backdrop(self, extent=None, image=None, satellite: bool = False) -> None:
+        """Something to draw on where there is no raster: a picture, or satellite imagery.
+
+        With no extent, the backdrop is taken away.
+        """
+        self._backdrop = extent
+        if self._raster is None:
+            self._overview = (image, extent) if image is not None else None
+            self._detail = None
+        if satellite and self._tiles is None:
+            self._tiles = Tiles(self)
+            self._tiles.loaded.connect(self.update)
+        elif not satellite:
+            self._tiles = None
         self.fit()
 
     def release_raster(self) -> None:
@@ -228,6 +245,8 @@ class MapView(QWidget):
     def _extent(self):
         if self._raster is not None:
             return self._raster.bounds
+        if self._backdrop is not None:
+            return self._backdrop
         xy = [p[:2] for p in self._positions if p]
         if self.show_points:
             xy += [(p.e, p.n) for p in self.state.project.points]

@@ -15,10 +15,11 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QF
 from photogrammetry import APP_NAME
 from photogrammetry.core import linework as geometry, photos as photos_mod
 from photogrammetry.core import sample
+from photogrammetry.core.preview import full_is_current
 from photogrammetry.core.project import (KIND_POINT, KIND_POLYGON, OLD_SUFFIX, PROJECT_SUFFIX,
                                         Project)
 
-from . import recent, theme
+from . import actions, recent, theme
 from .gcp_page import GcpPage
 from .linework_panel import LineworkDock, LineworkPanel
 from .map_page import MapPage
@@ -78,6 +79,7 @@ class MainWindow(QMainWindow):
         self.sub_nav.chosen.connect(self._section)
         self.process_page.go_to.connect(self.nav.setCurrentRow)
         self.process_page.area_requested.connect(self._draw_area)
+        self.map_page.back_requested.connect(lambda: self._section("dense"))
         processing = self.nav.items[PAGES.index("Processing")]
         self.process_page.progressed.connect(processing.set_count)
 
@@ -207,10 +209,12 @@ class MainWindow(QMainWindow):
         self.process_page.show_section(key)
 
     def _draw_area(self) -> None:
+        if not full_is_current(self.state.project):
+            actions.ensure_preview(self.state, self)  # something to draw on
         self.nav.setCurrentRow(PAGES.index("Orthomosaic"))
+        self.map_page.start_area()
         self.state.set_tool(KIND_POLYGON)
         self.state.features_changed.emit()
-        self.state.message.emit("Click around the ground you want, then press Enter to close the outline.")
 
     def _line_saved(self, index: int) -> None:
         """A finished line is written at once, and says so."""
