@@ -1,4 +1,4 @@
-"""The project model and its JSON file format (.pgproj).
+"""The project model and its JSON file format (.pxlc).
 
 World coordinates are always (easting, northing, elevation) as doubles in the
 project's coordinate system and unit. Elevation uses the same unit as E and N.
@@ -12,7 +12,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 FORMAT_VERSION = 1
-PROJECT_SUFFIX = ".pgproj"
+PROJECT_SUFFIX = ".pxlc"
+OLD_SUFFIX = ".pgproj"  # still opens, and saves back under its own name
 
 ROLE_CONTROL = "control"
 ROLE_CHECK = "check"
@@ -67,6 +68,9 @@ class Photo:
     quality: str = ""  # flags from the blur and exposure check; empty if not run
     rel_alt: float | None = None  # metres above take-off
     focal_35: float | None = None  # 35 mm equivalent focal length
+    serial: str | None = None  # "camera 123" or "drone 123"; "" if the file has none, None if not read
+    source: str = ""  # where the position came from: a key of core.geotags.SOURCES
+    replaced_flag: int | None = None  # rtk_flag of the photo's own position, once replaced
 
     @property
     def name(self) -> str:
@@ -118,6 +122,7 @@ class Layer:
     locked: bool = False  # no new lines or edits
     elevations: bool = True  # False: exported flat
     export: bool = True
+    breakline: bool = False  # its lines shape the exported surface
 
 
 @dataclass
@@ -174,6 +179,9 @@ class Results:
     seconds: float | None = None  # how long the full run took
     intersections: int = 0  # automatic intersection tie points
     used: dict = field(default_factory=dict)  # points and marks the cameras were fitted to
+    geoid: str | None = None  # crs.geoid when it was made; None before that was recorded
+    made: str = ""  # when the calibration was made; "" before that was recorded
+    serials: list[str] | None = None  # serial number behind each lens, "" for none
 
 
 @dataclass
@@ -195,7 +203,7 @@ def default_layers() -> list[Layer]:
         Layer("EDGE-PAVEMENT", "#ffd400"),
         Layer("CURB", "#ff7a1a"),
         Layer("BUILDING", "#ff4fa3"),
-        Layer("BREAKLINE", "#33e0ff"),
+        Layer("BREAKLINE", "#33e0ff", breakline=True),
         Layer("SPOT", "#7dff5a"),
     ]
 
@@ -241,7 +249,8 @@ class Project:
             crs=CoordinateSystem(**data["crs"]),
             photos=[Photo(**p) for p in data["photos"]],
             points=[GroundPoint(**p) for p in data["points"]],
-            layers=[Layer(**x) for x in data["layers"]],
+            # Projects from before the setting: the BREAKLINE layer was made for this.
+            layers=[Layer(**{"breakline": x["name"] == "BREAKLINE", **x}) for x in data["layers"]],
             features=[Feature(**f) for f in data["features"]],
             products=Products(**data["products"]),
             results=Results(**res),

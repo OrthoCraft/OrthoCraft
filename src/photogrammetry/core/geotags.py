@@ -22,6 +22,39 @@ class Geotag:
     alt: float
     acc_h: float | None = None
     acc_v: float | None = None
+    flag: int | None = None  # the .MRK line's own fix: 50 fixed, 34 float, 16 single
+
+
+SOURCES = {"": "Photo file", "mrk": "DJI .MRK file", "table": "Position file", "typed": "Typed in"}
+
+
+def place(photo: Photo, source: str, flag: int | None = None) -> None:
+    """Note that a photo's position now comes from elsewhere. Its own fix and accuracy
+    described the old position, so they go; the caller sets the new accuracy."""
+    if not photo.source:
+        photo.replaced_flag = photo.rtk_flag
+    photo.source, photo.rtk_flag = source, flag
+    photo.acc_h = photo.acc_v = None
+
+
+def reset(photo: Photo) -> None:
+    """Forget the position and everything said about it."""
+    photo.lat = photo.lon = photo.alt = photo.acc_h = photo.acc_v = None
+    photo.source, photo.rtk_flag, photo.replaced_flag = "", None, None
+
+
+def apply(photos: list[Photo], tags: dict[str, Geotag], source: str,
+          accuracy: tuple[float, float] | None = None) -> None:
+    """Give photos the positions read from a file. accuracy: (horizontal, vertical) metres
+    for positions the file gives none for."""
+    for p in photos:
+        tag = tags.get(p.path)
+        if tag:
+            place(p, source, tag.flag)
+            p.lat, p.lon, p.alt = tag.lat, tag.lon, tag.alt
+            p.acc_h, p.acc_v = tag.acc_h, tag.acc_v
+            if accuracy:
+                p.acc_h, p.acc_v = p.acc_h or accuracy[0], p.acc_v or accuracy[1]
 
 
 _HEADERS = {
@@ -118,5 +151,7 @@ def _read_mrk(path: Path, photos):
         if std:
             north, east, up = (float(v) for v in std.groups())
             tag.acc_h, tag.acc_v = max(north, east), up
+        fix = re.search(r"(\d+),Q\b", line)
+        tag.flag = int(fix.group(1)) if fix else None
         tags[photo.path] = tag
     return tags, problems

@@ -159,7 +159,7 @@ class NavItem(QAbstractButton):
         font.setPointSizeF(10.5)
         font.setWeight(QFont.Weight.DemiBold if selected else QFont.Weight.Normal)
         qp.setFont(font)
-        qp.setPen(QColor(theme.INK) if selected else
+        qp.setPen(QColor(theme.HEADER_INK) if selected else
                   QColor(255, 255, 255, 255 if self.isEnabled() else 80))
         inner = rect.adjusted(18, 0, -14, 0)
         middle = Qt.AlignmentFlag.AlignVCenter

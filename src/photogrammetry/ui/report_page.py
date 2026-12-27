@@ -8,14 +8,15 @@ from pathlib import Path
 
 from PySide6.QtCore import QMarginsF, QRectF, Qt, QTimer
 from PySide6.QtGui import (QColor, QFont, QKeySequence, QPageLayout, QPageSize, QPainter,
-                           QPdfWriter, QShortcut, QTextDocument)
+                           QPdfWriter, QPicture, QShortcut, QTextDocument)
 from PySide6.QtWidgets import (QFileDialog, QHBoxLayout, QLineEdit, QMessageBox, QTextBrowser,
                                QVBoxLayout, QWidget)
 
-from photogrammetry.core import asprs, report_html
+from photogrammetry.core import asprs, changes, densereport, report_html
 from photogrammetry.core.project import ROLE_CHECK, UNITS
 
 from . import actions
+from .class_guide import WIDTH as GUIDE_WIDTH, ClassGuide
 from .new_project_dialog import settings
 from .state import AppState
 from .widgets import button, heading, muted
@@ -40,8 +41,14 @@ def write_pdf(html: str, path: str | Path) -> int:
         painter.end()
 
 
-def paint_pages(html: str, painter: QPainter, device, width: int, height: int, new_page) -> int:
+def paint_pages(html: str, painter: QPainter, device, width: int, height: int, new_page,
+                total: int = 0) -> int:
     """Paint section by section so headings stay with their content."""
+    if not total:  # laid out once on nothing, to know how many pages there are
+        unseen = QPicture()
+        dry = QPainter(unseen)
+        total = paint_pages(html, dry, device, width, height, lambda: None, total=-1)
+        dry.end()
     found = re.search(r"<title>(.*?)</title>", html)
     name = unescape(found.group(1)) if found else ""
     body = height - FOOTER
@@ -56,7 +63,7 @@ def paint_pages(html: str, painter: QPainter, device, width: int, height: int, n
         painter.setPen(QColor("#647c6b"))
         row = QRectF(0, height - 15, width, 15)
         painter.drawText(row, Qt.AlignmentFlag.AlignLeft, f"{name}  ·  Quality Report")
-        painter.drawText(row, Qt.AlignmentFlag.AlignRight, f"Page {pages}")
+        painter.drawText(row, Qt.AlignmentFlag.AlignRight, f"Page {pages} of {total}")
         painter.restore()
 
     def turn():
@@ -118,12 +125,22 @@ class ReportWindow(QWidget):
         self._points: list = []  # as they were when the report was built
         self.setObjectName("report")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        box = QVBoxLayout(self)
-        box.setContentsMargins(12, 10, 12, 12)
+        self._run = None  # the accuracy assessment the report was built from
+        across = QHBoxLayout(self)
+        across.setContentsMargins(12, 10, 12, 12)
+        across.setSpacing(10)
+        box = QVBoxLayout()
+        across.addLayout(box, 1)
+        self.guide = ClassGuide()
+        self.guide.picked.connect(self._picked)
+        self.guide.hide_asked.connect(lambda: self._set_guide(False))
+        across.addWidget(self.guide)
         bar = QHBoxLayout()
         self.title = heading("Quality Report")
         bar.addWidget(self.title)
         bar.addStretch(1)
+        self.guide_button = button("Class Guide", lambda: self._set_guide(True))
+        bar.addWidget(self.guide_button)
         bar.addWidget(button("Export PDF", self.export, primary=True))
         box.addLayout(bar)
         row = QHBoxLayout()
@@ -149,7 +166,7 @@ class ReportWindow(QWidget):
         box.addLayout(row)
         self.view = QTextBrowser()
         # The report is a printed page, so its paper is always white.
-        self.view.setStyleSheet("QTextBrowser { background: white; border: none; }")
+        self.view.setStyleSheet("QTextBrowser { background: white; color: #1f2a22; border: none; }")
         self.view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         box.addWidget(self.view, 1)
         QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close)
@@ -164,13 +181,48 @@ class ReportWindow(QWidget):
         saved = settings().value("report_window")
         if saved:
             self.restoreGeometry(saved)
+        hidden = settings().value("class_guide_hidden", False) in (True, "true")
+        self.guide.setVisible(not hidden)
+        self.guide_button.setVisible(hidden)
+
+    def _set_guide(self, show: bool) -> None:
+        """Show or hide the Class Guide, widening the window for it rather than the report
+        giving up room."""
+        if show == (not self.guide.isHidden()):
+            return
+        settings().setValue("class_guide_hidden", not show)
+        self.guide.setVisible(show)
+        self.guide_button.setVisible(not show)
+        if not self.isMaximized():
+            self.resize(self.width() + (GUIDE_WIDTH + 10) * (1 if show else -1), self.height())
+            self._keep_on_screen()
+
+    def _keep_on_screen(self) -> None:
+        if self.isMaximized() or self.screen() is None:
+            return
+        room = self.screen().availableGeometry()
+        frame = self.frameGeometry()
+        extra = frame.width() - self.width()
+        self.resize(min(self.width(), room.width() - extra), self.height())
+        x = max(min(self.x(), room.right() - self.width() - extra + 1), room.left())
+        self.move(x, self.y())
+
+    def _picked(self, key: str, value: float) -> None:
+        self.classes[key].setText(f"{value:g}")
+        self._typed(key)
 
     def open(self, section: str = "") -> None:
         self.setWindowTitle(f"{self.state.project.name} Quality Report")
         self.title.setText(self.windowTitle())
         if self.isMinimized():
             self.showNormal()
+        # A window saved before the guide existed is widened once to make room for it.
+        if (not self.guide.isHidden() and not self.isVisible() and not self.isMaximized()
+                and not settings().value("class_guide_sized")):
+            self.resize(self.width() + GUIDE_WIDTH + 10, self.height())
+            settings().setValue("class_guide_sized", True)
         self.show()
+        self._keep_on_screen()
         self.raise_()
         self.activateWindow()
         self._show_classes()
@@ -202,6 +254,14 @@ class ReportWindow(QWidget):
             self.classes[key].setText("" if value is None else f"{value:g}")
             self.equals[key].setText("" if value is None else
                                      f"= {value / 100 / UNITS[unit]:.3f} {unit}")
+        self._show_guide()
+
+    def _show_guide(self) -> None:
+        self.guide.show_run(asprs.classes(self.state.project), self._run,
+                            self.state.project.crs.unit)
+
+    def retheme(self) -> None:
+        self._show_guide()
 
     def _typed(self, key: str) -> None:
         old = asprs.classes(self.state.project)[key]
@@ -234,6 +294,10 @@ class ReportWindow(QWidget):
         if html is not None:
             self._html, self._stale, self._points = html, False, points
             self.view.setHtml(html)
+            dense = densereport.read(changes.as_calibrated(self.state.project))  # cached
+            self._run = asprs.assess(self.state.project,
+                                     None if dense is None else dense.heights)
+            self._show_guide()
             self.view.verticalScrollBar().setValue(at)
 
     def hideEvent(self, event):

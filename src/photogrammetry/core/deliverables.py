@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -33,6 +34,19 @@ def _folder(project: Project) -> Path | None:
         if path and Path(path).parent.is_dir():
             return Path(path).parent
     return None
+
+
+def filled(project: Project) -> tuple[int, float, bool] | None:
+    """(places, area, whether they were coloured in) of ground no photo could see."""
+    folder = _folder(project)
+    if folder is None:
+        return None
+    try:
+        found = json.loads((folder / "filled_ground.geojson").read_text(encoding="utf-8"))["features"]
+    except (OSError, ValueError, KeyError):
+        return None
+    area = sum(ogr.CreateGeometryFromJson(json.dumps(f["geometry"])).GetArea() for f in found)
+    return len(found), area, found[0]["properties"]["shown"] == "filled"
 
 
 def _system(wkt: str | None, project: Project, vertical: bool = True) -> str:

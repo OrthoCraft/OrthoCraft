@@ -20,12 +20,14 @@ from matplotlib.figure import Figure
 from matplotlib.patches import Patch
 
 from .. import __version__
-from . import asprs, deliverables, densereport, georef, report, report_art, thin
-from .changes import DENSE_STALE, ORTHO_STALE
-from .options import DENSITIES, ENGINES, CalibrationOptions
+from . import classes, asprs, coverage, crs as crs_mod, deliverables, densereport, georef, geotags, gpsshift, lenses, report, report_art, thin
+from .changes import DENSE_STALE, ORTHO_STALE, as_calibrated, changed_points
+from .options import (DENSITIES, ENGINES, SCALES, TEMPLATES, CalibrationOptions,
+                      changed_since)
 from .log import duration
+from . import photos as photos_mod
 from .preview import full_is_current, preview_is_current
-from .project import UNITS, ROLE_CHECK, ROLE_CONTROL, Project
+from .project import UNITS, ROLE_CHECK, ROLE_CONTROL, ROLE_OFF, Project
 from .raster import Raster
 
 INK, MUTED, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
@@ -43,6 +45,7 @@ WIDTH = report_art.WIDTH
 
 
 def render(project: Project, progress=lambda f: None) -> str:
+    as_now, project = project, as_calibrated(project)
     r, crs = project.results, project.crs
     parts = [f"""<html><head><title>{escape(project.name)}</title><style>
 body {{ font-family: 'Segoe UI', Arial; font-size: 10pt; color: {INK}; }}
@@ -58,6 +61,8 @@ th {{ color: #1f4a32; font-weight: 600; text-align: left; }}
     if r.simulated:
         add(_callout("<b>Simulated data.</b> Generated to demonstrate the software. "
                      "These are not survey results."))
+    elif r.cameras:
+        add(_outdated(as_now))
     if not r.cameras:
         add(_note("There are no results to report yet. This report fills in after the photos "
                   "are aligned."))
@@ -74,14 +79,15 @@ th {{ color: #1f4a32; font-weight: 600; text-align: left; }}
     add(_heading("Summary"))
     add(_tiles(project))
     epsg = f" (EPSG:{crs.epsg})" if crs.epsg else ""
-    rows = [["Coordinate system", escape(crs.name) + epsg],
+    rows = [["Coordinate system", _system(crs, epsg)],
             ["Vertical datum", escape(georef.vertical_name(crs)) + (f" ({crs.geoid} applied to photo heights)"
                                                         if crs.geoid else "")], ["Unit", u]]
     rows.append(["App version", __version__])
+    rows += _dates(project)
     if r.gsd:
         rows.append(["Ground sampling distance", f"{r.gsd:.3f} {u}"])
     if r.area:
-        rows.append(["Area covered", f"{r.area:,.0f} sq {u}"])
+        rows.append(["Site rectangle", f"{r.area:,.0f} sq {u}"])
     if r.tie_points:
         rows.append(["Tie points", f"{r.tie_points:,}"])
     add(_table(["", ""], rows))
@@ -93,8 +99,11 @@ th {{ color: #1f4a32; font-weight: 600; text-align: left; }}
     add(_heading("Quality check"))
     add(_table(["Check", "Result", "Detail"],
                [[f"<b>{c.title}</b>", _Pill(c.status), escape(c.detail)] for c in checks]))
+    add(_limits())
+    add(_not_used(project))
+    add(_settings(project))
 
-    add(_asprs(project, dense))
+    add(_asprs(as_now, dense))
 
     if CalibrationOptions.of(project).ortho_preview:
         add(_heading("Preview"))
@@ -103,10 +112,13 @@ th {{ color: #1f4a32; font-weight: 600; text-align: left; }}
     add(_heading("Image calibration details"))
     located = sum(c.initial is not None for c in r.cameras)
     add(_table(["", "Images"], [
+        ["Turned off, so not counted here", str(sum(not p.enabled for p in project.photos))],
         ["Total", str(len(r.cameras))], ["Calibrated", str(len(calibrated))],
         ["Geolocated", str(located)],
         ["Not calibrated", ", ".join(escape(c.photo) for c in r.cameras if not c.calibrated) or "None"],
     ]))
+
+    add(_lenses(project))
 
     add(_heading("Initial image positions"))
     add(_figure(_initial_positions(project)))
@@ -127,12 +139,17 @@ th {{ color: #1f4a32; font-weight: 600; text-align: left; }}
         add(_note("Not available."))
 
     add(_heading("Camera overlap"))
-    add(_figure(_overlap(project)) if project.products.overlap else _note("Not available."))
+    add(_figure(_overlap(project)) if project.products.overlap else
+        _note("Not available." if project.products.orthomosaic else "Made with the orthomosaic."))
 
     add(_heading("Geolocation"))
     for role, title in ((ROLE_CONTROL, "Ground control points"), (ROLE_CHECK, "Check points")):
         add(_subheading(title))
         add(_points(project, role))
+    add(_coordinates(project))
+
+    add(_shift(project))
+    add(_sources(project))
 
     add(_subheading("Geolocation variance"))
     var = report.geolocation_variance(project)
@@ -146,7 +163,8 @@ th {{ color: #1f4a32; font-weight: 600; text-align: left; }}
             rows.append([f"<b>{label} ({u})</b>", *(f"<b>{v:.{d}f}</b>" for v in vals)])
         add(_table([f"Error interval ({u})", "E (% of images)", "N (% of images)",
                     "Z (% of images)"], rows))
-        add(_note("Error is the initial position minus the computed position."))
+        add(_note("Error is the initial position minus the computed position, after the height "
+                  "shift common to all photos is removed (see GPS Shift)."))
     else:
         add(_note("Not available."))
 
@@ -164,14 +182,315 @@ th {{ color: #1f4a32; font-weight: 600; text-align: left; }}
         add(_dense(project, dense))
     add(_deliverables(project))
     add("</body></html>")
-    return "".join(parts)
+    # A unit never breaks across two lines.
+    return "".join(parts).replace("us-ft", "us\u2011ft")
+
+
+UNIT_WORDS = {"m": "metres", "ft": "international feet", "us-ft": "US survey feet"}
+
+
+def _system(cs, epsg: str) -> str:
+    """The coordinate system, saying so when the EPSG code is for another unit."""
+    if cs.epsg and not cs.is_local and (own := crs_mod.native_unit(cs.epsg)) != cs.unit:
+        adjective = {"m": "metre", "ft": "international foot", "us-ft": "US survey foot"}[own]
+        return (f"{escape(cs.name)}, in {UNIT_WORDS[cs.unit]} (EPSG:{cs.epsg} is the "
+                f"{adjective} version)")
+    return escape(cs.name) + epsg
+
+
+def _day(t: datetime) -> str:
+    return f"{t:%B} {t.day}, {t.year}"
+
+
+def _clock(t: datetime) -> str:
+    return f"{t.hour % 12 or 12}:{t:%M %p}"
+
+
+def _dates(project: Project) -> list[list[str]]:
+    taken = []
+    for p in project.photos:
+        try:
+            if p.enabled:
+                taken.append(datetime.strptime(p.timestamp[:19], "%Y:%m:%d %H:%M:%S"))
+        except ValueError:
+            pass
+    flown = "Not recorded in the photos"
+    if taken:
+        first, last = min(taken), max(taken)
+        flown = (f"{_day(first)}, {_clock(first)} to {_clock(last)}" if first.date() == last.date()
+                 else f"{_day(first)}, {_clock(first)} to {_day(last)}, {_clock(last)}")
+    made = "Not recorded (calibrated before dates were kept)"
+    if project.results.made:
+        t = datetime.fromisoformat(project.results.made)
+        made = f"{_day(t)}, {_clock(t)}"
+    return [["Flight (camera clock)", flown], ["Calibration", made],
+            ["Report", _day(datetime.now())]]
+
+
+def _outdated(project: Project) -> str:
+    """A notice when the project no longer matches its calibration."""
+    r = project.results
+    found = []
+    names = [name for name, *_ in changed_points(project)]
+    if names:
+        found.append(f"points, marks or accuracies of {', '.join(map(escape, names))}")
+    elif r.used and r.geoid is not None and r.geoid != (project.crs.geoid or ""):
+        found.append("the geoid setting")
+    if changed_since(project):
+        found.append("calibration settings")
+    had = {c.photo for c in r.cameras}
+    if had != {p.name for p in project.photos if p.enabled}:
+        found.append("which photos are turned on")
+    if not found:
+        return ""
+    return _callout("<b>Out of date.</b> Changed since the calibration: " + "; ".join(found)
+                    + ". The results below are from the calibration as it was run, with each "
+                      "point's role and control values from then. Re-optimize or Run Again to "
+                      "include the changes.")
+
+
+def _limits() -> str:
+    rows = [["Calibrated images", "95% or more", "60% or more"],
+            ["Geolocated images", "All", "Any missing"],
+            ["Reprojection error", "1 px or less", "2 px or less"],
+            ["Camera optimization", "Focal length within 5%", "Within 20%"],
+            ["Ground control", "3 or more points, horizontal and vertical RMSE within 3 x GSD",
+             "Within 6 x GSD, or under 3 points"],
+            ["Check points and dense cloud heights", "RMSE within 3 x GSD and good coverage",
+             "Within 6 x GSD, or coverage concerns"]]
+    return (_subheading("What Pass Means") + _table(["Check", "Pass", "Review"], rows)
+            + _note("Worse than Review is Fail. These are pixelChaser's own limits, not ASPRS "
+                    "limits. The ASPRS statement is judged against the accuracy class."))
+
+
+def _not_used(project: Project) -> str:
+    """Points that are not behind any figure, so nothing drops out without a word."""
+    from ..pipeline import automark  # needs the calibrated cameras
+
+    r, d, u = project.results, project.crs.decimals, project.crs.unit
+    cams = None
+    body = []
+    for p in project.points:
+        if p.role != ROLE_OFF and p.name in r.points:
+            continue
+        off = ["–"] * 3
+        if p.role == ROLE_OFF:
+            reason = "Turned off"
+            cams = automark.cameras(project) if cams is None else cams
+            if p.z is not None and (seen := automark.preview(project, p, cams)):
+                off = [f"{v:+.{d}f}" for v in seen[:3]]
+        elif r.used and p.name not in r.used:
+            reason = "Added after the calibration"
+        elif len(p.marks) < 2:
+            reason = f"Marked on {len(p.marks)} photo{'' if len(p.marks) == 1 else 's'}; 2 are needed"
+        else:
+            reason = "No result from the calibration"
+        role = {ROLE_CONTROL: "Control", ROLE_CHECK: "Check", ROLE_OFF: "Off"}[p.role]
+        body.append([escape(p.name), role, reason, *off])
+    out = _subheading("Points Not Used")
+    if not body:
+        return out + _note("None. Every ground point has a result.")
+    return (out + _table(["Point", "Role", "Reason", f"Error E ({u})", f"Error N ({u})",
+                          f"Error Z ({u})"], body)
+            + _note("Errors of turned-off points are where their marks put them, against the "
+                    "survey. They are in no average."))
+
+
+def _settings(project: Project) -> str:
+    used = project.results.options
+    out = _subheading("Calibration Settings")
+    if not used:
+        return out + _note("Not recorded.")
+    o = CalibrationOptions(**{k: v for k, v in used.items()
+                              if k in CalibrationOptions.__dataclass_fields__})
+    external = {"low": "Low", "standard": "Standard", "high": "High"}[o.external]
+    if o.pipeline == "accurate":
+        external = "High (set by the pipeline)"
+    rows = [["Template", dict(TEMPLATES)[o.template]],
+            ["Pipeline", {"standard": "Standard", "alternative": "Alternative",
+                          "accurate": "Accurate Geolocation and Orientation"}[o.pipeline]],
+            ["Image Scale", dict(SCALES)[o.image_scale]],
+            ["Internals Confidence", {"all": "Low", "leading": "Medium", "prior": "High",
+                                      "none": "Fixed"}[o.internal]],
+            ["Externals Confidence", external],
+            ["Joint Optimization", "On" if o.joint_control else "Off"]]
+    return out + _table(["", ""], rows)
+
+
+def _coordinates(project: Project) -> str:
+    """Surveyed and computed side by side, so every error can be recalculated."""
+    u, d = project.crs.unit, project.crs.decimals
+    body = []
+    for role, title in ((ROLE_CONTROL, "Control"), (ROLE_CHECK, "Check")):
+        for p in project.points:
+            found = project.results.points.get(p.name)
+            if p.role != role or found is None:
+                continue
+            body.append([escape(p.name), f"{title}, surveyed", f"{p.e:.{d}f}", f"{p.n:.{d}f}",
+                         f"{p.z:.{d}f}", f"{p.acc_h:g}", f"{p.acc_v:g}"])
+            body.append(["", "computed", *(f"{v:.{d}f}" for v in found.computed), "", ""])
+    if not body:
+        return ""
+    head = ["Point", "", f"Easting ({u})", f"Northing ({u})", f"Z ({u})", "Acc. H", "Acc. V"]
+    step = 2 * 14  # points to a table, so a page never cuts a row in half
+    title = "Surveyed and Computed Coordinates"
+    return ("".join(_subheading(title + (", continued" if i else "")) + _table(head, body[i:i + step])
+                    for i in range(0, len(body), step))
+            + _note("Acc. H is the survey accuracy in each of easting and northing. Acc. V is in "
+                    "height."))
+
+
+def _lenses(project: Project) -> str:
+    """What calibration made of each lens, beside where it started."""
+    r = project.results
+    solved = (r.model or {}).get("lenses")
+    if not solved:
+        return ""
+    out = [_heading("Lens Values")]
+    photo = {p.name: p for p in project.photos}
+    for k, lens in enumerate(solved):
+        own = [photo[c.photo] for c in r.cameras
+               if c.calibrated and c.lens == k and c.photo in photo]
+        if not own:
+            continue
+        name = escape(own[0].camera or "Unknown camera")
+        serial = r.serials[k] if r.serials and k < len(r.serials) else ""
+        if serial:
+            kind, number = serial.split(" ", 1)
+            name += f", {kind} serial number {escape(number)}"
+        out.append(_subheading(f"Lens {k + 1}" if len(solved) > 1 else "Lens"))
+        out.append(_note(f"{name}. {len(own)} photos."))
+        start = [*lenses.starting(own[0]), *[0] * 9]
+        rows = []
+        for i, (label, value) in enumerate(zip(lenses.NAMES, lens)):
+            d = 2 if i < 4 else 6
+            rows.append([label, f"{start[i]:.{d}f}", f"{value:.{d}f}", f"{value - start[i]:+.{d}f}"])
+        out.append(_table(["", "Starting", "Solved", "Change"], rows))
+    out.append(_note("Starting values come from the photo files: the focal length they record, the "
+                     "middle of the picture and no distortion. px is pixels."))
+    if r.serials is None:
+        out.append(_note("This calibration was made before lenses were told apart by serial number. "
+                         "Cameras of the same model share one lens."))
+    elif "" in r.serials:
+        out.append(_callout("Some photos record no camera or drone serial number, so cameras of the "
+                            "same model share one lens there."))
+    return "".join(out)
+
+
+def _classification(project: Project) -> str:
+    """The classes of the dense cloud, and how its ground compares with the field shots."""
+    found = classes.load(project)
+    if found is None:
+        return ""
+    figures, u, d = found[1], project.crs.unit, project.crs.decimals
+    total = max(sum(figures["counts"].values()), 1)
+    out = [_subheading("Point Classification"),
+           _table(["Class", "Points", "Share"],
+                  [[classes.NAMES[int(c)], f"{n:,}", f"{n / total:.1%}"]
+                   for c, n in figures["counts"].items() if n]),
+           _note(f"No ground was seen over {figures['gap']:.0%} of the site. The two ground "
+                 f"filters disagree over {figures['differ']:.0%} of it.")]
+    if figures["shots"]:
+        out.append(_table(["Point", "Type", "Nearby Points Kept as Ground",
+                           f"Ground Less Surveyed Z ({u})"],
+                          [[escape(x["name"]), "Control" if x["role"] == ROLE_CONTROL else "Check",
+                            f"{x['share']:.0%}",
+                            "–" if x["off"] is None else f"{x['off']:+.{d}f}"]
+                           for x in figures["shots"]]))
+    out.append(_note("The classes are automatic apart from outlines drawn by hand. Check them "
+                     "before relying on the ground."))
+    return "".join(out)
+
+
+def _shift(project: Project) -> str:
+    """How far photo GPS is from control, and how much of that is the geoid."""
+    out = [_subheading("GPS Shift")]
+    s = gpsshift.assess(project)
+    if s is None:
+        return out[0] + _note("Not measured. It needs photos with GPS and control points in use.")
+    u, d, cs = project.crs.unit, project.crs.decimals, project.crs
+    show = lambda v: f"{v:+.{d}f}"
+    rows = [["Easting", show(s.east)], ["Northing", show(s.north)],
+            ["<b>Horizontal size</b>", f"<b>{s.horizontal:.{d}f}</b>"], ["Height", show(s.height)]]
+    if s.expected is not None:
+        rows += [["Expected from the geoid", show(s.expected)],
+                 ["<b>Height not explained</b>", f"<b>{show(s.unexplained)}</b>"]]
+    out.append(_table(["", f"Shift ({u})"], rows))
+    large = ([f"{s.horizontal:.2f} {u} horizontal"] if s.large_horizontal else []) + (
+        [f"{show(s.unexplained)} {u} of height"] if s.large_height else [])
+    if large:
+        out.append(_callout(
+            f"<b>Unusually large: {' and '.join(large)}.</b> More than {s.limit:.1f} {u} is worth "
+            f"looking into for photos {'with' if s.fixed else 'without'} centimetre positions. "
+            "Control sets the final position, so check that the control values are right."))
+    if note := gpsshift.height_note(project, s):
+        out.append(_callout(f"<b>Note.</b> {note}"))
+    words = [f"The shift is the photo GPS position minus where control puts it, in {u}. A positive "
+             "height means GPS is higher. Photo positions are recorded in WGS 84 with height above "
+             f"the ellipsoid. The project is in {escape(cs.name)}, heights "
+             f"{escape(georef.vertical_name(cs))}."]
+    if s.applied:
+        words.append("GEOID12B was on, so the geoid was already taken off the photo heights and "
+                     "none of the height shift is expected.")
+    elif cs.vertical == "Ellipsoid height":
+        words.append("Project heights are above the ellipsoid too, so no height shift is expected.")
+    elif s.geoid is None:
+        words.append("GEOID12B was off. No geoid height is available here, so the height shift "
+                     "isn't judged.")
+    else:
+        words.append("GEOID12B was off, so the height shift includes the geoid.")
+    if s.at and s.geoid is not None and cs.vertical != "Ellipsoid height":
+        lon, lat = s.at
+        words.append(f"GEOID12B gives {show(s.geoid)} {u} at the middle of the photo positions, "
+                     f"{abs(lat):.5f}° {'N' if lat >= 0 else 'S'}, "
+                     f"{abs(lon):.5f}° {'E' if lon >= 0 else 'W'}.")
+    out.append(_note(" ".join(words)))
+    return "".join(out)
+
+
+def _sources(project: Project) -> str:
+    """Where the photo positions came from, as calibration sees them."""
+    photos = [p for p in project.photos if p.enabled and p.geolocated]
+    if not photos:
+        return ""
+    loose = {p.path for p in photos_mod.unfixed(photos)}
+
+    def span(values):
+        have = [v for v in values if v]
+        if not have:
+            return "Not given"
+        low, high = f"{min(have):.3f}", f"{max(have):.3f}"
+        return low if low == high else f"{low} to {high}"
+
+    rows, replaced = [], 0
+    for key, title in geotags.SOURCES.items():
+        own = [p for p in photos if p.source == key]
+        if own:
+            fixed = sum(p.rtk_flag == photos_mod.RTK_FIXED for p in own)
+            without = sum(p.path in loose for p in own)
+            rows.append([title, str(len(own)), span(p.acc_h for p in own), span(p.acc_v for p in own),
+                         str(fixed), str(without), str(len(own) - fixed - without)])
+            if key:
+                replaced += sum(p.replaced_flag not in (None, photos_mod.RTK_FIXED) for p in own)
+    out = [_subheading("Photo Position Sources"),
+           _table(["Source", "Photos", "Accuracy H (m)", "Accuracy V (m)", "RTK fix", "No RTK fix",
+                   "Not recorded"], rows)]
+    if any(p.source for p in photos):
+        out.append(_note(f"{replaced} of the loaded positions replaced one the photo took without "
+                         "an RTK fix."))
+    return "".join(out)
 
 
 def _asprs(project: Project, dense) -> str:
     """Tested accuracy the way the ASPRS standard has it reported."""
     u, d = project.crs.unit, project.crs.decimals
-    out = [_heading("ASPRS Accuracy Statement", "asprs")]
     a = asprs.assess(project, None if dense is None else dense.heights)
+    project = as_calibrated(project)
+    out = [_heading("ASPRS Accuracy Statement" + (" (Preliminary)" if dense is None else ""),
+                    "asprs")]
+    if dense is None:
+        out.append(_note("Preliminary: there is no point cloud yet, so this describes the photo "
+                         "alignment, not a finished product."))
     if a.held:
         out.append(_callout(f"Left out of this test: {escape(', '.join(a.held))}. The alignment used "
                             "them as control, so they aren't independent. Re-optimize to test "
@@ -202,17 +521,25 @@ def _asprs(project: Project, dense) -> str:
 
     cm = UNITS[u] * 100
     both = lambda v: f"{v:.2f} cm ({v / cm:.{d}f} {u})"
-    body = []
+    body, spread = [], {}
     for t, name in ((a.horizontal, "Horizontal"), (a.vertical, "Vertical")):
         if t:
             status = {None: report.NONE, True: report.PASS, False: report.FAIL}[t.meets]
+            tested = {name for name, *_, z in a.rows if t is a.horizontal or z is not None}
+            why = coverage.of(project, tested)
+            if status == report.PASS and why:
+                status = report.WARN
+            if why:
+                spread.setdefault("; ".join(why), []).append(name.lower())
             body.append([name, str(t.count), both(t.fit), both(t.survey), f"<b>{both(t.rmse)}</b>",
                          "Not set" if t.target is None else f"{t.target:g} cm", _Pill(status)])
     if a.rmse_3d is not None:
         body.append(["3D", "", "", "", f"<b>{both(a.rmse_3d)}</b>", "", ""])
     out.append(_table(["", "Check points", "Fit to check points", "Survey accuracy",
                        "Tested RMSE", "Class", "Result"], body))
-    concerns = [c for t in (a.horizontal, a.vertical) if t for c in t.concerns]
+    concerns = [f"Check point coverage ({' and '.join(names)}): {why}."
+                for why, names in spread.items()]
+    concerns += [c for t in (a.horizontal, a.vertical) if t for c in t.concerns]
     if concerns:
         out.append(_callout("<br>".join(escape(c) for c in concerns)))
     if a.starting:
@@ -229,6 +556,8 @@ def _asprs(project: Project, dense) -> str:
     out.append(_table(["Check point", f"Error E ({u})", f"Error N ({u})", f"Error Z ({u})"], rows))
     out.append(_note(
         "Tested RMSE combines the fit to the check points with the accuracy of their survey. "
+        "Horizontal survey accuracy is Acc. H, entered for each of easting and northing, times "
+        "1.414. "
         "Control points are not used. "
         + ("Heights are measured on the dense point cloud. " if a.from_cloud else
            "Heights come from the photo alignment, not from a finished surface. ")
@@ -252,13 +581,15 @@ def _dense_check(project: Project, dense) -> report.Check:
                             f"{control[0]} control points, RMSE {control[1]:.3f} {unit} vertical. "
                             "Not an independent check: there are no check points")
     n, worst = check
+    why = coverage.of(project, {p.name for p, _, x in rows if x is not None})
     status, limit = report.NONE, ""
     if gsd:
         status = (report.PASS if worst <= 3 * gsd else
                   report.WARN if worst <= 6 * gsd else report.FAIL)
         limit = f" (target: within 3 x GSD, {3 * gsd:.3f} {unit})"
-    return report.Check(title, status,
-                        f"{n} check points, RMSE {worst:.3f} {unit} vertical{limit}")
+    status, why = report.with_concerns(status, why)
+    return report.Check(title, status, f"{n} check point{'' if n == 1 else 's'}, "
+                        f"RMSE {worst:.3f} {unit} vertical{limit}{why}")
 
 
 def _dense(project: Project, dense) -> str:
@@ -275,6 +606,11 @@ def _dense(project: Project, dense) -> str:
     if dense.removed is not None:
         share = dense.removed / max(dense.removed + dense.points, 1)
         rows.append(["Noise points removed", f"{dense.removed:,} ({share:.1%})"])
+    level, marked = classes.noise_level(Path(project.products.dense))
+    if level != "off":
+        rows.append(["Marked as noise by Edge Cleanup",
+                     f"{marked:,} ({marked / max(dense.points, 1):.1%}), {level.title()}. Not "
+                     "deleted; left out of heights and the surface."])
     used = _dense_settings(project.settings.get("dense_used"))
     if used:
         rows.append(["Settings", used])
@@ -286,6 +622,7 @@ def _dense(project: Project, dense) -> str:
         rows.append(["Finished", when])
     out.append(_table(["", ""], rows))
     out.append(_thinning(project, dense))
+    out.append(_classification(project))
     out.append(_subheading(f"Point density (points per sq {u})"))
     out.append(_figure(_density(project, dense)))
     out.append(_note("White areas inside the site have no points."))
@@ -354,6 +691,15 @@ def _deliverables(project: Project) -> str:
         note = f"<b><font color='#a15c00'>{f.note}</font></b>" if f.note else "OK"
         body.append([escape(f.name), made, f.detail or "–", escape(f.system) or "–", note])
     out.append(_table(["File", "Made", "Size", "Coordinate system", "Status"], body))
+
+    hidden = deliverables.filled(project)
+    if hidden:
+        count, area, shown = hidden
+        out.append(_note(f"{count} place{'' if count == 1 else 's'} beside buildings, "
+                         f"{area:,.0f} sq {u} in all, could not be seen by any photo. "
+                         + ("They are filled with the colour of the ground next to them, so don't "
+                            "measure there. " if shown else "They are left transparent. ")
+                         + "Their outlines are in filled_ground.geojson."))
 
     points = sorted(densereport.surveyed(project), key=lambda p: p.role != ROLE_CONTROL)
     read = deliverables.heights(project, points)
@@ -505,7 +851,8 @@ def _tiles(project: Project) -> str:
     tiles = [("Photos calibrated", f"{calibrated} / {len(r.cameras)}", "")]
     if r.gsd:
         tiles.append(("Ground sampling distance", f"{r.gsd:.3f}", u))
-    for role, title in ((ROLE_CONTROL, "Control RMS error"), (ROLE_CHECK, "Check RMS error")):
+    for role, title in ((ROLE_CONTROL, "Control error, 3D RMS"),
+                        (ROLE_CHECK, "Check error, 3D RMS")):
         off = [math.dist(r.points[p.name].computed, (p.e, p.n, p.z))
                for p in project.points if p.role == role and p.name in r.points]
         if off:
@@ -538,7 +885,12 @@ def _points(project: Project, role: str) -> str:
              "–" if x.reprojection_px is None else f"{x.reprojection_px:.2f}", str(x.images)]
             for x in rows]
     s = report.axis_stats([x.error for x in rows])
-    for label, vals, sign in (("Mean", s.mean, "+"), ("Sigma", s.sigma, ""), ("RMS error", s.rms, "")):
+    spread = np.std([x.error for x in rows], axis=0, ddof=1) if len(rows) > 1 else None
+    for label, vals, sign in (("Mean", s.mean, "+"), ("Standard deviation", spread, ""),
+                              ("RMS error", s.rms, "")):
+        if vals is None:
+            body.append([f"<b>{label}</b>", "–", "–", "–", "", ""])
+            continue
         body.append([f"<b>{label}</b>", *(f"<b>{v:{sign}.{d}f}</b>" for v in vals), "", ""])
     return _table(["Point", f"Error E ({u})", f"Error N ({u})", f"Error Z ({u})",
                    "Reprojection (px)", "Images"], body)

@@ -47,7 +47,7 @@ SECTIONS = tuple((s.key, s.title) for s in STAGES) + (("outputs", "Outputs"),)
 PANEL_WIDTH = 390
 PAGE_3D = 4
 STAGE = {s.key: s for s in STAGES}
-FLAGS = {True: ("Good", theme.STRONG), False: ("Review", "#8a5a00")}
+FLAGS = {True: ("Good", "good"), False: ("Review", "warn")}  # word, label tone
 
 
 
@@ -99,7 +99,7 @@ class Ring(QWidget):
         qp = QPainter(self)
         qp.setRenderHint(QPainter.RenderHint.Antialiasing)
         rect = QRectF(self.rect()).adjusted(13, 13, -13, -13)
-        pen = QPen(QColor("#c9d1ca"), 20)
+        pen = QPen(QColor(theme.tone("#c9d1ca")), 20)
         pen.setCapStyle(Qt.PenCapStyle.FlatCap)
         qp.setPen(pen)
         qp.drawEllipse(rect)
@@ -207,7 +207,7 @@ class ProcessPage(QWidget):
         self.facts_title = QLabel("<b>Last Result</b>")
         column.addWidget(self.facts_title)
         self.notice = QLabel(wordWrap=True)
-        self.notice.setStyleSheet("color: #8a5a00; font-weight: 600;")
+        self.notice.setProperty("tone", "warn")
         column.addWidget(self.notice)
         column.addLayout(self.panel_facts)
         self.preview_row = QWidget()
@@ -258,7 +258,8 @@ class ProcessPage(QWidget):
         self.percent = QLabel(alignment=Qt.AlignmentFlag.AlignHCenter)
         self.percent.setStyleSheet("font-size: 32pt;")
         word = QLabel("Completed", alignment=Qt.AlignmentFlag.AlignHCenter)
-        word.setStyleSheet(f"color: {theme.STRONG}; font-weight: 600; font-size: 12pt;")
+        word.setStyleSheet("font-weight: 600; font-size: 12pt;")
+        word.setProperty("tone", "strong")
         self.activity, self.timing = muted(), muted()
         card.body.addWidget(self.percent)
         card.body.addWidget(word)
@@ -333,7 +334,8 @@ class ProcessPage(QWidget):
                                    "Check Points")):
             grid.addWidget(muted(key), row, 0)
             value = QLabel(alignment=Qt.AlignmentFlag.AlignRight)
-            value.setStyleSheet(f"font-size: 13pt; color: {theme.STRONG};")
+            value.setStyleSheet("font-size: 13pt;")
+            value.setProperty("tone", "strong")
             grid.addWidget(value, row, 1)
             self.facts[key] = value
         card.body.addLayout(grid)
@@ -498,9 +500,10 @@ class ProcessPage(QWidget):
             number.setStyleSheet("font-weight: 600;")
             self.panel_facts.addWidget(number, row, 1)
             if name in flags:
-                word, colour = FLAGS[flags[name]]
+                word, mood = FLAGS[flags[name]]
                 flag = QLabel(word, alignment=Qt.AlignmentFlag.AlignRight)
-                flag.setStyleSheet(f"color: {colour}; font-weight: 600;")
+                flag.setStyleSheet("font-weight: 600;")
+                theme.set_tone(flag, mood)
                 self.panel_facts.addWidget(flag, row, 2)
         # Calibration explains itself on hover; the others say it in the panel.
         self.panel_title.setToolTip(text if key == "align" else "")

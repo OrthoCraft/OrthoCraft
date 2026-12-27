@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLay
 from photogrammetry.core import photos as photos_mod
 from photogrammetry.core import quality
 
+from . import theme
 from .image_properties import ImagePropertiesDialog
 from .map_view import MapView
 from .photo_viewer import PhotoViewer
@@ -133,6 +134,9 @@ class PhotosPage(QWidget):
         else:
             self.refresh()
 
+    def retheme(self) -> None:
+        self.refresh()
+
     def refresh(self) -> None:
         photos = self.state.project.photos
         self.table.blockSignals(True)
@@ -149,8 +153,8 @@ class PhotosPage(QWidget):
                                        else Qt.CheckState.Unchecked)
                     item.setToolTip(p.path)
                 if col == QUALITY and value not in ("", "OK"):
-                    item.setForeground(QColor("#b03a2a"))
-                    item.setBackground(QColor("#fbe0da"))
+                    item.setForeground(QColor(theme.tone("#b03a2a")))
+                    item.setBackground(QColor(theme.tone("#fbe0da")))
                 self.table.setItem(row, col, item)
         self.table.setColumnHidden(QUALITY, not any(p.quality for p in photos))
         self.table.resizeColumnsToContents()

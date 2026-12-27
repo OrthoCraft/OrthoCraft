@@ -37,6 +37,8 @@ def read_photo(path: str | Path) -> Photo:
     photo.timestamp = str(detail.get(0x9003, "") or exif.get(0x0132, ""))
     if detail.get(0x920A):
         photo.focal_mm = float(detail[0x920A])
+    camera_serial = str(detail.get(0xA431) or "").strip("\0 ")
+    photo.serial = f"camera {camera_serial}" if camera_serial else ""
     if detail.get(0xA405):
         photo.focal_35 = float(detail[0xA405])
     photo.lat = _degrees(gps.get(2), gps.get(1), "S")
@@ -86,6 +88,10 @@ def _apply_dji_xmp(photo: Photo, path: Path) -> None:
     if alt is not None:
         photo.alt = alt
     photo.rel_alt = number("RelativeAltitude")
+    for kind, tag in (("camera", "CameraSerialNumber"), ("drone", "DroneSerialNumber")):
+        m = re.search(rf"drone-dji:{tag}(?:=\"|>)\s*([^\"<\s]+)", xmp)
+        if m and not photo.serial:
+            photo.serial = f"{kind} {m.group(1)}"
     flag = number("RtkFlag")
     if flag is not None:
         photo.rtk_flag = int(flag)
@@ -98,9 +104,11 @@ def _apply_dji_xmp(photo: Photo, path: Path) -> None:
 def unfixed(photos) -> list:
     """Photos that record taking their position without an RTK fix.
 
-    Projects made before the flag was kept have it read from the files here."""
+    Projects made before the flag was kept have it read from the files here. A position
+    that came from elsewhere is never judged by the photo file's flag."""
     for p in photos:
-        if p.rtk_flag is None and p.acc_h is not None and Path(p.path).is_file():
+        if (not p.source and p.rtk_flag is None and p.acc_h is not None
+                and Path(p.path).is_file()):
             read = Photo(p.path)
             _apply_dji_xmp(read, Path(p.path))
             p.rtk_flag = read.rtk_flag

@@ -9,7 +9,7 @@ from PySide6.QtCore import QDir, QSettings, QStandardPaths, Qt
 from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
                                QVBoxLayout)
 
-from photogrammetry.core.project import PROJECT_SUFFIX
+from photogrammetry.core.project import OLD_SUFFIX, PROJECT_SUFFIX
 
 from .widgets import Card, button, chip, muted
 
@@ -102,7 +102,9 @@ class NewProjectDialog(QDialog):
         problem = name_problem(name)
         if not folder_ok:
             problem = "Pick a project location that exists."
-        elif not problem and name and self.path().exists():
+        # An older .pgproj of the same name would share this one's processing folder.
+        elif not problem and name and (self.path().exists()
+                                       or self.path().with_name(name + OLD_SUFFIX).exists()):
             problem = "A project with that name is already there."
         self.hint.setText(problem or (f"Creates {self.path().parent}" if name else ""))
         self.next.setEnabled(bool(name) and not problem)

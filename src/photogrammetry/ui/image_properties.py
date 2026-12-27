@@ -11,7 +11,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QDialog, QFileDialog,
-                               QHBoxLayout, QHeaderView, QLabel, QMessageBox,
+                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
                                QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout,
                                QWidget)
 
@@ -202,6 +202,10 @@ class ImagePropertiesDialog(QDialog):
         except ValueError:
             QMessageBox.warning(self, self.windowTitle(), f"'{text}' isn't a valid value.")
         else:
+            if col in (LAT, LON, ALT) and value != getattr(photo, EDITABLE[col]):
+                # The accuracy recorded for the old position says nothing about this one.
+                geotags.place(photo, "typed")
+                self._recorded[photo.path] = (None, None)
             setattr(photo, EDITABLE[col], value)
             if col in (ACC_H, ACC_V):
                 self.accuracy.buttons()[-1].setChecked(True)  # Custom
@@ -216,7 +220,8 @@ class ImagePropertiesDialog(QDialog):
 
     def _clear(self) -> None:
         for p in self.photos:
-            p.lat = p.lon = p.alt = p.acc_h = p.acc_v = None
+            geotags.reset(p)
+            self._recorded[p.path] = (None, None)
         self._fill()
 
     def _from_exif(self) -> None:
@@ -252,23 +257,70 @@ class ImagePropertiesDialog(QDialog):
         except OSError as exc:
             QMessageBox.critical(self, "Geolocation from file", str(exc))
             return
-        for p in self.photos:
-            tag = tags.get(p.path)
-            if tag:
-                p.lat, p.lon, p.alt = tag.lat, tag.lon, tag.alt
-                if tag.acc_h is not None:
-                    p.acc_h = tag.acc_h
-                if tag.acc_v is not None:
-                    p.acc_v = tag.acc_v
-                self._recorded[p.path] = (p.acc_h, p.acc_v)
+        accuracy = None
+        without = sum(not (t.acc_h and t.acc_v) for t in tags.values())
+        if without:
+            accuracy = self._ask_accuracy(without, len(tags))
+            if accuracy is None:
+                return
+        source = "mrk" if Path(path).suffix.lower() == ".mrk" else "table"
+        geotags.apply(self.photos, tags, source, accuracy)
+        self._recorded.update({p.path: (p.acc_h, p.acc_v) for p in self.photos
+                               if p.path in tags})
+        if tags:  # a preset picked before would hide the accuracy just loaded
+            self.accuracy.buttons()[-1].setChecked(True)  # Custom
         self._fill()
         message = f"Positions updated for {len(tags)} of {len(self.photos)} images."
         if problems:
             message += f"\n\n{len(problems)} rows weren't used:\n" + "\n".join(problems[:10])
+        loose = sum(t.flag not in (None, photos_mod.RTK_FIXED) for t in tags.values())
+        if loose:
+            message += (f"\n\n{loose} of them are marked in the file as having no RTK fix, so "
+                        "calibration won't hold to them closely.")
         if not tags:
             message += ("\n\nThe file needs columns for image name, latitude, longitude and "
                         "ellipsoid height, or be a DJI .MRK file.")
         QMessageBox.information(self, "Geolocation from file", message)
+
+    def _ask_accuracy(self, without: int, total: int) -> tuple[float, float] | None:
+        """How good positions are when their file doesn't say. None: don't load them."""
+        dialog = QDialog(self, objectName="sheet")
+        dialog.setWindowTitle("Position Accuracy")
+        box = QVBoxLayout(dialog)
+        box.addWidget(QLabel(f"The file gives no accuracy for {without} of its {total} positions. "
+                             "Enter what your PPK software reported, in metres.", wordWrap=True))
+        fields = []
+        for text, value in (("Horizontal Accuracy (m)", "0.03"), ("Vertical Accuracy (m)", "0.05")):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(text), 1)
+            field = QLineEdit(value)
+            field.setFixedWidth(90)
+            row.addWidget(field)
+            box.addLayout(row)
+            fields.append(field)
+        problem = QLabel("Both need to be numbers above zero.")
+        problem.setProperty("tone", "bad")
+        problem.hide()
+        box.addWidget(problem)
+        found = []
+
+        def accept():
+            try:
+                values = [float(f.text()) for f in fields]
+            except ValueError:
+                values = [0.0]
+            if all(0 < v < 1000 for v in values):
+                found.extend(values)
+                dialog.accept()
+            problem.show()
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        row.addWidget(button("Cancel", dialog.reject))
+        row.addWidget(button("Load Positions", accept, primary=True))
+        box.addLayout(row)
+        dialog.exec()
+        return tuple(found) if found else None
 
     def _to_file(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Geolocation to file", "geolocation.csv",

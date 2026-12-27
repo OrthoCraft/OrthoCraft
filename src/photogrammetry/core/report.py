@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import coverage, gpsshift
+from .changes import as_calibrated
 from .project import ROLE_CHECK, ROLE_CONTROL, ROLE_OFF, Project
 
 PASS, WARN, FAIL, NONE = "pass", "warn", "fail", "none"
@@ -38,6 +40,7 @@ class PointRow:
 
 def suspects(project: Project) -> list[str]:
     """Photo clicks and survey points that disagree with the rest, worst first."""
+    project = as_calibrated(project)
     found = []
     results = project.results.points
     misses = [m for r in results.values() for m in r.marks.values()]
@@ -79,6 +82,7 @@ def horizontal_rms(s: AxisStats) -> float:
 
 
 def point_rows(project: Project, role: str) -> list[PointRow]:
+    project = as_calibrated(project)
     rows = []
     for p in project.points:
         r = project.results.points.get(p.name)
@@ -133,6 +137,7 @@ def uncertainties(project: Project):
 
 
 def quality_checks(project: Project) -> list[Check]:
+    project = as_calibrated(project)
     r, unit = project.results, project.crs.unit
     total = len(r.cameras)
     if not total:
@@ -169,7 +174,8 @@ def quality_checks(project: Project) -> list[Check]:
     out.append(Check("Ground control", status,
                      f"{len(control)} control points"
                      + (f", RMSE {horizontal_rms(s):.3f} {unit} horizontal, "
-                        f"{s.rms[2]:.3f} {unit} vertical" if s else "; at least 3 are needed")))
+                        f"{s.rms[2]:.3f} {unit} vertical" if s else "; at least 3 are needed")
+                     + (f" (target: within 3 x GSD, {3 * r.gsd:.3f} {unit})" if s and r.gsd else "")))
     check = point_rows(project, ROLE_CHECK)
     s = axis_stats([x.error for x in check])
     if s is None:
@@ -181,7 +187,24 @@ def quality_checks(project: Project) -> list[Check]:
             worst = max(horizontal_rms(s), float(s.rms[2]))
             status = PASS if worst <= 3 * r.gsd else WARN if worst <= 6 * r.gsd else FAIL
             limit = f" (target: within 3 x GSD, {3 * r.gsd:.3f} {unit})"
+        status, why = with_concerns(status, coverage.of(project))
         out.append(Check("Check points", status,
-                         f"{len(check)} check points, RMSE {horizontal_rms(s):.3f} {unit} horizontal, "
-                         f"{s.rms[2]:.3f} {unit} vertical{limit}"))
+                         f"{len(check)} check point{'' if len(check) == 1 else 's'}, RMSE {horizontal_rms(s):.3f} {unit} horizontal, "
+                         f"{s.rms[2]:.3f} {unit} vertical{limit}{why}"))
+    if (shift := gpsshift.assess(project)) and (shift.large_horizontal or shift.large_height):
+        parts = ([f"{shift.horizontal:.2f} {unit} horizontal"] if shift.large_horizontal else []) + (
+            [f"{shift.unexplained:+.2f} {unit} of height the geoid doesn't explain"]
+            if shift.large_height else [])
+        out.append(Check("GPS shift", WARN, "Photo GPS is unusually far from control: "
+                         + " and ".join(parts) + ". See GPS Shift below."))
+    if shift and (note := gpsshift.height_note(project, shift)):
+        out.append(Check("Photo heights", NONE, note + " See GPS Shift below."))
     return out
+
+
+def with_concerns(status: str, why: list[str]) -> tuple[str, str]:
+    """A result and the words to add to it, when the check points may not speak for the site.
+    That is never a failure, but not a plain pass either."""
+    if not why:
+        return status, ""
+    return WARN if status in (PASS, NONE) else status, ". Check point coverage: " + "; ".join(why)

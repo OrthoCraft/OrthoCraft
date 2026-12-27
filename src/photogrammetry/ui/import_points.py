@@ -16,6 +16,7 @@ from photogrammetry.core import crs as crs_mod
 from photogrammetry.core import gcp
 from photogrammetry.core.project import UNIT_LABELS, UNITS, GroundPoint, Project
 
+from . import theme
 from .widgets import ChipRow, button, muted, scroll_below_header
 
 FAR = 5000  # metres from the photos before a point is called suspicious
@@ -129,8 +130,8 @@ class ImportPointsDialog(QDialog):
                     item.setTextAlignment(Qt.AlignmentFlag.AlignRight
                                           | Qt.AlignmentFlag.AlignVCenter)
                 if col == 5 and problem:
-                    item.setForeground(QColor("#8c3024"))
-                    item.setBackground(QColor("#fbe0da"))
+                    item.setForeground(QColor(theme.tone("#8c3024")))
+                    item.setBackground(QColor(theme.tone("#fbe0da")))
                 self.table.setItem(row, col, item)
         notes = []
         if self.unit.currentData() != cs.unit:

@@ -9,8 +9,10 @@ through `sample(east, north)`, which returns (heights, trusted) for every
 from __future__ import annotations
 
 import shutil
+import time
 import zlib
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 import numpy as np
 from osgeo import gdal, ogr, osr
@@ -111,8 +113,8 @@ def contours(z: np.ndarray, west: float, north: float, cell, base: float,
     return lines
 
 
-def _major(height: float, base: float, interval: float) -> bool:
-    return round((height - base) / interval) % MAJOR == 0
+def _major(height: float, base: float, interval: float, every: int = MAJOR) -> bool:
+    return round((height - base) / interval) % every == 0
 
 
 def save_shp(path: Path, lines, wkt: str) -> None:
@@ -135,7 +137,8 @@ def save_shp(path: Path, lines, wkt: str) -> None:
     source = None
 
 
-def save_dxf(path: Path, lines, base: float, interval: float, unit_name: str) -> None:
+def save_dxf(path: Path, lines, base: float, interval: float, unit_name: str,
+             every: int = MAJOR) -> None:
     """Contours at their true height, on major and minor layers, for CAD."""
     import ezdxf
 
@@ -146,9 +149,44 @@ def save_dxf(path: Path, lines, base: float, interval: float, unit_name: str) ->
     drawing.layers.add("CONTOUR-MINOR", color=8)
     space = drawing.modelspace()
     for height, points in lines:
-        layer = "CONTOUR-MAJOR" if _major(height, base, interval) else "CONTOUR-MINOR"
+        layer = "CONTOUR-MAJOR" if _major(height, base, interval, every) else "CONTOUR-MINOR"
         space.add_lwpolyline(points.tolist(), dxfattribs={"layer": layer, "elevation": height})
     drawing.saveas(path)
+
+
+LANDXML_UNITS = {
+    "m": '<Metric areaUnit="squareMeter" linearUnit="meter" volumeUnit="cubicMeter" '
+         'temperatureUnit="celsius" pressureUnit="milliBars"/>',
+    "ft": '<Imperial areaUnit="squareFoot" linearUnit="foot" volumeUnit="cubicYard" '
+          'temperatureUnit="fahrenheit" pressureUnit="inHG"/>',
+    "us-ft": '<Imperial areaUnit="squareFoot" linearUnit="USSurveyFoot" volumeUnit="cubicYard" '
+             'temperatureUnit="fahrenheit" pressureUnit="inHG"/>',
+}
+
+
+def save_landxml(path: Path, points, faces, unit_name: str, name: str, lines=()) -> None:
+    """A TIN surface that Civil 3D imports as a surface. LandXML lists northing first."""
+    name = escape(name, {'"': "&quot;"})
+    with open(path, "w", encoding="utf-8") as out:
+        out.write('<?xml version="1.0" encoding="UTF-8"?>\n'
+                  '<LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2" version="1.2" '
+                  f'date="{time.strftime("%Y-%m-%d")}" time="{time.strftime("%H:%M:%S")}">\n'
+                  f"<Units>{LANDXML_UNITS[unit_name]}</Units>\n"
+                  f'<Surfaces>\n<Surface name="{name}">\n')
+        if lines:
+            out.write("<SourceData>\n<Breaklines>\n")
+            for i, (layer, run) in enumerate(lines, 1):
+                listed = " ".join(f"{n:.4f} {e:.4f} {z:.4f}" for e, n, z in run.tolist())
+                out.write(f'<Breakline brkType="standard" name="{escape(layer, {chr(34): "&quot;"})} '
+                          f'{i}">\n<PntList3D>{listed}</PntList3D>\n</Breakline>\n')
+            out.write("</Breaklines>\n</SourceData>\n")
+        out.write('<Definition surfType="TIN">\n<Pnts>\n')
+        for i, (e, n, z) in enumerate(points.tolist(), 1):
+            out.write(f'<P id="{i}">{n:.4f} {e:.4f} {z:.4f}</P>\n')
+        out.write("</Pnts>\n<Faces>\n")
+        for a, b, c in (faces + 1).tolist():
+            out.write(f"<F>{a} {b} {c}</F>\n")
+        out.write("</Faces>\n</Definition>\n</Surface>\n</Surfaces>\n</LandXML>\n")
 
 
 def save_pdf(path: Path, lines, base: float, interval: float, unit_name: str) -> None:
@@ -274,7 +312,7 @@ def save_tiles(source: Path, folder: Path, progress) -> None:
 
 
 def write(options, folder: Path, sample, low, high, pixel: float, wkt: str, unit: float,
-          unit_name: str, progress) -> list[str]:
+          unit_name: str, progress, classified=None) -> list[str]:
     """Make whatever the settings ask for. Returns the names of what was made.
 
     low, high: the site's corners and pixel: the ground sample distance, all in the
@@ -300,7 +338,11 @@ def write(options, folder: Path, sample, low, high, pixel: float, wkt: str, unit
     progress(0.6, "Finding the ground")
     cell = max(pixel * options.dtm_resolution, _GROUND_CELL / unit)
     z, west, north = grid(sample, low, high, cell)
-    bare = ground(z, cell, unit)
+    bare = classified(west, north, cell, z.shape) if classified else None
+    if bare is None:
+        bare = ground(z, cell, unit)
+    else:
+        bare = np.where(np.isnan(z), np.nan, bare)
     if options.dtm:
         save_raster(folder / "dtm.tif", bare, west, north, cell, wkt)
         made.append("dtm.tif")

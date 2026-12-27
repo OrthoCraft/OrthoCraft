@@ -79,7 +79,9 @@ def read(project: Project, progress=lambda f: None) -> DenseReport | None:
         return None
     wanted = surveyed(project)
     stat = cloud.stat()
-    stamp = json.dumps([stat.st_size, stat.st_mtime_ns, project.crs.unit,
+    from . import classes  # it imports this module
+
+    stamp = json.dumps([stat.st_size, stat.st_mtime_ns, project.crs.unit, classes.version(cloud),
                         [[p.name, p.e, p.n] for p in wanted]])
     cache = cloud.with_name("dense_report.npz")
     found = None

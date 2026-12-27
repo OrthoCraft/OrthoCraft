@@ -18,7 +18,7 @@ from .widgets import button, heading, rule
 # kind: (row colour, text colour, lead)
 STYLES = {WARNING: ("#fff4dc", "#8a5a00", "\u26a0 <b>Warning:</b> "),
           ERROR: ("#fdecea", "#b3261e", "\u2715 <b>Error:</b> "),
-          DONE: ("", theme.STRONG, "\u2713 ")}
+          DONE: ("", "#2f7d4a", "\u2713 ")}
 
 
 class LogView(QWidget):
@@ -54,6 +54,9 @@ class LogView(QWidget):
         self.text.setHtml(f"<table width='100%' cellspacing='0' cellpadding='4'>{rows}</table>")
         self._bottom()
 
+    def retheme(self) -> None:
+        self.reload()
+
     def _bottom(self) -> None:
         bar = self.text.verticalScrollBar()
         bar.setValue(bar.maximum())
@@ -65,6 +68,7 @@ class LogView(QWidget):
     @staticmethod
     def _row(entry: Entry) -> str:
         fill, colour, lead = STYLES.get(entry.kind, ("", "#1f2a22", ""))
+        fill, colour = theme.tone(fill), theme.tone(colour)
         fill = f" bgcolor='{fill}'" if fill else ""
         grey = "style='color:#6b776d; white-space:nowrap'"
         return (f"<tr{fill}><td {grey}>{entry.date}&nbsp;&nbsp;</td>"

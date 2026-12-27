@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QLa
 from photogrammetry.core.project import ROLE_CHECK, ROLE_CONTROL, GroundPoint
 from photogrammetry.pipeline import automark
 
+from . import theme
 from . import actions
 from .popup import shake
 from .state import AppState
@@ -577,8 +578,8 @@ class PointCard(Card):
             return "<span style='color:#8a938b'>not marked</span>"
         miss = f"&nbsp; {self._miss[path]:.1f} px" if path in self._miss else ""
         if path in point.auto:
-            return f"<span style='color:#2f7fe0'>auto{miss}</span>"
-        return f"<span style='color:#2f7d4a'>✓ marked{miss}</span>"
+            return f"<span style='color:{theme.tone('#2f7fe0')}'>auto{miss}</span>"
+        return f"<span style='color:{theme.STRONG}'>✓ marked{miss}</span>"
 
     def _caption(self) -> None:
         moved = self.pending is not None

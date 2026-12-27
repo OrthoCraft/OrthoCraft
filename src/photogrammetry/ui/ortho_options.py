@@ -23,6 +23,10 @@ HELP = {
     "smoothing": "How much the draping surface is smoothed. Needs a dense cloud."
                  "<br><b>Sharp:</b> tighter roof edges. <b>Medium:</b> the standard."
                  "<br><b>Smooth:</b> calmer, softer edges. <b>Off:</b> raw.",
+    "fill_hidden": "Ground beside buildings that no photo could see."
+                   "<br><b>Filled:</b> takes the colour of the ground next to it. It isn't a "
+                   "real picture of that spot.<br><b>Transparent:</b> left empty."
+                   "<br>Both save the outlines in filled_ground.geojson.",
     "dtm": "A ground model with buildings, cars and trees taken off. It is approximate: check "
            "it before using it for design.",
 }
@@ -53,6 +57,8 @@ class OrthoPanel(QWidget):
 
         column.addWidget(rule())
         column.addWidget(QLabel("<b>Orthomosaic</b>"))
+        segment_line(self, column, "fill_hidden", "Hidden\nGround",
+                     ((True, "Filled"), (False, "Transparent")), HELP["fill_hidden"])
         self._box(column, "opaque", "Also a GeoTIFF without transparency")
         self._box(column, "tiles", "Google Maps tiles and KML")
 

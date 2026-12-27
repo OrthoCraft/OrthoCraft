@@ -47,31 +47,55 @@ class Tiles:
 
 def build(xyz: np.ndarray, tile: int = TILE) -> tuple[np.ndarray, Tiles]:
     """(order, tiles): xyz[order] is the cloud arranged in tiles."""
-    rng = np.random.default_rng(0)
     order = np.arange(len(xyz), dtype=np.uint32)
     x, y = xyz[:, 0], xyz[:, 1]
-    done: list[tuple[int, int]] = []
-    waiting = [(0, len(order))]
-    while waiting:  # halve across the longer side until the tiles are small enough
-        first, last = waiting.pop()
-        if last - first <= tile:
-            done.append((first, last))
-            continue
+
+    def halve(span: tuple[int, int]) -> list[tuple[int, int]]:
+        first, last = span
         part = order[first:last]
         px, py = x[part], y[part]
         across = px if np.ptp(px) >= np.ptp(py) else py
         half = (last - first) // 2
         order[first:last] = part[np.argpartition(across, half)]
-        waiting += [(first + half, last), (first, first + half)]
-    done.sort()
-    low, high = np.empty((len(done), 3)), np.empty((len(done), 3))
-    for i, (first, last) in enumerate(done):
-        part = order[first:last]
-        rng.shuffle(part)  # in place: any prefix of a tile is an even sample of it
-        pts = xyz[part]
-        low[i], high[i] = pts.min(axis=0), pts.max(axis=0)
+        return [(first, first + half), (first + half, last)]
+
+    done: list[tuple[int, int]] = []
+    waiting = [(0, len(order))]
+    with ThreadPoolExecutor(_workers()) as pool:
+        while waiting:  # halve across the longer side until the tiles are small enough
+            done += [span for span in waiting if span[1] - span[0] <= tile]
+            big = [span for span in waiting if span[1] - span[0] > tile]
+            waiting = [span for pair in pool.map(halve, big) for span in pair]
+        done.sort()
+        low, high = np.empty((len(done), 3)), np.empty((len(done), 3))
+
+        def mix(i: int) -> None:
+            first, last = done[i]
+            part = order[first:last]
+            # in place: any prefix of a tile is an even sample of it
+            np.random.default_rng(i).shuffle(part)
+            pts = xyz[part]
+            low[i], high[i] = pts.min(axis=0), pts.max(axis=0)
+
+        list(pool.map(mix, range(len(done))))
     start = np.array([first for first, _ in done] + [len(order)], np.int64)
     return order, Tiles(start, low, high)
+
+
+def _workers() -> int:
+    return max(1, min(12, (os.cpu_count() or 2) - 2))  # leave the window some room
+
+
+def take(values: np.ndarray, order: np.ndarray, tiles: Tiles) -> np.ndarray:
+    """values[order], a tile at a time on several threads."""
+    out = np.empty((len(order), *values.shape[1:]), values.dtype)
+
+    def one(i: int) -> None:
+        first, last = int(tiles.start[i]), int(tiles.start[i + 1])
+        out[first:last] = np.take(values, order[first:last], axis=0)
+
+    _each(tiles, one, lambda done: None)
+    return out
 
 
 def _spacing(pts: np.ndarray) -> float:
@@ -101,7 +125,7 @@ def point_sizes(tiles: Tiles, spacing: np.ndarray, eye, focal_px: float,
 
 def _each(tiles: Tiles, one, progress) -> None:
     """one(i) for every tile, several at a time."""
-    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+    with ThreadPoolExecutor(_workers()) as pool:
         jobs = [pool.submit(one, i) for i in range(len(tiles))]
         for done, job in enumerate(as_completed(jobs), 1):
             job.result()

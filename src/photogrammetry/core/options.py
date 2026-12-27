@@ -72,6 +72,7 @@ class DenseOptions:
     cross_check: bool = True  # compare depth maps between photos; about twice the time
     noise: str = "medium"  # off, light, medium, strong: see core.denoise
     thin: bool = True  # fewer points on flat surfaces: see core.thin
+    edge_cleanup: str = "off"  # off, normal, strong: see core.edgeclean
     blend: float = 0.3048  # metres over which fine detail hands over, outside its outline
     # fewer: spaced and thinned like the rest; more: twice as close, flat ground thinned;
     # all: every point measured
@@ -110,6 +111,7 @@ def dense_changed(project) -> bool:
     before.setdefault("thin", now["thin"])
     before["fine_points"] = now["fine_points"]
     before["blend"] = now["blend"]  # fine detail can be added again without a new cloud
+    before["edge_cleanup"] = now["edge_cleanup"]  # applied to the cloud as it is
     return before != now
 
 
@@ -132,6 +134,7 @@ class OrthoOptions:
     grid_laz: bool = False
     grid_spacing: float = 3.0
     dtm: bool = False  # ground model
+    classified_ground: bool = True  # make it from the classified points, when there are some
     dtm_resolution: int = 5  # in ground sample distances
     contour_shp: bool = False
     contour_dxf: bool = False
@@ -140,6 +143,7 @@ class OrthoOptions:
     contour_interval: float = 1.0
     contour_resolution: float = 3.0
     contour_vertices: int = 20  # shorter lines are left out
+    fill_hidden: bool = True  # colour ground no photo could see; False leaves it transparent
 
     @classmethod
     def of(cls, project) -> "OrthoOptions":
@@ -157,7 +161,8 @@ class OrthoOptions:
 def ortho_changed(project) -> bool:
     """Whether the settings differ from those the last orthomosaic was made with."""
     used = project.settings.get("ortho_used")
-    return used is not None and used != asdict(OrthoOptions.of(project))
+    # Settings added since then were not a choice: it was made with their defaults.
+    return used is not None and {**asdict(OrthoOptions()), **used} != asdict(OrthoOptions.of(project))
 
 
 # Gaussian splat training length: (key, title, training steps).

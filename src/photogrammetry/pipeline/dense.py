@@ -20,7 +20,7 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.spatial.transform import Rotation
 
-from ..core import denoise, densereport, georef, thin
+from ..core import classes, denoise, densereport, edgeclean, georef, model3d, thin
 from ..core.area import FINE, FINE_CELL, Area, outlines
 from ..core.options import DenseOptions
 from ..core.project import UNITS, Products, Project, Results
@@ -140,6 +140,7 @@ def run(project: Project, folder: Path, progress, longest: int = 0,
     raw = denoise.raw_path(cloud)
     raw.unlink(missing_ok=True)  # it belongs to the previous run
     denoise.removed_path(cloud).unlink(missing_ok=True)
+    model3d.view_file(cloud).unlink(missing_ok=True)  # what the 3D viewer had prepared
     thin.record_path(cloud).unlink(missing_ok=True)
     made = cloud if options.noise == "off" else raw
     ramp = Area.of(project, origin, FINE, margin=0.0, cell=FINE_CELL) if fine else None
@@ -168,6 +169,10 @@ def run(project: Project, folder: Path, progress, longest: int = 0,
         record["area_outlines"] = len(outlines(project)) if area else 0
         record["fine_outlines"] = len(outlines(project, FINE)) if fine else 0
         thin.record_path(cloud).write_text(json.dumps(record))
+    classes.noise_file(cloud).unlink(missing_ok=True)  # it belongs to the previous cloud
+    if options.edge_cleanup != "off":
+        edgeclean.run(cloud, project.crs.unit, options.edge_cleanup,
+                      lambda f, m: progress(0.99, m))
     if not keep_work:
         shutil.rmtree(work, ignore_errors=True)
     products = Products(**vars(project.products))

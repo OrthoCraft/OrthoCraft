@@ -19,7 +19,8 @@ from photogrammetry.core.project import (ROLE_CHECK, ROLE_CONTROL, ROLE_OFF, ROL
                                          GroundPoint)
 from photogrammetry.pipeline import align, automark
 
-from . import actions
+from . import theme
+from . import actions, control_test
 from .crs_dialog import CrsDialog
 from .image_marker import ImageMarker
 from .point_card import legend_row
@@ -60,7 +61,7 @@ class GcpPage(QWidget):
         delete = button("Delete Selected", self.delete_selected)
         delete.setObjectName("danger")
         bar.addWidget(delete)
-        onward = button("Next", self.next_requested.emit)
+        self.next_button = onward = button("Next", self.next_requested.emit)
         onward.setObjectName("next")
         bar.addWidget(onward)
         self.summary = muted()
@@ -75,6 +76,10 @@ class GcpPage(QWidget):
         self.reoptimize_button = button("Re-optimize", self.reoptimize, primary=True)
         self.reoptimize_button.setObjectName("blue")
         second.addWidget(self.reoptimize_button)
+        self.test_button = button("Test Control", self.test_control)
+        self.test_button.setToolTip("Leave each control point out in turn, to find one that "
+                                    "disagrees with the rest")
+        second.addWidget(self.test_button)
         self.report_button = button("View Quality Report", self.report_requested.emit)
         self.report_button.hide()  # shown while the calibration matches the marks
         second.addWidget(self.report_button)
@@ -186,6 +191,10 @@ class GcpPage(QWidget):
             ["Point", "Marks", f"Northing ({u})", f"Easting ({u})", f"Elevation ({u})", "Role",
              "Acc. H", "Acc. V", "Description", f"East off ({u})", f"North off ({u})",
              f"Height off ({u})", "Miss (px)"])
+        self.table.horizontalHeaderItem(ACC_H).setToolTip(
+            "How accurate the survey of this point is, in each of easting and northing")
+        self.table.horizontalHeaderItem(ACC_V).setToolTip(
+            "How accurate the survey of this point is in height")
         self.table.setRowCount(len(project.points))
         problems = 0
         for row, p in enumerate(project.points):
@@ -259,9 +268,10 @@ class GcpPage(QWidget):
             self._seen_results = key
             self.view.setCurrentIndex(1 if aligned else 0)
         self.view.setVisible(aligned)
-        self.reoptimize_button.setVisible(
-            aligned and self.state.path is not None
-            and align.has_alignment(align.work_folder(self.state.path)))
+        calibrated = (aligned and self.state.path is not None
+                      and align.has_alignment(align.work_folder(self.state.path)))
+        self.reoptimize_button.setVisible(calibrated)
+        self.test_button.setVisible(calibrated)
         self._set_view(int(aligned and self.view.currentData() == "errors"))
         self._show_accuracy()
 
@@ -303,6 +313,23 @@ class GcpPage(QWidget):
 
     def reoptimize(self) -> None:
         actions.reoptimize(self.state, self)
+
+    def retheme(self) -> None:
+        self.refresh()
+        self._show_marks()
+
+    def test_control(self) -> None:
+        rows = control_test.run(self.state, self)
+        if rows is None:
+            return
+        window = control_test.ControlTestWindow(rows, self.state.project.crs.unit, self)
+        if window.exec() != QDialog.DialogCode.Accepted or (name := window.point()) is None:
+            return
+        self._select_name(name)
+        if window.action == "off":
+            point = next(p for p in self.state.project.points if p.name == name)
+            self._set_role(point, ROLE_OFF)
+            self.reoptimize()
 
     def _miss_limit(self) -> float:
         misses = sorted(m for r in self.state.project.results.points.values() for m in r.marks.values())
@@ -557,7 +584,7 @@ class GcpPage(QWidget):
                     color, tip = FEW_COLOR, f"Needs at least {ENOUGH} marks"
                 else:
                     tip = "Not marked yet"
-            item.setData(Qt.ItemDataRole.BackgroundRole, QColor(color) if color else None)
+            item.setData(Qt.ItemDataRole.BackgroundRole, QColor(theme.tone(color)) if color else None)
             item.setToolTip(tip)
         self.table.blockSignals(False)
 
@@ -575,7 +602,7 @@ class GcpPage(QWidget):
                 text += f"  ⚠ {off:,.1f} {unit} off"
             item.setText(text)
             item.setToolTip("" if off is None else "This mark disagrees with the others")
-            item.setData(Qt.ItemDataRole.ForegroundRole, None if off is None else QColor(BAD_TEXT))
+            item.setData(Qt.ItemDataRole.ForegroundRole, None if off is None else QColor(theme.tone(BAD_TEXT)))
         text = self._readiness(len(bad))
         if close:
             text += (f"  ⚠ Clicks close together on {', '.join(close[:4])}"

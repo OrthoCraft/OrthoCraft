@@ -28,6 +28,7 @@ FEATHER = 3  # pixels
 LARGEST = 36_000_000  # pixels in one edit
 EDITS = "mosaic_edits"  # folder beside the orthomosaic with what each edit replaced
 GENERATED = "generated_areas.geojson"  # outlines of what generative fill made up
+FILLED = "filled_ground.geojson"  # outlines of ground no photo could see: see ortho._fill_hidden
 WIDEST = 3000  # pixels: generative fill turns to mush beyond this
 CONTEXT = 2  # how much wider than the area the model looks
 
@@ -357,6 +358,7 @@ def forget(folder: Path) -> None:
     """A new orthomosaic replaces the old one and whatever had been edited in it."""
     shutil.rmtree(folder / EDITS, ignore_errors=True)
     (folder / GENERATED).unlink(missing_ok=True)
+    (folder / FILLED).unlink(missing_ok=True)
 
 
 def _grown(outline, distance: float) -> np.ndarray:

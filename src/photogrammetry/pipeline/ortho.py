@@ -12,19 +12,22 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from functools import partial
+
 import numpy as np
-from osgeo import gdal
+from osgeo import gdal, ogr
 from PIL import Image
 from scipy import ndimage
 from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
 
 from ..core.preview import calibration_key
-from ..core import adjust as ba, georef
+from ..core import classes, adjust as ba, georef
 from ..core.changes import DENSE_STALE
 from ..core.options import OrthoOptions
 from ..core.project import ROLE_CONTROL, UNITS, Products, Project, Results
@@ -182,6 +185,7 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
     mosaic_file = Path(name)
     mosaic = np.memmap(mosaic_file, np.uint8, "w+", shape=(height, width, 3))
     total = np.zeros(ground.shape, np.float32)
+    filled = []
     try:
         with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as pool:
             for i, camera in enumerate(cameras):
@@ -203,8 +207,8 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
                     total[window] += weight
         if dense:
             woods = ndimage.binary_dilation(tree > 0, iterations=max(int(1 / (STEP * pixel)), 1))
-            _fill_hidden(mosaic, ground, trusted & (overlap > 0) & ~clear & ~woods,
-                         int(round(2.0 / (STEP * pixel))))
+            filled = _fill_hidden(mosaic, ground, trusted & (overlap > 0) & ~clear & ~woods,
+                                  int(round(2.0 / (STEP * pixel))))
         progress(0.85, "Saving the orthomosaic")
         corner = origin[:2] + np.array([west, north]) / unit
         wkt = georef.wkt(project.crs)
@@ -218,9 +222,12 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
             return products, results
         ortho, unfinished = out / "orthomosaic.tif", out / "orthomosaic.new.tif"
         _save_mosaic(unfinished, mosaic, total > 0, corner, pixel / unit, wkt,
-                     lambda f: progress(0.85 + 0.12 * f, "Saving the orthomosaic"))
+                     lambda f: progress(0.85 + 0.12 * f, "Saving the orthomosaic"),
+                     () if options.fill_hidden else filled)
         _replace(unfinished, ortho)
         mosaic_edit.forget(out)
+        _save_filled(out / mosaic_edit.FILLED, filled, corner, pixel / unit, project.crs.epsg,
+                     options.fill_hidden)
         wanted = max(results.gsd * options.resolution if options.resolution else options.custom,
                      results.gsd)
         if wanted > 1.001 * results.gsd:  # drawn at full detail, then averaged down
@@ -247,7 +254,8 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
     low = origin[:2] + surface.low / unit
     high = origin[:2] + surface.high / unit
     outputs.write(options, out, sample, low, high, results.gsd, wkt, unit, project.crs.unit,
-                  lambda f, m: progress(0.98 + 0.02 * f, m))
+                  lambda f, m: progress(0.98 + 0.02 * f, m),
+                  partial(classes.ground_grid, project) if options.classified_ground else None)
 
     products = Products(**vars(project.products))
     products.orthomosaic, products.overlap = str(ortho), str(counts)
@@ -584,9 +592,11 @@ def _draw(pool, mosaic, camera, gain, window, uv, weight, total, shrink: int = 1
     list(pool.map(draw, corners))
 
 
-def _fill_hidden(mosaic, ground, unseen, around: int) -> None:
+def _fill_hidden(mosaic, ground, unseen, around: int) -> list[tuple[int, int, np.ndarray]]:
     """Ground that no photo can see (it is beside a building, on the side away from the flight)
-    takes the colour of the nearest ground that can be seen, instead of a copy of the roof."""
+    takes the colour of the nearest ground that can be seen, instead of a copy of the roof.
+    Returns (top row, left column, which pixels) for every place filled."""
+    made = []
     around = max(around, 3)
     low = ground < ndimage.maximum_filter(ground, 2 * around + 1) - 1.5  # well below a neighbour
     # A strip half a metre wide along an edge is left as drawn: filling it paints a grey smear.
@@ -615,9 +625,38 @@ def _fill_hidden(mosaic, ground, unseen, around: int) -> None:
         filled = ndimage.gaussian_filter(filled, (20, 20, 0))  # soften the streaks
         patch[fill] = (filled[fill] + 0.5).astype(np.uint8)
         mosaic[pixels] = patch
+        made.append((top * STEP, left * STEP, fill))
+    return made
 
 
-def _save_mosaic(path: Path, mosaic, covered, corner, cell: float, wkt: str, progress) -> None:
+def _save_filled(path: Path, filled, corner, cell: float, epsg: int | None, shown: bool) -> None:
+    """Keep the outlines of the filled ground, along the pixels' own edges."""
+    features = []
+    for top, left, fill in filled:
+        tall, wide = fill.shape
+        mask = gdal.GetDriverByName("MEM").Create("", wide, tall, 1, gdal.GDT_Byte)
+        mask.SetGeoTransform((corner[0] + left * cell, cell, 0, corner[1] - top * cell, 0, -cell))
+        band = mask.GetRasterBand(1)
+        band.WriteArray(fill.astype(np.uint8))
+        source = ogr.GetDriverByName("MEM").CreateDataSource("")
+        layer = source.CreateLayer("filled", None, ogr.wkbPolygon)
+        gdal.Polygonize(band, band, layer, -1)
+        for feature in layer:
+            shape = json.loads(feature.GetGeometryRef().ExportToJson(["COORDINATE_PRECISION=6"]))
+            features.append({"type": "Feature", "geometry": shape, "properties": {
+                "made": "filled ground", "shown": "filled" if shown else "transparent"}})
+    if not features:
+        path.unlink(missing_ok=True)
+        return
+    data = {"type": "FeatureCollection", "features": features}
+    if epsg:
+        data["crs"] = {"type": "name", "properties": {"name": f"urn:ogc:def:crs:EPSG::{epsg}"}}
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _save_mosaic(path: Path, mosaic, covered, corner, cell: float, wkt: str, progress,
+                 clear=()) -> None:
+    """clear: places left transparent, as _fill_hidden gives them."""
     height, width = mosaic.shape[:2]
     gdal.SetConfigOption("GDAL_NUM_THREADS", "ALL_CPUS")
     ds = gdal.GetDriverByName("GTiff").Create(
@@ -631,6 +670,10 @@ def _save_mosaic(path: Path, mosaic, covered, corner, cell: float, wkt: str, pro
     for r in range(0, seen.shape[0] - 1, rows):
         alpha = ((_stretch(seen[r:r + rows + 1]) >= 0.5) * np.uint8(255))
         top = r * STEP
+        for first, left, fill in clear:
+            a, b = max(first, top), min(first + len(fill), top + len(alpha))
+            if a < b:
+                alpha[a - top:b - top, left:left + fill.shape[1]][fill[a - first:b - first]] = 0
         for band in range(3):
             ds.GetRasterBand(band + 1).WriteArray(
                 np.where(alpha, mosaic[top:top + len(alpha), :, band], 0).astype(np.uint8), 0, top)

@@ -15,8 +15,10 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import asdict, replace
+from datetime import datetime
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 from scipy.spatial import Delaunay, QhullError, cKDTree
@@ -24,6 +26,7 @@ from scipy.spatial import Delaunay, QhullError, cKDTree
 from ..core import adjust as ba, georef
 from ..core import crs as crs_mod
 from ..core.options import CalibrationOptions
+from ..core import lenses as lenses_mod
 from ..core import preflight
 from ..core import photos as photos_mod
 from ..core.changes import snapshot
@@ -38,7 +41,17 @@ CORRIDOR_NEIGHBOURS = 16
 FREE_NEIGHBOURS = 60
 MAX_POINTS = 60_000  # tie points kept for the adjustment
 _CELLS = (8, 6)  # parts of each photo that each want their own tie points
-_DIAGONAL_35MM = math.hypot(36, 24)
+
+
+@dataclass
+class ControlMiss:
+    """One control point tested against the others, in project units."""
+
+    name: str
+    across: float | None  # None when it has too few marks to test
+    height: float | None
+    position_off: bool
+    height_off: bool
 
 
 def work_folder(project_path: Path) -> Path:
@@ -81,17 +94,9 @@ def run(project: Project, folder: Path, progress) -> tuple[Products, Results]:
         root = Path(os.path.commonpath([str(Path(p.path).parent) for p in photos]))
     except ValueError as exc:
         raise ValueError("The photos need to be on the same drive.") from exc
-    images, lenses, keys = [], [], {}
-    for p in photos:
-        if p.focal_35 is None:
-            read = photos_mod.read_photo(p.path)
-            p.focal_35 = read.focal_35
-        focal = (p.focal_35 / _DIAGONAL_35MM if p.focal_35 else 1.2 * 0.8) * math.hypot(p.width, p.height)
-        key = (p.camera, p.width, p.height, p.focal_35)
-        if key not in keys:
-            keys[key] = len(lenses)
-            lenses.append([focal, focal, p.width / 2, p.height / 2, 0, 0, 0, 0])
-        images.append({"name": Path(p.path).relative_to(root).as_posix(), "group": keys[key]})
+    groups, lenses = lenses_mod.group(photos)
+    images = [{"name": Path(p.path).relative_to(root).as_posix(), "group": g, "serial": p.serial}
+              for p, g in zip(photos, groups)]
 
     started = time.monotonic()
     options = CalibrationOptions.of(project)
@@ -278,6 +283,28 @@ def _engine(folder: Path, progress, job: str = "job.json") -> None:
 # Tying it to the ground --------------------------------------------------
 
 def optimize(project: Project, folder: Path, progress) -> tuple[Products, Results]:
+    fit = _fit(project, folder, progress)
+    job, block, cs = fit.job, fit.block, project.crs
+    progress(0.96, "Measuring errors")
+    products, results = _report(project, folder, block, fit.spread, fit.colour, fit.photos,
+                                fit.origin, fit.marks, fit.points, fit.locate,
+                                float(job["lenses"][0][0]), progress)
+    # Matching settings are those of the run; refinement settings are today's.
+    results.options = {**asdict(fit.options), **{k: v for k, v in job.get("options", {}).items()
+                                                 if k not in _REFINE and k != "pipeline"}}
+    results.intersections = fit.intersections
+    results.geoid = cs.geoid or ""
+    serials = {x["name"]: x.get("serial") for x in job["images"]}
+    found = [serials.get(str(n)) for n in fit.names]
+    if None not in found:  # aligned since lenses were told apart by serial number
+        results.serials = [next(s for s, g in zip(found, fit.group) if g == k)
+                           for k in range(len(block.lens))]
+    results.seconds = job.get("seconds")
+    return products, results
+
+
+def _fit(project: Project, folder: Path, progress) -> SimpleNamespace:
+    """Fit the aligned cameras to the marks and control: everything short of reporting it."""
     progress(0.0, "Reading the alignment")
     with np.load(folder / "model.npz") as data:
         model = {k: data[k] for k in data.files}
@@ -391,13 +418,7 @@ def optimize(project: Project, folder: Path, progress) -> tuple[Products, Result
     if accurate and (problem := preflight.method_problem(project)):
         raise ValueError(problem)
     external = "high" if accurate else options.external
-    floor_h, floor_v = {"low": (2.0, 3.0), "high": (0.02, 0.03)}.get(external, (0.5, 0.75))
-    # A photo without an RTK fix claims centimetres it doesn't have: never trust it closely.
-    loose = {p.path for p in photos_mod.unfixed(photos)}
-    floors = [(max(floor_h, 0.5), max(floor_v, 0.75)) if p.path in loose else (floor_h, floor_v)
-              for p in photos]
-    tag_sigma = np.array([[max(p.acc_h or 2.0, h)] * 2 + [max(p.acc_v or 4.0, v)]
-                          for p, (h, v) in zip(photos, floors)])
+    tag_sigma = _tag_sigma(photos, external)
     free, trust = np.ones(9, bool), 1.0
     if options.internal == "leading":  # focal length and main distortion only
         free = np.array([True, True, False, False, True, False, False, False, False])
@@ -440,15 +461,105 @@ def optimize(project: Project, folder: Path, progress) -> tuple[Products, Result
     block.held_point = number[block.held_point]
     block, spread = ba.adjust(block, centres, lambda f: progress(0.55 + 0.4 * f, "Refining"))
 
-    progress(0.96, "Measuring errors")
-    products, results = _report(project, folder, block, spread, colour, photos, origin, marks,
-                                points, locate, float(job["lenses"][0][0]), progress)
-    # Matching settings are those of the run; refinement settings are today's.
-    results.options = {**asdict(options), **{k: v for k, v in job.get("options", {}).items()
-                                             if k not in _REFINE and k != "pipeline"}}
-    results.intersections = intersections
-    results.seconds = job.get("seconds")
-    return products, results
+    return SimpleNamespace(job=job, options=options, names=model["names"], group=group,
+                           block=block, spread=spread, centres=centres, colour=colour,
+                           photos=photos, origin=origin, marks=marks, points=points,
+                           locate=locate, intersections=intersections)
+
+
+# Testing the control -------------------------------------------------------
+
+LEAST_CONTROL = 4  # leaving one out must still leave three
+
+
+def control_test(project: Project, folder: Path, progress) -> list[ControlMiss]:
+    """Leave each control point out in turn and see where the others put it.
+
+    A point that lands far from its survey value is the odd one out. It pulls its
+    neighbours' misses up with it, so it is set aside and the rest are tested again.
+    """
+    control = [p for p in project.points if p.role == ROLE_CONTROL]
+    enough = [p for p in control if len(p.marks) >= 2]
+    if len(enough) < LEAST_CONTROL:
+        raise ValueError(f"Test Control needs at least {LEAST_CONTROL} control points, "
+                         "each marked on 2 photos.")
+    fit = _fit(project, folder, lambda f, m: progress(0.3 * f, m))
+    unit = UNITS[project.crs.unit]
+    number = {}  # which block point each control point became
+    for p in enough:
+        at = (np.array([p.e, p.n, p.z]) - fit.origin) * unit
+        number[p.name] = int(fit.block.held_point[np.linalg.norm(fit.block.held_xyz - at, axis=1).argmin()])
+    gsd = _gsd(fit.block) / unit
+    found, aside = {}, []
+    for turn in range(3):
+        trying = [n for n in number if n not in aside]
+        for i, name in enumerate(trying):
+            progress(0.3 + 0.7 * (turn + i / len(trying)) / (turn + 1),
+                     f"Leaving out {name} ({i + 1} of {len(trying)})")
+            out = [number[n] for n in (*aside, name)]
+            found[name] = _left_out(fit, number[name], out) / unit
+        worst = judge({n: found[n] for n in trying}, gsd)
+        if not worst or len(trying) <= LEAST_CONTROL:
+            break
+        aside.append(worst[0])
+    limits = limits_for({n: m for n, m in found.items() if n not in aside}, gsd)
+    rows = []
+    for p in control:
+        if p.name not in found:
+            rows.append(ControlMiss(p.name, None, None, False, False))
+            continue
+        across, height = float(np.hypot(*found[p.name][:2])), float(found[p.name][2])
+        rows.append(ControlMiss(p.name, across, height, across > limits[0], abs(height) > limits[1]))
+    return rows
+
+
+def limits_for(misses: dict, gsd: float) -> tuple[float, float]:
+    """How far across and in height a left-out point may land before it is doubted."""
+    values = np.abs(np.array(list(misses.values())))
+    across, height = np.hypot(values[:, 0], values[:, 1]), values[:, 2]
+    return (max(3.5 * float(np.median(across)), 5 * gsd),
+            max(3.5 * float(np.median(height)), 9 * gsd))
+
+
+def judge(misses: dict, gsd: float) -> list[str]:
+    """Names over the limits, the worst first."""
+    limits = limits_for(misses, gsd)
+    over = {n: max(float(np.hypot(*m[:2])) / limits[0], abs(float(m[2])) / limits[1])
+            for n, m in misses.items()}
+    return sorted((n for n, v in over.items() if v > 1), key=lambda n: -over[n])
+
+
+def _left_out(fit, point: int, out: list[int]) -> np.ndarray:
+    """Where the block puts `point` without the survey values of `out`, less its own (metres)."""
+    block = ba.Block(**vars(fit.block))
+    keep = ~np.isin(block.held_point, out)
+    block.held_point = block.held_point[keep]
+    block.held_xyz, block.held_sigma = block.held_xyz[keep], block.held_sigma[keep]
+    block, _ = ba.adjust(block, fit.centres, iterations=30)
+    cam = block.obs_cam[block.obs_point == point]
+    xy = block.obs_xy[block.obs_point == point]
+    seen = ba.triangulate(block.R[cam], block.C[cam], block.lens[block.group[cam]], xy)
+    at = seen[0] if seen else block.X[point]
+    return at - fit.block.held_xyz[list(fit.block.held_point).index(point)]
+
+
+def _gsd(block: ba.Block) -> float:
+    """Ground size of a pixel, metres."""
+    tie = ~np.isin(block.obs_point, block.held_point)
+    ground = block.X[np.unique(block.obs_point[tie])]
+    height = float(np.median(block.C[:, 2]) - np.median(ground[:, 2]))
+    return height / float(block.lens[0, :2].mean())
+
+
+def _tag_sigma(photos, external: str) -> np.ndarray:
+    """How closely each camera is held to its GPS position: (photos, 3) metres."""
+    floor_h, floor_v = {"low": (2.0, 3.0), "high": (0.02, 0.03)}.get(external, (0.5, 0.75))
+    # A photo without an RTK fix claims centimetres it doesn't have: never trust it closely.
+    loose = {p.path for p in photos_mod.unfixed(photos)}
+    floors = [(max(floor_h, 0.5), max(floor_v, 0.75)) if p.path in loose else (floor_h, floor_v)
+              for p in photos]
+    return np.array([[max(p.acc_h or 2.0, h)] * 2 + [max(p.acc_v or 4.0, v)]
+                     for p, (h, v) in zip(photos, floors)])
 
 
 def _report(project, folder, block, spread, colour, photos, origin, marks, points, locate,
@@ -502,6 +613,7 @@ def _report(project, folder, block, spread, colour, photos, origin, marks, point
     results.shift = shift.tolist() if block.shift_sigma is not None else None
     results.model = {"origin": origin.tolist(), "lenses": block.lens.tolist()}
     results.inputs, results.used = fingerprint(project), snapshot(project)
+    results.made = datetime.now().isoformat(timespec="minutes")
 
     products = Products(**vars(project.products))
     cloud = folder / "sparse_cloud.las"

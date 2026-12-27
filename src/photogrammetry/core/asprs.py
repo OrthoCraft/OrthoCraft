@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .changes import DENSE_STALE
+from .changes import DENSE_STALE, as_calibrated
 from .project import ROLE_CHECK, UNITS, GroundPoint, Project
 
 SETTING = "asprs_classes"  # {"h": cm, "v": cm}: the accuracy classes aimed for
@@ -90,15 +90,19 @@ def _concerns(names, errors: dict[str, np.ndarray], survey: float,
 def assess(project: Project, cloud: dict[str, float | None] | None = None) -> Assessment:
     """cloud: the dense cloud's height at each surveyed point, if there is a dense cloud."""
     cm = UNITS[project.crs.unit] * 100
+    role = {p.name: p.role for p in project.points}
+    project = as_calibrated(project)
     stale = cloud is not None and bool(project.settings.get(DENSE_STALE))
     used, found, held = project.results.used, [], []
     for p in project.points:
         result = project.results.points.get(p.name)
-        if p.role != ROLE_CHECK or result is None:
+        if result is None:
             continue
-        at = used.get(p.name, {}).get("at")
-        if at and at[0] == "control":  # its role changed since: not an independent check
-            held.append(p.name)
+        if p.role != ROLE_CHECK:
+            # Marked Check since, but fitted to: not an independent check.
+            if role.get(p.name) == ROLE_CHECK and used.get(p.name):
+                if used[p.name]["at"][0] == "control":
+                    held.append(p.name)
             continue
         e, n, z = np.subtract(result.computed, (p.e, p.n, p.z))
         if cloud is not None:
@@ -121,7 +125,8 @@ def assess(project: Project, cloud: dict[str, float | None] | None = None) -> As
 
     out.horizontal = tested([p for p, *_ in found],
                             {"easting": [x[1] for x in found], "northing": [x[2] for x in found]},
-                            [p.acc_h for p, *_ in found], target["h"])
+                            # Acc. H is in each of easting and northing; RMSE_H combines them.
+                            [p.acc_h * math.sqrt(2) for p, *_ in found], target["h"])
     high = [x for x in found if x[3] is not None]
     if high:
         out.vertical = tested([x[0] for x in high], {"height": [x[3] for x in high]},

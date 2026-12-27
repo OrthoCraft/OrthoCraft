@@ -42,8 +42,8 @@ def test_units_and_three_dimensions():
     a = asprs.assess(project)
     foot = 100 * 1200 / 3937
     assert a.horizontal.fit == pytest.approx(0.5 * foot)
-    assert a.horizontal.survey == pytest.approx(0.05 * foot)
-    assert a.rmse_3d == pytest.approx(foot * math.sqrt(0.25 + 0.04 + 2 * 0.05 ** 2))
+    assert a.horizontal.survey == pytest.approx(0.05 * math.sqrt(2) * foot)  # E and N
+    assert a.rmse_3d == pytest.approx(foot * math.sqrt(0.25 + 0.04 + 3 * 0.05 ** 2))
     assert a.starting
 
 

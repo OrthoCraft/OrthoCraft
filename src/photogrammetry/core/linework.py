@@ -212,7 +212,7 @@ def midpoint(f: Feature, i: int, tol: float) -> list:
 # Where an elevation came from. "" is for lines from before it was recorded.
 TYPED = "typed"
 SOURCES = {"cloud": "Dense cloud", "surface": "Surface model", "sparse": "Sparse cloud",
-           "line": "Another line", "between": "Between its neighbours", "offset": "Offset line",
+           "line": "Another line", "edge": "Traced edge", "between": "Between its neighbours", "offset": "Offset line",
            TYPED: "Typed", "": "Not recorded"}
 
 

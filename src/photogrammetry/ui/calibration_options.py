@@ -124,7 +124,7 @@ class CalibrationPanel(QWidget):
                    "Focal length and lens distortion.")
         self.fixed_warning = QLabel("Fixed can put heights off by a foot or more. Use Low "
                                     "unless you trust the lens values.", wordWrap=True)
-        self.fixed_warning.setStyleSheet("color: #8a5a00; font-weight: 600;")
+        self.fixed_warning.setProperty("tone", "warn")
         grid.addWidget(self.fixed_warning, grid.rowCount(), 0, 1, 2)
         self._on_off(grid, "joint_control", "Joint Optimization",
                      "Solves the camera internals and the control points together. "

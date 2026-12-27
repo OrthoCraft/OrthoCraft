@@ -14,7 +14,7 @@ from scipy.ndimage import gaussian_filter, map_coordinates
 
 from . import crs as crs_mod
 from .model3d import offset_path
-from .project import (ROLE_CHECK, ROLE_CONTROL, UNITS, CameraResult, Feature, GroundPoint, Photo,
+from .project import (PROJECT_SUFFIX, ROLE_CHECK, ROLE_CONTROL, UNITS, CameraResult, Feature, GroundPoint, Photo,
                       PointResult, Products, Project, Results)
 from .raster import write_geotiff
 
@@ -104,7 +104,7 @@ def build(folder: str | Path) -> Path:
     line("EDGE-PAVEMENT", "line", [(x, 320) for x in range(5, 800, 79)])
     line("BUILDING", "polygon", [(300, 390), (430, 390), (430, 470), (300, 470)])
 
-    out = folder / "sample.pgproj"
+    out = folder / f"sample{PROJECT_SUFFIX}"
     project.save(out)
     return out
 

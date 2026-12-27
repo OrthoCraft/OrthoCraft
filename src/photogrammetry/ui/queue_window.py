@@ -97,10 +97,6 @@ class QueueWindow(QWidget):
         self._clock.timeout.connect(self._tick)
         self.setObjectName("queue")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.setStyleSheet(
-            f"QWidget#queue {{ background: {theme.PAGE}; }}"
-            f"QFrame#job {{ background: {theme.SOFT}; border: 1px solid {theme.BORDER}; "
-            "border-radius: 10px; }")
         self.setWindowTitle(JOB)
         self.setFixedWidth(660)
         self._outer = QVBoxLayout(self)
@@ -159,7 +155,8 @@ class QueueWindow(QWidget):
         grid.setColumnStretch(1, 1)
         digit = QLabel(str(number))
         digit.setFixedWidth(26)
-        digit.setStyleSheet(f"font-size: 15pt; font-weight: 600; color: {theme.STRONG};")
+        digit.setStyleSheet("font-size: 15pt; font-weight: 600;")
+        digit.setProperty("tone", "strong")
         grid.addWidget(digit, 0, 0, 2, 1)
         name = QLabel(f"<b>{title}</b>")
         name.setStyleSheet("font-size: 11pt;")
@@ -198,7 +195,7 @@ class QueueWindow(QWidget):
         if changed_points(self.state.project):
             note = QLabel("⚠ Points or marks changed since the calibration. The queue uses the "
                           "calibration as it is. Re-optimize first to include them.", wordWrap=True)
-            note.setStyleSheet("color: #8a5a00; font-weight: 600;")
+            note.setProperty("tone", "warn")
             column.addWidget(note)
         frame = QFrame(objectName="job")
         grid = QGridLayout(frame)
@@ -210,8 +207,7 @@ class QueueWindow(QWidget):
         self.at.setDisplayFormat("h:mm AP")
         self.at.setButtonSymbols(QTimeEdit.ButtonSymbols.NoButtons)
         self.at.setFixedWidth(84)
-        self.at.setStyleSheet(f"QTimeEdit {{ background: {theme.CARD}; border: 1px solid "
-                              f"{theme.BORDER}; border-radius: 8px; padding: 5px 8px; }}")
+        self.at.setObjectName("at")
         self.at.hide()
         self.when.currentIndexChanged.connect(lambda i: self.at.setVisible(i == 1))
         self.after = ChipRow(AFTER)

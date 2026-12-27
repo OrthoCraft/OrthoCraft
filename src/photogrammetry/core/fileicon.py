@@ -1,0 +1,50 @@
+"""Give .pxlc files the logo in Windows Explorer and open them on a double-click.
+
+For this Windows user only. .pgproj files aren't touched.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+from pathlib import Path
+
+from .project import PROJECT_SUFFIX
+
+ICON = Path(__file__).resolve().parent.parent / "resources" / "project-file.ico"
+RUN = Path(__file__).resolve().parents[3] / "run.cmd"  # sets up the environment first
+KIND = "pixelChaser.Project"
+CLASSES = r"Software\Classes"
+
+
+def register(classes: str = CLASSES, home: Path | None = None) -> bool:
+    """True if anything changed. The icon is copied somewhere that stays put."""
+    import winreg
+
+    home = home or Path(os.environ["LOCALAPPDATA"]) / "pixelChaser"
+    icon = home / ICON.name
+    changed = not icon.exists() or icon.read_bytes() != ICON.read_bytes()
+    if changed:
+        home.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ICON, icon)
+    wanted = [(PROJECT_SUFFIX, KIND), (KIND, "pixelChaser project"),
+              (rf"{KIND}\DefaultIcon", f"{icon},0")]
+    if RUN.exists():
+        wanted.append((rf"{KIND}\shell\open\command", f'"{RUN}" "%1"'))
+    for key, value in wanted:
+        path = rf"{classes}\{key}"
+        try:
+            now = winreg.QueryValue(winreg.HKEY_CURRENT_USER, path)
+        except OSError:
+            now = None
+        if now != value:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, path) as handle:
+                winreg.SetValueEx(handle, None, 0, winreg.REG_SZ, value)
+            changed = True
+    return changed
+
+
+def refresh_explorer() -> None:
+    import ctypes
+
+    ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)  # associations changed

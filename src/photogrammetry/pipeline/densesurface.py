@@ -10,6 +10,8 @@ from pathlib import Path
 import numpy as np
 from scipy import ndimage
 
+from ..core import classes
+
 CELL = 0.04  # metres
 MOST = 80_000_000  # cells; larger sites get larger cells
 TOP = 0.08  # metres below a cell's highest point that still count as its surface
@@ -21,8 +23,13 @@ def _chunks(path: Path, origin: np.ndarray, unit: float, extra: np.ndarray):
     import laspy
 
     with laspy.open(path) as reader:
+        marked = classes.noise(path, reader.header.point_count)  # strays stay out
+        done = 0
         for c in reader.chunk_iterator(2_000_000):
             points = np.column_stack([np.asarray(c.x), np.asarray(c.y), np.asarray(c.z)])
+            if marked is not None:
+                points = points[~marked[done:done + len(c)]]
+            done += len(c)
             yield (points - origin) * unit
     if len(extra):
         yield extra

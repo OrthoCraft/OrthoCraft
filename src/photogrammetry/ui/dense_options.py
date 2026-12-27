@@ -8,7 +8,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from photogrammetry.core import area, denoise
+from photogrammetry.core import area, classes, denoise, edgeclean
 from photogrammetry.core.denoise import raw_path
 from photogrammetry.core.preview import ORTHO_STALE
 from photogrammetry.core.options import DENSITIES, ENGINES, DenseOptions
@@ -24,6 +24,7 @@ LABEL_WIDTH = 86
 SCALES = ((1.0, "1"), (0.5, "1/2"), (0.25, "1/4"), (0.125, "1/8"))
 MATCHES = tuple((n, str(n)) for n in range(2, 7))
 NOISE = (("off", "Off"), ("light", "Light"), ("medium", "Medium"), ("strong", "Strong"))
+CLEANUP = (("off", "Off"), ("normal", "Normal"), ("strong", "Strong"))
 WINDOWS = ((7, "7 \u00d7 7"), (9, "9 \u00d7 9"), (11, "11 \u00d7 11"))
 HELP = {
     "engine": "The program that measures depth.<br><b>OpenMVS:</b> faster and less noisy. Large "
@@ -42,6 +43,10 @@ HELP = {
     "noise": "Removes loose points and small clusters floating above or below surfaces."
              "<br><b>Medium:</b> roofs and most sites.<br><b>Strong:</b> also drops small "
              "separate things, such as wires and thin branches.<br><b>Off:</b> every point.",
+    "edge_cleanup": "Marks stray points near edges and surfaces as noise (class 7), so they "
+                    "stay out of the surface model, orthomosaic and linework heights. No point is "
+                    "moved or deleted.<br><b>Normal:</b> clear strays.<br><b>Strong:</b> more, "
+                    "and may take thin things such as wires.<br><b>Off:</b> unmarks them all.",
     "thin": "<b>On:</b> fewer points on flat roads, slabs and roofs, and a moderate cut in "
             "vegetation. Every point stays at kerbs, eaves and corners. Much smaller files."
             "<br><b>Off:</b> evenly spaced points everywhere.",
@@ -104,6 +109,7 @@ class DensePanel(QWidget):
         segment_line(self, column, "min_matches", "Minimum\nMatches", MATCHES)
         segment_line(self, column, "cross_check", "Cross-Check", ((False, "Off"), (True, "On")))
         segment_line(self, column, "noise", "Noise\nFiltering", NOISE)
+        segment_line(self, column, "edge_cleanup", "Edge\nCleanup", CLEANUP)
         segment_line(self, column, "thin", "Thin Flat\nAreas", ((False, "Off"), (True, "On")))
         line = QHBoxLayout()
         label = muted("Area")
@@ -138,8 +144,8 @@ class DensePanel(QWidget):
                               "those points into the cloud you have.")
         column.addWidget(self.patch)
         self.apply = button("Apply to Current Cloud", self._apply)
-        self.apply.setToolTip("Filters the cloud you have, without running it again. The "
-                              "unfiltered points are kept, so you can change your mind.")
+        self.apply.setToolTip("Applies Noise Filtering and Edge Cleanup to the cloud you have, "
+                              "without running it again. You can change them back.")
         column.addWidget(self.apply)
         self.note = muted()
         column.addWidget(self.note)
@@ -174,22 +180,46 @@ class DensePanel(QWidget):
         path = self.state.project.products.dense
         return Path(path) if path and Path(path).exists() else None
 
+    def _wanted(self, cloud: Path) -> tuple[bool, bool]:
+        """(noise filtering differs from the cloud's, edge cleanup differs)."""
+        project = self.state.project
+        options = DenseOptions.of(project)
+        used = project.settings.get("dense_used", {}).get("noise", "off")
+        # Only clouds that still have their unfiltered copy can be filtered again.
+        return (raw_path(cloud).exists() and options.noise != used,
+                options.edge_cleanup != classes.noise_level(cloud)[0])
+
     def _apply(self) -> None:
         cloud, project = self._cloud(), self.state.project
-        if cloud is None:
+        if cloud is None or self.state.processing:
             return
         options = DenseOptions.of(project)
         unit = UNITS[project.crs.unit]
         spacing = options.spacing(project.results.gsd) * unit if project.results.gsd else 0.0
-        counts = run_task(self, "Filtering the dense cloud",
-                          lambda p: denoise.refilter(cloud, options.noise, unit, spacing, p))
-        if counts is None:
+        refilter, clean = self._wanted(cloud)
+        said = []
+        if refilter:
+            counts = run_task(self, "Filtering the dense cloud",
+                              lambda p: denoise.refilter(cloud, options.noise, unit, spacing, p))
+            if counts is None:
+                return
+            project.settings.setdefault("dense_used", {})["noise"] = options.noise
+            said.append(f"{counts[1]:,} noise points removed, {counts[0]:,} kept.")
+            clean = options.edge_cleanup != "off"  # the cloud was written again
+        if clean:
+            found = run_task(self, "Edge Cleanup", lambda p: edgeclean.run(
+                cloud, project.crs.unit, options.edge_cleanup, p))
+            if found is not None:
+                said.append("Edge Cleanup marks removed." if found["level"] == "off" else
+                            f"{found['marked']:,} points marked as noise "
+                            f"({found['marked'] / max(found['total'], 1):.1%}).")
+        if not said:
             return
-        project.settings.setdefault("dense_used", {})["noise"] = options.noise
+        if project.products.orthomosaic:  # its surface came from the points as they were
+            project.settings[ORTHO_STALE] = True
         self.state.touch(self.state.products_changed)
         self.changed()  # reloads this card, so the note goes on afterwards
-        self.note.setText(f"{counts[1]:,} noise points removed, {counts[0]:,} kept. Run "
-                          "Orthomosaic again to update its surface model.")
+        self.note.setText(" ".join(said) + " Run Orthomosaic again to update its surface model.")
         self.note.setVisible(True)
 
     def _add_patch(self) -> None:
@@ -244,10 +274,8 @@ class DensePanel(QWidget):
         self.view_report.setVisible(self._cloud() is not None)
         self.patch.setVisible(self._cloud() is not None and fine > 0
                               and DenseOptions.of(self.state.project).engine == "openmvs")
-        used = self.state.project.settings.get("dense_used", {}).get("noise", "off")
-        # Only clouds that still have their unfiltered copy can be filtered again.
-        self.apply.setVisible(self._cloud() is not None and raw_path(self._cloud()).exists()
-                              and DenseOptions.of(self.state.project).noise != used)
+        cloud = self._cloud()
+        self.apply.setVisible(cloud is not None and any(self._wanted(cloud)))
         self.note.setVisible(bool(self.note.text()))
         # The one advanced setting, the window size, is COLMAP's.
         colmap = DenseOptions.of(self.state.project).engine == "colmap"

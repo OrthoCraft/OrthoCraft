@@ -1,0 +1,211 @@
+"""How the point cloud is coloured, and which classes of it are drawn: a small panel in the
+bottom left corner of the 3D viewer."""
+from __future__ import annotations
+
+import numpy as np
+from PySide6.QtCore import QEvent, Qt, Signal
+from PySide6.QtWidgets import QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+
+from photogrammetry.core import classes, model3d
+
+from . import theme
+from .widgets import chip, rule
+
+CLASSIFICATION, RGB, HEIGHT, INTENSITY = "Classification", "RGB", "Height", "Intensity"
+MODES = (CLASSIFICATION, RGB, HEIGHT, INTENSITY)
+MARGIN = 12
+# The panel's order: code, short name, colour.
+CLASSES = ((classes.GROUND, "Ground", (170, 130, 85)),
+           (classes.LOW, "Low Veg.", (150, 200, 110)),
+           (classes.MEDIUM, "Medium Veg.", (70, 160, 80)),
+           (classes.HIGH, "High Veg.", (35, 110, 60)),
+           (classes.BUILDING, "Building", (80, 120, 215)),
+           (classes.UNCLASSIFIED, "Unclassified", (235, 90, 70)),
+           (classes.NOISE, "Low Noise", (0, 0, 0)))
+OTHER = (150, 150, 150)  # codes this program doesn't make, as a LiDAR file may hold
+# Low to high.
+RAMP = ((48, 18, 130), (30, 130, 220), (40, 190, 140), (170, 215, 60), (250, 170, 40), (200, 40, 40))
+
+
+def _ramp() -> np.ndarray:
+    at, stops = np.linspace(0, 1, 256), np.linspace(0, 1, len(RAMP))
+    return np.column_stack([np.interp(at, stops, [c[k] for c in RAMP])
+                            for k in range(3)]).astype(np.uint8)
+
+
+def height_range(model: model3d.Model) -> tuple[float, float]:
+    """The heights the ramp runs between: all but the very lowest and highest points."""
+    z = np.asarray(model.data.points)[:, 2]
+    low, high = np.percentile(z[:: max(1, len(z) // 200_000)], (2, 98))
+    return float(low), float(high)
+
+
+def colors(model: model3d.Model, mode: str, smooth: bool, keep=slice(None),
+           heights: tuple[float, float] | None = None) -> np.ndarray | None:
+    """(n, 3) colour of the points picked by keep, or None to draw them grey."""
+    if mode == CLASSIFICATION and model.cls is not None:
+        table = np.full((256, 3), OTHER, np.uint8)
+        for code, _, color in CLASSES:
+            table[code] = color
+        return table[model.cls[keep]]
+    if mode == HEIGHT:
+        low, high = heights or height_range(model)
+        z = np.asarray(model.data.points)[keep, 2]
+        return _ramp()[(np.clip((z - low) / max(high - low, 1e-6), 0, 1) * 255).astype(np.uint8)]
+    if mode == INTENSITY and model.intensity is not None:
+        return np.repeat(model.intensity[keep][:, None], 3, axis=1)
+    if not model.rgb:
+        return None
+    name = model3d.SMOOTH if smooth and model3d.SMOOTH in model.data.point_data else model.rgb
+    return np.asarray(model.data.point_data[name])[keep]
+
+
+def shown(model: model3d.Model, hidden: set[int], keep=slice(None)) -> np.ndarray | None:
+    """Which of the points picked by keep to draw, or None for all of them."""
+    if model.cls is None or not hidden:
+        return None
+    table = np.ones(256, bool)
+    table[list(hidden)] = False
+    return table[model.cls[keep]]
+
+
+def hidden_mask(hidden: set[int]) -> int:
+    """The classes turned off, one bit for each, as the shader reads them."""
+    return sum(1 << code for code in hidden)
+
+
+# The graphics card leaves out the classes turned off, so a switch takes no time however big
+# the cloud. Each point's class travels in the fourth byte of its colour.
+SHADER_AT = "//VTK::Color::Impl"
+SHADER = SHADER_AT + """
+  int cls = int(vertexColorVSOutput.a * 255.0 + 0.5);
+  if (cls < 31 && ((hiddenClasses >> cls) & 1) != 0) discard;
+  opacity = 1.0;
+"""
+
+
+class CloudPanel(QFrame):
+    changed = Signal()  # the colours
+    switched = Signal()  # a class turned off or on
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent, objectName="cloudview")
+        self.mode, self.hidden_classes = RGB, {classes.NOISE}  # strays, until asked for
+        self._model = None
+        # The viewer paints straight to the screen: only a window of its own shows over it.
+        self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setFixedWidth(210)
+
+        box = QVBoxLayout(self)
+        box.setContentsMargins(10, 8, 10, 10)
+        box.setSpacing(6)
+        box.addWidget(QLabel("<b>View</b>"))
+        views = QWidget(objectName="segment")
+        grid = QGridLayout(views)
+        grid.setContentsMargins(3, 3, 3, 3)
+        grid.setSpacing(2)
+        self.modes, group = {}, QButtonGroup(self)
+        for i, mode in enumerate(MODES):
+            b = self.modes[mode] = self._button(mode)
+            group.addButton(b)
+            grid.addWidget(b, i // 2, i % 2)
+            b.clicked.connect(lambda _=False, m=mode: self._pick(m))
+        box.addWidget(views)
+
+        self.list = QWidget()
+        outer = QVBoxLayout(self.list)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(rule())
+        outer.addWidget(QLabel("<b>Classes</b>"))
+        rows = QGridLayout()
+        rows.setColumnStretch(1, 1)
+        rows.setHorizontalSpacing(6)
+        rows.setVerticalSpacing(3)
+        outer.addLayout(rows)
+        self.switches: dict[int, tuple] = {}
+        for row, (code, name, color) in enumerate(CLASSES):
+            swatch = QLabel()
+            swatch.setFixedSize(12, 12)
+            swatch.setStyleSheet(f"background: rgb{color}; border-radius: 3px;")
+            label = QLabel(name)
+            for w in (swatch, label):
+                w.setToolTip(f"{classes.NAMES[code]}: ASPRS class {code}.")
+            rows.addWidget(swatch, row, 0)
+            rows.addWidget(label, row, 1)
+            seg = QWidget(objectName="segment")
+            line = QHBoxLayout(seg)
+            line.setContentsMargins(2, 2, 2, 2)
+            line.setSpacing(1)
+            pair = QButtonGroup(seg)
+            off, on = self._button("Off"), self._button("On")
+            for b in (off, on):
+                b.setFixedWidth(30)
+                pair.addButton(b)
+                line.addWidget(b)
+                b.clicked.connect(lambda _=False, c=code: self._switch(c))
+            (off if code in self.hidden_classes else on).setChecked(True)
+            rows.addWidget(seg, row, 2)
+            self.switches[code] = (off, on)
+        box.addWidget(self.list)
+        self.hide()
+
+    def _button(self, text: str):
+        b = chip(text)
+        b.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # Space belongs to drawing
+        return b
+
+    def _pick(self, mode: str) -> None:
+        if mode != self.mode:
+            self.mode = mode
+            self.changed.emit()
+
+    def _switch(self, code: int) -> None:
+        """A click anywhere on a class's Off/On pair turns it the other way."""
+        self.hidden_classes ^= {code}
+        off, on = self.switches[code]
+        (off if code in self.hidden_classes else on).setChecked(True)
+        self.switched.emit()
+
+    def reset(self) -> None:
+        """Another project: colours as measured, every class but noise drawn."""
+        self.mode, self.hidden_classes = RGB, {classes.NOISE}
+        for code, (off, on) in self.switches.items():
+            (off if code in self.hidden_classes else on).setChecked(True)
+
+    def show_for(self, model: model3d.Model | None) -> None:
+        """Offer what this cloud holds; hidden altogether for a mesh or no model."""
+        self._model = model
+        if model is None or model.tiles is None:
+            self.hide()
+            return
+        has = {CLASSIFICATION: model.cls is not None, RGB: model.rgb is not None, HEIGHT: True,
+               INTENSITY: model.intensity is not None}
+        why = {CLASSIFICATION: "This cloud hasn't been classified.",
+               RGB: "This cloud has no colour.",
+               INTENSITY: "Only LiDAR points have intensity; points made from photos don't."}
+        if not has[self.mode]:
+            self.mode = RGB if has[RGB] else HEIGHT
+        for mode, b in self.modes.items():
+            b.setEnabled(has[mode])
+            b.setToolTip("" if has[mode] else why[mode])
+            b.setChecked(mode == self.mode)
+        self.list.setVisible(model.cls is not None)
+        self.show()
+        self.place()
+        self.raise_()
+
+    def place(self) -> None:
+        """Keep to the bottom left corner."""
+        self.layout().activate()
+        self.resize(self.width(), self.sizeHint().height())
+        self.move(MARGIN, max(self.parentWidget().height() - self.height() - MARGIN, 0))
+
+    def event(self, event):
+        # Clicks and the wheel on the panel must not reach the viewer underneath.
+        if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                            QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseMove,
+                            QEvent.Type.Wheel):
+            event.accept()
+            return True
+        return super().event(event)

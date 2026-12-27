@@ -12,12 +12,13 @@ from functools import lru_cache
 from html import escape
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 WIDTH = 660
 SCALE = 3  # drawn this much larger than shown, so print stays sharp
 DEEP, LEAF, FRESH = (31, 74, 50), (47, 107, 67), (86, 152, 104)
 PALE, TINT, CORAL = (195, 226, 200), (226, 241, 228), (242, 105, 92)
+TILE = (31, 90, 62)  # the logo's background
 LOGO = Path(__file__).resolve().parent.parent / "resources" / "logo.png"
 
 
@@ -55,11 +56,15 @@ def _rounded(picture: Image.Image, radius: float) -> Image.Image:
 
 def _flower(picture: Image.Image, x: float, y: float, size: float, colour, opacity: float = 1.0,
             turn: float = 0) -> None:
-    """The hibiscus, centred at (x, y)."""
+    """The logo's squares in one colour, centred at (x, y)."""
     side = round(size * SCALE)
     with Image.open(LOGO) as logo:
         shape = logo.convert("RGBA").resize((side, side), Image.LANCZOS).rotate(turn, Image.BICUBIC)
-    mask = shape.getchannel("A").point(lambda a: round(a * opacity))
+    # Laid on the tile's colour first, so its soft edges don't count as squares.
+    colours = Image.alpha_composite(Image.new("RGBA", shape.size, (*TILE, 255)), shape).convert("RGB")
+    squares = ImageChops.difference(colours, Image.new("RGB", shape.size, TILE)).convert("L")
+    mask = ImageChops.multiply(shape.getchannel("A"), squares.point(lambda d: min(max(d - 24, 0) * 8, 255)))
+    mask = mask.point(lambda a: round(a * opacity))
     picture.paste(Image.new("RGB", shape.size, colour),
                   (round(x * SCALE - side / 2), round(y * SCALE - side / 2)), mask)
 

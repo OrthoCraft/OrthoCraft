@@ -14,11 +14,12 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel, Q
 from pyvistaqt import QtInteractor
 from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
-from photogrammetry.core import linework as geometry, model3d, pointlod
-from photogrammetry.core.project import KIND_POINT, ROLE_OFF
+from photogrammetry.core import classes, linework as geometry, model3d, pointlod
+from photogrammetry.core.project import Feature, KIND_LINE, KIND_POINT, ROLE_OFF
 from photogrammetry.pipeline import automark
 
-from . import theme
+from . import cloud_view, theme
+from .class_tools import ClassTools
 from .camera_controls import Controls, screen_lines
 from .point_card import PointCard
 from .point_markers import PointMarkers
@@ -38,7 +39,11 @@ _loaded_model: list = [None, None]  # (path and time, Model): both 3D views use 
 
 
 def _load(path: str, progress) -> model3d.Model:
-    stamp = (path, Path(path).stat().st_mtime)
+    found = classes.file_of(Path(path))
+    stamp = (path, classes.version(path), found.exists() and found.stat().st_mtime)
+    old, model = _loaded_model
+    if old and old[:2] == stamp[:2] and getattr(model, "saved_mtime", None) == stamp[2]:
+        _loaded_model[0] = stamp  # written from this very copy: nothing to read again
     if _loaded_model[0] != stamp:
         _loaded_model[:] = None, None  # let the old one go before reading the new
         _loaded_model[:] = stamp, model3d.load(path, progress)
@@ -68,6 +73,10 @@ class View3D(QWidget):
         self._drawn = 0
         self._view_stamp = None
         self._sample = None
+        self._filled = None  # levels of each tile holding points in the current colours
+        self._version = 0  # of the model's classes, as drawn here
+        self.tools_3d: ClassTools | None = None  # contours and class editing
+        self._heights = None  # the ends of the height ramp
         self._overlays: list = []
         self._top = None  # renderer for linework, made when first needed
         self._depths: tuple = (None, None)  # (view, depth of the whole window) for hovering
@@ -148,7 +157,7 @@ class View3D(QWidget):
         self.controls = Controls(
             self.plotter, points=self._grabbable, surface=self._under_cursor,
             clicked=self._clicked,
-            key=self._key_press, may_center=lambda: not self.state.drawing,
+            key=self._key_press, may_center=lambda: not (self.state.drawing or self.state.tracing),
             double_clicked=self.state.finish)
         self.controls.frame = self._frame
         self._shade()
@@ -158,7 +167,16 @@ class View3D(QWidget):
         self.plotter.renderer.AddObserver("StartEvent", lambda *_: self._update_detail())
         self.plotter.renderer.AddObserver("StartEvent", lambda *_: self._place_info())
         card.body.addWidget(self.plotter.interactor, 1)
+        self.cloud_panel = cloud_view.CloudPanel(self.plotter.interactor)
+        self.cloud_panel.changed.connect(self._recolor)
+        self.cloud_panel.switched.connect(self._hide_classes)
+        self._shader = vtk.vtkOpenGLShaderProperty()  # one for all the cloud's actors
+        self._shader.AddFragmentShaderReplacement(cloud_view.SHADER_AT, True, cloud_view.SHADER,
+                                                  False)
+        self._shader.GetFragmentCustomUniforms().SetUniformi("hiddenClasses", 0)
         self.markers = PointMarkers(self.plotter, every_line=False)
+        if not self._fixed:
+            self.tools_3d = ClassTools(self)
         self._escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self, self.close_card)
         self._escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
         self._escape.setEnabled(False)
@@ -170,6 +188,7 @@ class View3D(QWidget):
 
     def _new_project(self):
         self._picked_tab = False
+        self.cloud_panel.reset()
         if self.card_open:
             self.card.pending = None
             self.close_card()
@@ -223,6 +242,9 @@ class View3D(QWidget):
         if self._loaded != self._path():
             self.reload()
         else:
+            if self.model is not None and getattr(self.model, "version", 0) != self._version:
+                self._version = self.model.version  # classes changed in the other view
+                self._recolor()
             self._draw_points()
             self._draw_linework()
 
@@ -242,14 +264,23 @@ class View3D(QWidget):
         if not path or not Path(path).exists():
             what = self.source.currentText().lower()
             self.info.setText("")
+            self.cloud_panel.show_for(None)
             self.plotter.add_text(f"No {what} yet. Process the photos or open a file.",
                                   position="upper_left", font_size=10, color=theme.MUTED)
             self._shade()
+            self._attach_tools()
             return
         model = run_task(self, f"Loading {Path(path).name}", lambda p: _load(path, p))
         if model is None:
+            self.cloud_panel.show_for(None)
+            self._attach_tools()
             return
         self.model = model
+        if not self._fixed:
+            self.state.view_cloud = (path, model)
+        self._version = getattr(model, "version", 0)
+        self.cloud_panel.show_for(model)
+        self.smooth.setEnabled(self.cloud_panel.mode == cloud_view.RGB)
         if model.tiles is None:
             kwargs = {"rgb": True, "scalars": model.rgb} if model.rgb else {"color": "#b8b8b8"}
             kwargs["lighting"] = not model.rgb
@@ -264,6 +295,25 @@ class View3D(QWidget):
         self._drawn = path
         if stay is not None:
             self.plotter.camera_position = stay
+        self._attach_tools()
+
+    def _attach_tools(self) -> None:
+        if self.tools_3d is not None:
+            self.tools_3d.attach()
+
+    def retheme(self) -> None:
+        if getattr(self, "plotter", None) is not None:
+            self.plotter.set_background(theme.VIEWPORT)
+
+    def refresh_points(self, index: np.ndarray) -> None:
+        """Draw again the tiles holding points whose class changed."""
+        tiles = self.model.tiles
+        for i in np.unique(np.searchsorted(tiles.start, index, side="right") - 1):
+            self._filled[i] = 0
+            self._fill(int(i), int(self._shown[i]))
+        self.model.version = self._version = getattr(self.model, "version", 0) + 1
+        self._depths = (None, None)
+        self.plotter.render()
 
     # Control and check points ------------------------------------------------
 
@@ -336,52 +386,74 @@ class View3D(QWidget):
         """One actor for each level of each tile. Only what is visible reaches the card."""
         model = self.model
         xyz = np.asarray(model.data.points)
-        rgb = None
-        if model.rgb:
-            smooth = self.smooth.isChecked() and model3d.SMOOTH in model.data.point_data
-            rgb = np.asarray(model.data.point_data[model3d.SMOOTH if smooth else model.rgb])
         self._sample = xyz[:: max(1, len(xyz) // 200_000)].copy()
+        self._shader.GetFragmentCustomUniforms().SetUniformi(
+            "hiddenClasses", cloud_view.hidden_mask(self.cloud_panel.hidden_classes))
         for i in range(len(model.tiles)):
-            first, levels = int(model.tiles.start[i]), []
-            for end in model.tiles.ends(i):
-                data = vtk.vtkPolyData()
-                points = vtk.vtkPoints()
-                points.SetData(numpy_to_vtk(xyz[first:end], deep=False))
-                data.SetPoints(points)
+            levels = []
+            for k in range(len(pointlod.LEVELS)):
                 # With no splat size, this mapper draws plain points and needs no cells.
                 mapper = vtk.vtkPointGaussianMapper()
                 mapper.SetScaleFactor(0.0)
                 mapper.EmissiveOff()
-                if rgb is not None:
-                    data.GetPointData().SetScalars(numpy_to_vtk(rgb[first:end], deep=False))
-                    mapper.SetColorModeToDirectScalars()
-                else:
-                    mapper.ScalarVisibilityOff()
-                mapper.SetInputData(data)
                 mapper.StaticOn()
                 actor = vtk.vtkActor()
                 actor.SetMapper(mapper)
                 actor.GetProperty().SetPointSize(self.size.value())
                 actor.GetProperty().SetLighting(False)
-                if rgb is None:
-                    actor.GetProperty().SetColor(0.72, 0.72, 0.72)
-                actor.SetVisibility(not levels)
+                actor.SetShaderProperty(self._shader)
+                actor.ForceOpaqueOn()  # the fourth colour byte is a class, not a transparency
+                actor.SetVisibility(not k)
                 self.plotter.renderer.AddActor(actor)
                 levels.append(actor)
-                first = end
             self._actors.append(levels)
         self._shown = np.ones(len(model.tiles), int)
         self._spacing = pointlod.spacings(xyz, model.tiles)
         self._sizes = np.full(len(model.tiles), self.size.value())
+        self._new_colors()
+
+    def _new_colors(self) -> None:
+        """Points are handed to an actor only once it is to be drawn, so that opening and
+        recolouring cost no more than what is on screen."""
+        self._heights = (cloud_view.height_range(self.model)
+                         if self.cloud_panel.mode == cloud_view.HEIGHT else None)
+        self._filled = np.zeros(len(self.model.tiles), int)  # levels of each tile up to date
+        for i in range(len(self.model.tiles)):
+            self._fill(i, int(self._shown[i]))
+
+    def _fill(self, i: int, levels: int) -> None:
+        model, panel = self.model, self.cloud_panel
+        ends = [int(model.tiles.start[i]), *model.tiles.ends(i)]
+        for k in range(self._filled[i], levels):
+            keep = slice(ends[k], ends[k + 1])
+            points = vtk.vtkPoints()
+            points.SetData(numpy_to_vtk(np.asarray(model.data.points)[keep], deep=False))
+            data = vtk.vtkPolyData()
+            data.SetPoints(points)
+            mapper = self._actors[i][k].GetMapper()
+            rgb = cloud_view.colors(model, panel.mode, self.smooth.isChecked(), keep,
+                                    self._heights)
+            rgba = np.empty((keep.stop - keep.start, 4), np.uint8)
+            rgba[:, :3] = 184 if rgb is None else rgb  # grey where there is no colour
+            rgba[:, 3] = 255 if model.cls is None else model.cls[keep]
+            data.GetPointData().SetScalars(numpy_to_vtk(rgba, deep=True))
+            mapper.SetColorModeToDirectScalars()
+            mapper.SetInputData(data)
+        self._filled[i] = max(self._filled[i], levels)
+
+    def _hide_classes(self) -> None:
+        self._shader.GetFragmentCustomUniforms().SetUniformi(
+            "hiddenClasses", cloud_view.hidden_mask(self.cloud_panel.hidden_classes))
+        self._depths = (None, None)  # what is in front has changed
+        self.plotter.render()
 
     def _recolor(self) -> None:
-        """Swap between smoothed and measured colours, keeping the view."""
+        """New colours, keeping the view."""
         model = self.model
-        if model is None or model.tiles is None or not model.rgb:
+        self.smooth.setEnabled(self.cloud_panel.mode == cloud_view.RGB)
+        if model is None or model.tiles is None:
             return
-        self._remove_model()
-        self.model = model
-        self._add_tiles()
+        self._new_colors()
         self.plotter.render()
 
     # Level of detail -------------------------------------------------------
@@ -415,6 +487,7 @@ class View3D(QWidget):
             levels = pointlod.choose(tiles, camera.GetPosition(), right, np.cross(right, forward),
                                      forward, focal, width, height, budget, per_pixel)
         for i in np.flatnonzero(levels != self._shown):
+            self._fill(i, int(levels[i]))
             for k, actor in enumerate(self._actors[i]):
                 actor.SetVisibility(bool(k < levels[i]))
         self._shown = levels
@@ -530,6 +603,16 @@ class View3D(QWidget):
             line(self._flat_nan(geometry.tessellate(self.state.draft_feature(), tol)[0]), color, 3)
             mid = self.state.pending_mid
             dots(self._local(self.state.draft + ([mid] if mid else [])), color, 11)
+        if self.state.tracing and self.state.tracer is not None:
+            done, moving, starts = self.state.tracer.preview()
+            for lines, color in ((done, "#3ddc6f"), (moving, "#ffe000")):
+                for vertices, segments in lines:
+                    drawn = Feature(self.state.active_layer, KIND_LINE, vertices, segments)
+                    line(self._flat_nan(geometry.tessellate(drawn, tol)[0]), color, 3)
+            if starts:
+                dots(self._local(starts), "#ffffff", 11)
+            if done:
+                dots(self._local([v[-1] for v, _ in done]), "#3ddc6f", 12)
         self.plotter.render()
 
     def _top_layer(self):
@@ -602,9 +685,11 @@ class View3D(QWidget):
         if (kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
                 and event.key() == Qt.Key.Key_Escape and self._info_at is not None):
             self._show_info(None)
+        if kind == QEvent.Type.Resize and self.cloud_panel.isVisible():
+            self.cloud_panel.place()
         if kind == QEvent.Type.MouseMove and not event.buttons():
             self._hover = event.position()
-            if self.state.drawing and not self._hover_timer.isActive():
+            if (self.state.drawing or self.state.tracing) and not self._hover_timer.isActive():
                 self._hover_timer.start()
         elif kind in (QEvent.Type.Leave, QEvent.Type.Wheel, QEvent.Type.MouseButtonPress):
             self._hover_timer.stop()
@@ -680,6 +765,11 @@ class View3D(QWidget):
 
     def _show_snap(self) -> None:
         self._snap = None
+        if (self.state.tracing and self.model is not None and self._hover is not None
+                and not self.controls.busy):
+            world = self._hover_point(self._hover)
+            if world is not None and self.state.trace_move(float(world[0]), float(world[1])):
+                self._draw_linework()
         if (self.model is not None and self._hover is not None and self.state.drawing
                 and not self.controls.busy):
             found = self._line_snap(self._hover)
@@ -795,6 +885,12 @@ class View3D(QWidget):
             if apart[i] >= best:
                 break
             part = xyz[tiles.start[i]:tiles.start[i + 1]]
+            drawn = cloud_view.shown(self.model, self.cloud_panel.hidden_classes,
+                                     slice(tiles.start[i], tiles.start[i + 1]))
+            if drawn is not None:  # not a point of a class turned off
+                part = part[drawn]
+                if not len(part):
+                    continue
             d = ((part - at.astype(np.float32)) ** 2).sum(axis=1)
             k = int(d.argmin())
             if np.sqrt(d[k]) < best:
@@ -889,9 +985,16 @@ class View3D(QWidget):
         return at
 
     def _click(self, pos: QPointF, move: bool = False):
-        name = None if self.state.drawing or move else self.markers.at(pos)
+        busy = self.state.drawing or self.state.tracing
+        name = None if busy or move else self.markers.at(pos)
         if name:
             self.open_point(name)
+        elif self.state.tracing:
+            world = self._surface_point(pos)
+            if world is None:
+                self.state.message.emit("Nothing to click there.")
+            else:
+                self.state.trace_click(*(float(v) for v in world))
         elif self.state.drawing:
             placed = self._place_vertex(pos)
             self._show_info(placed)

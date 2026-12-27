@@ -6,7 +6,8 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QPixmap
-from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QGraphicsOpacityEffect, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QFrame,
+                               QGraphicsOpacityEffect, QHBoxLayout, QLabel,
                                QMainWindow, QMenu,
                                QMessageBox, QPushButton, QScrollArea, QStackedWidget, QStatusBar, QVBoxLayout,
                                QWidget)
@@ -14,7 +15,8 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QGraphicsOpacityEff
 from photogrammetry import APP_NAME
 from photogrammetry.core import linework as geometry, photos as photos_mod
 from photogrammetry.core import sample
-from photogrammetry.core.project import KIND_POINT, KIND_POLYGON, PROJECT_SUFFIX, Project
+from photogrammetry.core.project import (KIND_POINT, KIND_POLYGON, OLD_SUFFIX, PROJECT_SUFFIX,
+                                        Project)
 
 from . import recent, theme
 from .gcp_page import GcpPage
@@ -33,7 +35,11 @@ from .workers import run_task
 
 PAGES = ("Photos", "Control Points", "Processing", "Orthomosaic", "3D View")
 DRAWING_PAGES = ("Orthomosaic", "3D View")
-FILTER = f"Photogrammetry project (*{PROJECT_SUFFIX})"
+FILTER = f"{APP_NAME} project (*{PROJECT_SUFFIX})"
+OPEN_FILTER = f"{APP_NAME} project (*{PROJECT_SUFFIX} *{OLD_SUFFIX})"
+
+
+CONTROL_DONE = "control_done"  # project setting: Next was pressed on Control Points
 
 
 class MainWindow(QMainWindow):
@@ -100,8 +106,7 @@ class MainWindow(QMainWindow):
                        self.state.points_changed):
             signal.connect(self._counts)
         self.photos_page.next_requested.connect(self._leave_photos)
-        # Only moves on; processing is started from its own page.
-        self.gcp_page.next_requested.connect(lambda: self.nav.setCurrentRow(2))
+        self.gcp_page.next_requested.connect(self._leave_control)
         self.gcp_page.report_requested.connect(self.report_window.open)
         self.process_page.report_requested.connect(lambda: self.report_window.open())
         self.process_page.dense_report_requested.connect(lambda: self.report_window.open("dense"))
@@ -139,6 +144,7 @@ class MainWindow(QMainWindow):
             action.setEnabled(opened)
         self.save_button.setEnabled(opened)
         self.photos_page.set_guided(stage == "photos")
+        self._lock_processing()
         self.recent.setVisible(not opened and self.recent.refresh() > 0)
         self._place_recent()
         self._title()
@@ -173,6 +179,14 @@ class MainWindow(QMainWindow):
     def _leave_photos(self) -> None:
         self._set_stage("all")
         self.nav.setCurrentRow(1)
+
+    def _leave_control(self) -> None:
+        """Next on Control Points unlocks Processing and opens Calibration."""
+        if not self.state.project.settings.get(CONTROL_DONE):
+            self.state.project.settings[CONTROL_DONE] = True
+            self.state.set_modified()
+        self._lock_processing()
+        self._section("align")  # Calibration; nothing starts until it is pressed there
 
     def _go(self, index: int) -> None:
         # Leaving the drawing pages drops the tool, so a stray click can't add or move lines.
@@ -221,8 +235,8 @@ class MainWindow(QMainWindow):
         brand.setSpacing(8)
         logo = QLabel()
         ratio = self.devicePixelRatioF()
-        pix = QPixmap(str(theme.LOGO)).scaledToHeight(
-            round(34 * ratio), Qt.TransformationMode.SmoothTransformation)
+        pix = QPixmap(str(theme.MARK)).scaledToHeight(
+            round(46 * ratio), Qt.TransformationMode.SmoothTransformation)
         pix.setDevicePixelRatio(ratio)
         logo.setPixmap(pix)
         brand.addWidget(logo)
@@ -268,6 +282,16 @@ class MainWindow(QMainWindow):
                 self.save_as_action = action
         more.setMenu(menu)
         column.addWidget(more)
+        column.addWidget(QLabel("Theme", objectName="theme"))
+        self.theme_box = QComboBox()
+        for key, name in theme.NAMES:
+            self.theme_box.addItem(name, key)
+        self.theme_box.setCurrentIndex(self.theme_box.findData(theme.choice()))
+        self.theme_box.setToolTip("System follows Windows: Light, or Charcoal when Windows is dark")
+        self.theme_box.activated.connect(
+            lambda i: theme.choose(QApplication.instance(), self.theme_box.itemData(i)))
+        column.addWidget(self.theme_box)
+        QApplication.styleHints().colorSchemeChanged.connect(self._windows_scheme)
         return rail
 
     def _shortcut(self, text, keys, slot) -> QAction:
@@ -305,6 +329,26 @@ class MainWindow(QMainWindow):
     def _counts(self) -> None:
         self.nav.items[0].set_count(len(self.state.project.photos))
         self.nav.items[1].set_count(len(self.state.project.points))
+        self._lock_processing()
+
+    def _windows_scheme(self, _scheme) -> None:
+        """Windows changed between light and dark: follow it when the theme is System."""
+        app = QApplication.instance()
+        if theme.choice() == "system" and theme.resolve("system", app) != theme.current:
+            theme.paint(app, theme.resolve("system", app))
+
+    def _lock_processing(self) -> None:
+        """Processing, and the entries under it, wait for Next on Control Points."""
+        project = self.state.project
+        # A job already calibrated without control keeps its way in.
+        calibrated = project.results.model is not None
+        ready = calibrated or bool(project.points and project.settings.get(CONTROL_DONE))
+        opened = getattr(self, "stage", "start") == "all"
+        self.nav.items[PAGES.index("Processing")].setEnabled(opened and ready)
+        self.sub_nav.setEnabled(opened and ready)
+        can_go = calibrated or bool(project.points)
+        self.gcp_page.next_button.setEnabled(can_go)
+        self.gcp_page.next_button.setToolTip("" if can_go else "Add control points first")
 
     def _title(self) -> None:
         if getattr(self, "stage", "start") == "start":
@@ -312,7 +356,7 @@ class MainWindow(QMainWindow):
             self.title_label.setText("No Project")
         else:
             name = self.state.project.name
-            self.setWindowTitle(f"{name}{' *' if self.state.modified else ''} - {APP_NAME}")
+            self.setWindowTitle(f"{APP_NAME} - {name}{' *' if self.state.modified else ''}")
             self.title_label.setText(name)
         self.saved_label.setText("Unsaved changes" if self.state.modified else "")
 
@@ -358,7 +402,7 @@ class MainWindow(QMainWindow):
 
     def open_dialog(self) -> None:
         if self._confirm_discard():
-            path, _ = QFileDialog.getOpenFileName(self, "Open project", "", FILTER)
+            path, _ = QFileDialog.getOpenFileName(self, "Open project", "", OPEN_FILTER)
             if path:
                 self.open_project(path)
 
@@ -370,7 +414,8 @@ class MainWindow(QMainWindow):
             return False
         self.state.set_project(project, Path(path))
         recent.add(path)
-        self._set_stage("all")
+        # A project with nothing in it yet is locked as a new one is.
+        self._set_stage("all" if project.photos or project.points else "photos")
         return True
 
     def save(self) -> bool:
@@ -404,9 +449,10 @@ class MainWindow(QMainWindow):
         if not folder:
             return
         target = Path(folder) / "sample-site"
-        if (target / f"sample{PROJECT_SUFFIX}").exists():
-            self.open_project(target / f"sample{PROJECT_SUFFIX}")
-            return
+        for suffix in (PROJECT_SUFFIX, OLD_SUFFIX):
+            if (target / f"sample{suffix}").exists():
+                self.open_project(target / f"sample{suffix}")
+                return
         path = run_task(self, "Creating sample project", lambda _p: sample.build(target))
         if path:
             self.open_project(path)

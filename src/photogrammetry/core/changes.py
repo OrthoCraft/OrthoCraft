@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
 from .preview import ORTHO_STALE, calibration_key
-from .project import Project
+from .project import ROLE_CONTROL, GroundPoint, Project
 
 SPARSE_STALE = "sparse_not_current"
 DENSE_STALE = "dense_not_current"
@@ -44,6 +45,32 @@ def changed_points(project: Project) -> list[tuple[str, int, int]]:
         if mine or auto or a["at"] != b["at"]:
             out.append((name, mine, auto))
     return out
+
+
+def as_calibrated(project: Project) -> Project:
+    """The project with each point as the calibration used it, which is what its results
+    describe: the role it had then, and for control also the coordinates and accuracies.
+    Points deleted since are put back. Calibrations from before this was recorded are
+    left as they are. Safe to apply twice."""
+    used = project.results.used
+    if not used:
+        return project
+    points = []
+    for p in project.points:
+        at = used.get(p.name, {}).get("at")
+        if at is None:  # added since
+            points.append(p)
+        elif at[0] == ROLE_CONTROL:
+            points.append(replace(p, role=at[0], e=at[1], n=at[2], z=at[3], acc_h=at[4],
+                                  acc_v=at[5]))
+        else:  # a check point was never fitted to, so a corrected survey value counts
+            points.append(replace(p, role=at[0]))
+    here = {p.name for p in project.points}
+    for name, was in used.items():
+        if name not in here and name in project.results.points and was.get("at"):
+            role, e, n, z, acc_h, acc_v = was["at"]
+            points.append(GroundPoint(name, e, n, z, role, acc_h, acc_v))
+    return replace(project, points=points)
 
 
 def _made_from(sparse: str, project: Project) -> bool:

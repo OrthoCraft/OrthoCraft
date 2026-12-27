@@ -6,23 +6,24 @@ from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QKeySequence, QPixmap, QShortcut
-from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QGridLayout,
-                               QHBoxLayout, QInputDialog, QLabel, QLineEdit, QListWidget,
+from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QDialogButtonBox,
+                               QFileDialog, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                                QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea,
                                QAbstractButton, QAbstractItemView, QVBoxLayout, QWidget,
                                QWidgetAction)
 
-from photogrammetry.core import dxf, linework as geometry
-from photogrammetry.core.heights import CloudHeights
+from photogrammetry.core import classes
+from photogrammetry.core import dxf, featureline, linework as geometry
+from photogrammetry.core.heights import CloudHeights, LoadedHeights
 from photogrammetry.core.project import KIND_LINE, KIND_POINT, KIND_POLYGON, Layer
 
 from .new_project_dialog import settings
-from .state import TOOL_ARC, TOOL_CURVE, TOOL_PAN, TOOL_SELECT, AppState
+from .state import TOOL_ARC, TOOL_CURVE, TOOL_PAN, TOOL_SELECT, TOOL_TRACE, AppState
 from .widgets import Card, ChipRow, OnOff, button, chip, muted, rule
 from .workers import run_task
 
 TOOLS = ((TOOL_SELECT, "Select"), (KIND_LINE, "Line"), (TOOL_CURVE, "Fit Curve"),
-         (TOOL_ARC, "Arc"), (KIND_POINT, "Spot Elevation"))
+         (TOOL_ARC, "Arc"), (KIND_POINT, "Spot Elevation"), (TOOL_TRACE, "Trace Edge"))
 HINTS = {
     TOOL_SELECT: "Click a line, then one of its points. On the orthomosaic, drag a point to move "
                  "it and right-click a handle for more. In the point cloud, Ctrl+click moves the "
@@ -73,6 +74,8 @@ class LineworkPanel(QWidget):
         super().__init__()
         self.state = state
         self._heights_for = ""
+        self._traced = ("", None)  # the cloud opened for Trace Edge
+        self._opening = False
         self.shown = settings().value("linework/shown", True, bool)
         state.snap_lines = settings().value("linework/snap_lines", True, bool)
         self.setFixedWidth(330)
@@ -83,6 +86,8 @@ class LineworkPanel(QWidget):
         state.features_changed.connect(self.refresh)
         state.project_replaced.connect(self._reload)
         state.products_changed.connect(self._reload)
+        state.release_files.connect(self._drop_cloud)
+        state.project_replaced.connect(self._drop_cloud)
 
     def set_shown(self, on: bool) -> None:
         self.shown = on
@@ -138,6 +143,16 @@ class LineworkPanel(QWidget):
         column.addLayout(_row(self.tools[TOOL_SELECT], self.tools[KIND_LINE],
                               self.tools[TOOL_ARC]))
         column.addLayout(_row(self.tools[TOOL_CURVE], self.tools[KIND_POINT]))
+        column.addWidget(self.tools[TOOL_TRACE])
+        self.tools[TOOL_TRACE].setToolTip("Follows curbs and walls through the Dense Point Cloud "
+                                          "as you move along them.")
+        self.trace_lines = ChipRow((("Single Line", "single"), ("Multi Line", "multi")))
+        self.trace_lines.setToolTip("Single Line follows one edge. Multi Line follows several "
+                                    "at once, such as the bottom, face, back and foot of a wall.")
+        for chip_ in self.trace_lines.findChildren(QAbstractButton):
+            chip_.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.trace_lines.picked.connect(self._trace_lines)
+        column.addWidget(self.trace_lines)
         self.hint = muted()
         column.addWidget(self.hint)
         column.addWidget(rule())
@@ -238,9 +253,12 @@ class LineworkPanel(QWidget):
         unit = self.state.project.crs.unit
         self.distance_label.setText(f"Distance ({unit})")
         self.rise_label.setText(f"Height ({unit})")
+        dense = self._dense()
+        if self._traced[0] and self._traced[0] != (dense and classes.version(dense)):
+            self._drop_cloud()
         if self._heights_for:  # a new cloud makes these stale
             path = self._dense()
-            if not path or f"{path}|{Path(path).stat().st_mtime}" != self._heights_for:
+            if not path or classes.version(path) != self._heights_for:
                 self.state.heights, self._heights_for = None, ""
         self.refresh()
 
@@ -248,17 +266,76 @@ class LineworkPanel(QWidget):
         path = self.state.project.products.dense
         return path if path and Path(path).exists() else ""
 
+    def _cloud_at_hand(self, path: str):
+        """The dense cloud without reading it again: the 3D view's, or its prepared copy."""
+        unit = self.state.project.crs.unit
+        held = self.state.view_cloud
+        if held and held[0] == path:
+            model = held[1]
+            if model.tiles is not None and model.order is not None:  # every point of it
+                return featureline.from_model(model, unit)
+        return featureline.kept_cloud(path, unit)
+
     def _load_heights(self) -> None:
         path = self._dense()
-        stamp = f"{path}|{Path(path).stat().st_mtime}" if path else ""
+        stamp = classes.version(path) if path else ""
         if stamp != self._heights_for:
             self.state.heights, self._heights_for = None, ""
         if path and self.state.snap and self.state.heights is None:
             unit = self.state.project.crs.unit
-            found = run_task(self, "Reading the dense cloud for elevations",
-                             lambda p: CloudHeights(path, unit, lambda f: p(f, "")))
+            cloud = self._cloud_at_hand(path)
+            found = LoadedHeights(cloud, path, unit) if cloud else run_task(
+                self, "Reading the dense cloud for elevations",
+                lambda p: CloudHeights(path, unit, lambda f: p(f, "")))
             if found is not None:
                 self.state.heights, self._heights_for = found, stamp
+
+    def _drop_cloud(self) -> None:
+        """Let go of the cloud's files, so they can be written again."""
+        self.state.tracer, self._traced = None, ("", None)
+        if self._heights_for:  # it may be reading the same file
+            self.state.heights, self._heights_for = None, ""
+
+    def _trace_hint(self) -> str:
+        if not self._dense():
+            return "Trace Edge needs the Dense Point Cloud."
+        tracer = self.state.tracer
+        if tracer is not None and tracer.confirmed:
+            return ("Move along the edge. Click to set a vertex, Enter to end. "
+                    "Ctrl+Z takes back the last one.")
+        if self.state.trace_multi:
+            return ("Click where each line starts, such as bottom, top face, top back and back "
+                    "bottom. Then press Enter.")
+        return "Click where the line starts, then move along the edge."
+
+    def _trace_lines(self, index: int) -> None:
+        state = self.state
+        state.trace_multi = index == 1
+        if state.tracer is not None:
+            state.tracer.finish()
+            state.tracer.multi = state.trace_multi
+        state.features_changed.emit()
+        self.drawn_on.emit()
+
+    def _open_tracer(self) -> None:
+        """Read the dense cloud for Trace Edge, unless it has been read already."""
+        state, path = self.state, self._dense()
+        if not (state.tracing and state.tracer is None and path) or self._opening:
+            return
+        unit = state.project.crs.unit
+        stamp = classes.version(path)
+        cloud = self._traced[1] if self._traced[0] == stamp else self._cloud_at_hand(path)
+        if cloud is None:
+            self._opening = True
+            cloud = run_task(self, "Reading the dense cloud to trace on",
+                             lambda p: featureline.open_cloud(path, unit, p))
+            self._opening = False
+            if cloud is None:
+                state.set_tool(TOOL_SELECT)
+                return
+        self._traced = (stamp, cloud)
+        state.tracer = featureline.Tracer(cloud, state.trace_multi)
+        self.drawn_on.emit()
 
     def _set_snap(self, on: bool) -> None:
         self.state.snap = on
@@ -280,12 +357,18 @@ class LineworkPanel(QWidget):
             counts[f.layer] = counts.get(f.layer, 0) + 1
         self.layer.clear()
         for layer in project.layers:
-            marks = ("  (locked)" if layer.locked else "") + ("" if layer.visible else "  (hidden)")
+            marks = ("  (breakline)" if layer.breakline else "") \
+                + ("  (locked)" if layer.locked else "") + ("" if layer.visible else "  (hidden)")
             self.layer.addItem(swatch(layer.color), layer.name + marks, layer.name)
         self.layer.setCurrentIndex(self.layer.findData(state.active_layer))
         for key, b in self.tools.items():
             b.setChecked(key == state.tool)
         self.hint.setText(HINTS.get(state.tool, ""))
+        self.trace_lines.setVisible(state.tracing)
+        if state.tracing:
+            self.hint.setText(self._trace_hint())
+            if state.tracer is None and self._dense():
+                QTimer.singleShot(0, self._open_tracer)
         if not state.snap:
             self.snap_note.setText("Elevations come from the surface model.")
         elif not self._dense():
@@ -362,7 +445,8 @@ class LineworkPanel(QWidget):
             "to_arc": line and vertex,
             "to_line": bool(lines),
             "offset": line,
-            "undo": bool(state._undo or state.draft),
+            "undo": bool(state._undo or state.draft
+                         or state.tracer is not None and state.tracer.active),
             "redo": bool(state._redo),
         }
 
@@ -473,6 +557,7 @@ class LineworkPanel(QWidget):
     def _spot(self, spot: list, z: float | None, ok: bool) -> tuple[list, str]:
         """A new point part way along a line, and where its elevation came from."""
         z, source = (z, self.state.height_source()) if ok else (spot[2], "between")
+        self.state.warn_step(spot[0], spot[1], source)
         return [spot[0], spot[1], z], source if z is not None else ""
 
     def _add_point(self) -> None:
@@ -668,6 +753,8 @@ class LineworkPanel(QWidget):
             menu.addAction("Show" if not layer.visible else "Hide",
                            lambda: self._flip(layer, "visible"))
             menu.addAction("Unlock" if layer.locked else "Lock", lambda: self._flip(layer, "locked"))
+            menu.addAction("Stop Using as Breakline" if layer.breakline else "Use as Breakline",
+                           lambda: self._flip(layer, "breakline"))
             move = menu.addAction(f"Move Selected to {layer.name}",
                                   lambda: self._move_to_layer(layer.name))
             move.setEnabled(bool(self.state.editable()) and not layer.locked)
@@ -678,36 +765,62 @@ class LineworkPanel(QWidget):
     def _layers_changed(self) -> None:
         self.state.touch(self.state.features_changed)
 
-    def _new_layer_name(self) -> str:
-        """Ask for a layer name; empty if cancelled or unusable."""
-        name, ok = QInputDialog.getText(self, "New Layer", "Layer name")
+    def _ask_layer(self) -> tuple[str, bool, bool]:
+        """(name, breakline, accepted) from the New Layer box."""
+        box = QDialog(self)
+        box.setWindowTitle("New Layer")
+        column = QVBoxLayout(box)
+        column.addWidget(QLabel("Layer Name"))
+        name = QLineEdit()
+        name.setMinimumWidth(240)
+        column.addWidget(name)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Breakline"), 1)
+        breakline = OnOff()
+        breakline.setToolTip("Lines on this layer shape the surface made by Export Surface, "
+                             "and go into\nits LandXML file as breaklines.")
+        row.addWidget(breakline)
+        column.addLayout(row)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                   | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(box.accept)
+        buttons.rejected.connect(box.reject)
+        column.addWidget(buttons)
+        name.setFocus()
+        ok = box.exec() == QDialog.DialogCode.Accepted
+        box.deleteLater()
+        return name.text(), breakline.isChecked(), ok
+
+    def _new_layer_name(self) -> tuple[str, bool]:
+        """Ask for a layer; the name is empty if cancelled or unusable."""
+        name, breakline, ok = self._ask_layer()
         name = name.strip()
         if not ok or not name:
-            return ""
+            return "", False
         # Characters AutoCAD rejects in layer names.
         if any(c in '<>/\\":;?*|=,`' for c in name):
             QMessageBox.warning(self, "New Layer", "That name has characters AutoCAD doesn't allow.")
         elif any(x.name.lower() == name.lower() for x in self.state.project.layers):
             QMessageBox.warning(self, "New Layer", "A layer with that name already exists.")
         else:
-            return name
-        return ""
+            return name, breakline
+        return "", False
 
     def _new_layer(self) -> None:
-        name = self._new_layer_name()
+        name, breakline = self._new_layer_name()
         if name:
-            self.state.project.layers.append(Layer(name, "#ffffff"))
+            self.state.project.layers.append(Layer(name, "#ffffff", breakline=breakline))
             self.state.active_layer = name
             self._layers_changed()
 
     def _move_to_new_layer(self) -> None:
-        name = self._new_layer_name()
+        name, breakline = self._new_layer_name()
         if not name:
             return
         color = QColorDialog.getColor(QColor("#ffffff"), self, "Layer Color")
         if not color.isValid():
             return
-        self.state.project.layers.append(Layer(name, color.name()))
+        self.state.project.layers.append(Layer(name, color.name(), breakline=breakline))
         self.state.active_layer = name
         self._move_to_layer(name)
 
@@ -793,7 +906,8 @@ class LineworkDock(QObject):
 
     def eventFilter(self, obj, event):
         if (event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Space
-                and self.state.drawing and self.page.isVisible() and self.active
+                and (self.state.drawing or self.state.tracing)
+                and self.page.isVisible() and self.active
                 and isinstance(obj, QWidget) and obj.window() is self.page.window()
                 and not isinstance(obj, QLineEdit)):
             self.state.finish()
