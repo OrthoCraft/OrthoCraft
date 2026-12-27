@@ -28,6 +28,7 @@ CONTROL_COLOR = QColor("#f47230")
 EXPORT_COLOR = QColor("#00e5ff")  # the drawn export bounds
 CHECK_COLOR = QColor("#00b894")
 OFF_COLOR = QColor("#9c9c9c")
+PICKED_COLOR, PICKED_EDGE = QColor("#ffe14d"), QColor("#10180f")  # the selected point
 PHOTO_COLOR = QColor("#338ced")
 FLAG_COLOR = QColor("#f2695c")
 MARK = "#22e05a"
@@ -436,17 +437,26 @@ class MapView(QWidget):
         spots = [self.to_screen(p.e, p.n) for p in points]
         taken = [QRectF(c.x() - 8, c.y() - 8, 16, 16) for c in spots]
         labels = []
-        for p, c in zip(points, spots):
+        chosen = any(p.name == self.highlight_point for p in points)
+        # The selected point is drawn last, over its neighbours, which step back a little.
+        for p, c in sorted(zip(points, spots), key=lambda x: x[0].name == self.highlight_point):
             color = {ROLE_CONTROL: CONTROL_COLOR, ROLE_CHECK: CHECK_COLOR}.get(p.role, OFF_COLOR)
-            r = 10 if p.name == self.highlight_point else 8
-            qp.setPen(QPen(QColor("white"), 1.5))
+            picked = p.name == self.highlight_point
+            r = 12 if picked else 8
+            qp.setOpacity(0.6 if chosen and not picked else 1.0)
+            if picked:  # yellow between two dark edges reads on grass, pavement and pale maps
+                qp.setBrush(Qt.BrushStyle.NoBrush)
+                for pen, width in ((PICKED_EDGE, 9), (PICKED_COLOR, 5)):
+                    qp.setPen(QPen(pen, width))
+                    qp.drawEllipse(c, 22, 22)
+            qp.setPen(QPen(PICKED_EDGE if picked else QColor("white"), 2.5 if picked else 1.5))
             qp.setBrush(color)
             if p.role == ROLE_CHECK:
                 qp.drawRect(QRectF(c.x() - r, c.y() - r, 2 * r, 2 * r))
             else:
                 qp.drawPolygon(QPolygonF([c + QPointF(0, -r - 1), c + QPointF(r, r - 1),
                                           c + QPointF(-r, r - 1)]))
-            labels.append((p.name == self.highlight_point, p.name, c, r))
+            labels.append((picked, p.name, c, 25 if picked else r))
         # The selected point's label is placed first and drawn last, on top.
         placed = []
         for strong, name, c, r in sorted(labels, key=lambda x: not x[0]):
@@ -459,7 +469,9 @@ class MapView(QWidget):
             taken.append(box)
             placed.append((box, name, strong))
         for box, name, strong in reversed(placed):
-            _tag(qp, box, name, over_image, strong)
+            qp.setOpacity(0.6 if chosen and not strong else 1.0)
+            _tag(qp, box, name, over_image, picked=strong)
+        qp.setOpacity(1.0)
 
     def set_locating(self, on: bool) -> None:
         self.locating = on
@@ -973,7 +985,8 @@ def _tag_size(qp: QPainter, text: str) -> QSizeF:
     return QSizeF(metrics.horizontalAdvance(text) + 14, metrics.height() + 4)
 
 
-def _tag(qp: QPainter, box: QRectF, text: str, over_image: bool, strong: bool = False) -> None:
+def _tag(qp: QPainter, box: QRectF, text: str, over_image: bool, strong: bool = False,
+         picked: bool = False) -> None:
     """Text in a filled pill.
 
     White on near-black over imagery (contrast above 10:1 whatever is behind),
@@ -987,9 +1000,11 @@ def _tag(qp: QPainter, box: QRectF, text: str, over_image: bool, strong: bool = 
     else:
         back = QColor(theme.ACCENT if strong else theme.CARD)
         pen = QPen(QColor(theme.MARK_EDGE), 2 if strong else 1)
+    if picked:
+        back, pen = PICKED_COLOR, QPen(PICKED_EDGE, 2)
     qp.setPen(pen)
     qp.setBrush(back)
     qp.drawRoundedRect(box, 6, 6)
-    qp.setPen(QColor("white") if over_image else QColor(theme.INK))
+    qp.setPen(PICKED_EDGE if picked else QColor("white") if over_image else QColor(theme.INK))
     qp.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
     qp.setFont(plain)

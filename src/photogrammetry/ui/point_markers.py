@@ -12,7 +12,8 @@ CAMERA, LINE, BRIGHT = "#5aa9ff", "#ff9a3c", "#ffe14d"
 CONTROL, CHECK, OFF = "#22c55e", "#2f8cff", "#9aa39c"
 TRIANGLE = ((0, 11), (-10, -7), (10, -7))
 SQUARE = ((-7, -7), (7, -7), (7, 7), (-7, 7))
-RING = tuple((17 * np.cos(a), 17 * np.sin(a)) for a in np.linspace(0, 2 * np.pi, 33)[:-1])
+RING = tuple((22 * np.cos(a), 22 * np.sin(a)) for a in np.linspace(0, 2 * np.pi, 33)[:-1])
+EDGE = "#10180f"  # around the yellow, so it reads on grass and on pale pavement
 _PYRAMID = np.array([[0, 0, 0], [-.7, -.5, 1], [.7, -.5, 1], [.7, .5, 1], [-.7, .5, 1]])
 _EDGES = ((0, 1), (0, 2), (0, 3), (0, 4), (1, 2), (2, 3), (3, 4), (4, 1))
 
@@ -68,13 +69,15 @@ class PointMarkers:
         self.selected: str | None = None
         self._poses: list = []
         self._size = 1.0
-        self._cameras = self._seen = self._ring = None
+        self._cameras = self._seen = None
+        self._picked: list = []  # the halo and larger marker of the chosen point
         self._lines: dict = {}  # point name -> actor
         self._marks: dict = {}  # point name -> (position, actors, camera centres)
 
     def forget(self) -> None:
         """The plotter has been cleared: nothing drawn is there any more."""
-        self._cameras = self._seen = self._ring = None
+        self._cameras = self._seen = None
+        self._picked = []
         self._lines, self._marks, self._poses = {}, {}, []
 
     def _mesh(self, points, lines, color, width):
@@ -107,15 +110,19 @@ class PointMarkers:
     def set_points(self, points: list) -> None:
         """points: (name, role, position, [camera centres it is marked in])."""
         renderer = self.plotter.renderer
+        for actor in self._picked:
+            renderer.RemoveViewProp(actor)
+        self._picked = []
         for actor in self._lines.values():
             self.plotter.remove_actor(actor, render=False)
-        for _, actors, _ in self._marks.values():
+        for _, actors, _, _ in self._marks.values():
             for actor in actors:
                 renderer.RemoveViewProp(actor)
         self._lines, self._marks = {}, {}
         for name, role, at, centres in points:
             colour = {ROLE_CONTROL: CONTROL, ROLE_CHECK: CHECK}.get(role)
-            shape = _flat(TRIANGLE, colour) if colour else _flat(SQUARE, OFF)
+            outline, colour = (TRIANGLE, colour) if colour else (SQUARE, OFF)
+            shape = _flat(outline, colour)
             shape.GetPositionCoordinate().SetValue(*map(float, at))
             label = _label(name, at)
             for actor in (shape, label):
@@ -126,7 +133,8 @@ class PointMarkers:
                 ends[0::2], ends[1::2] = at, centres
                 cells = [(2, 2 * i, 2 * i + 1) for i in range(len(centres))]
                 self._lines[name] = self._mesh(ends, cells, LINE, 1)
-            self._marks[name] = (np.asarray(at, float), (shape, label), centres)
+            self._marks[name] = (np.asarray(at, float), (shape, label), centres,
+                                 (outline, colour))
 
     def select(self, name: str | None) -> None:
         self.selected = name
@@ -143,20 +151,41 @@ class PointMarkers:
             actor.prop.color = BRIGHT if bright else LINE
             actor.prop.opacity = 1.0 if bright else (0.08 if self.selected else 0.3)
             actor.prop.line_width = 2.5 if bright else 1
-        for _, actors, _ in self._marks.values():
-            for actor in actors:
-                actor.SetVisibility(self.shown["control"])
-        if self._ring is not None:
-            renderer.RemoveViewProp(self._ring)
-            self._ring = None
+        for actor in self._picked:
+            renderer.RemoveViewProp(actor)
+        self._picked = []
         if self._seen is not None:
             self.plotter.remove_actor(self._seen, render=False)
             self._seen = None
-        if self.selected in self._marks and self.shown["control"]:
-            at, _, centres = self._marks[self.selected]
-            self._ring = _flat(RING, BRIGHT, fill=False)
-            self._ring.GetPositionCoordinate().SetValue(*map(float, at))
-            renderer.AddViewProp(self._ring)
+        chosen = self.selected in self._marks
+        for name, (_, (shape, label), _, _) in self._marks.items():
+            picked = name == self.selected
+            faded = 0.55 if chosen and not picked else 1.0
+            shape.GetProperty().SetOpacity(faded)
+            style = label.GetTextProperty()
+            style.SetOpacity(faded)
+            style.SetBackgroundColor(*pv.Color(BRIGHT if picked else EDGE).float_rgb)
+            style.SetColor(*pv.Color(EDGE if picked else "white").float_rgb)
+            style.SetBackgroundOpacity(1.0 if picked else 0.85 * faded)
+            style.SetFontSize(17 if picked else 14)
+            label.GetPositionCoordinate().SetValue(26 if picked else 12, -8 if picked else -6)
+            for actor in (shape, label):
+                actor.SetVisibility(self.shown["control"])
+        if chosen and self.shown["control"]:
+            at, (_, label), centres, (outline, colour) = self._marks[self.selected]
+            halo = []
+            for shade, width in ((EDGE, 9), (BRIGHT, 5)):
+                ring = _flat(RING, shade, fill=False)
+                ring.GetProperty().SetLineWidth(width)
+                halo.append(ring)
+            big = [(1.45 * x, 1.45 * y) for x, y in outline]
+            edge = _flat(big, EDGE, fill=False)
+            self._picked = [*halo, _flat(big, colour), edge]
+            for actor in self._picked:
+                actor.GetPositionCoordinate().SetValue(*map(float, at))
+                renderer.AddViewProp(actor)
+            renderer.RemoveViewProp(label)  # added again, to sit on top of everything
+            renderer.AddViewProp(label)
             seen = [(R, C) for R, C in self._poses
                     if any(np.allclose(C, c) for c in centres)]
             if seen and self.shown["cameras"]:
