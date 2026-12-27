@@ -275,10 +275,15 @@ def _not_used(project: Project) -> str:
             continue
         off = ["–"] * 3
         if p.role == ROLE_OFF:
-            reason = "Turned off"
+            reason = "Turned off" + (f": {escape(p.reason)}" if p.reason else "")
             cams = automark.cameras(project) if cams is None else cams
             if p.z is not None and (seen := automark.preview(project, p, cams)):
                 off = [f"{v:+.{d}f}" for v in seen[:3]]
+            elif len(p.marks) < 2:  # say why there are only dashes
+                reason += (f". No error: marked on {len(p.marks)} photo"
+                           f"{'' if len(p.marks) == 1 else 's'}; 2 are needed")
+            else:
+                reason += ". No error: its marked photos aren't calibrated"
         elif r.used and p.name not in r.used:
             reason = "Added after the calibration"
         elif len(p.marks) < 2:

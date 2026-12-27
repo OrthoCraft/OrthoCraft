@@ -44,3 +44,11 @@ def test_a_half_left_out_of_test_control_does_not_count():
     misses = {n: np.array([0.01, 0.0, 0.01]) for n in "abcd"}
     misses["e"] = np.array([0.2, 0.0, np.nan])
     assert align.judge(misses, 0.006) == ["e"]
+
+
+def test_the_report_says_why_a_point_is_off_and_has_no_error():
+    from photogrammetry.core import report_html
+    project = _project()
+    project.points.append(GroundPoint("103", 1.0, 2.0, 3.0, role="off", reason="Paint <worn>"))
+    text = report_html._not_used(project)
+    assert "Turned off: Paint &lt;worn&gt;. No error: marked on 0 photos; 2 are needed" in text

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QDialog, QFileDialog, QHBoxLayout,
+from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QLineEdit,
                                QHeaderView, QListWidget, QListWidgetItem,
                                QMessageBox, QSplitter, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
@@ -106,6 +106,12 @@ class GcpPage(QWidget):
         self.table.itemChanged.connect(self._edited)
         self.table.currentCellChanged.connect(lambda r, c, pr, pc: r != pr and self._show_point())
         ground.body.addWidget(self.table, 1)
+        self.reason = QLineEdit(maxLength=120)
+        self.reason.setToolTip("Printed in the Quality Report beside this point")
+        self.reason.editingFinished.connect(self._set_reason)
+        self.reason.hide()
+        self._reason_point: GroundPoint | None = None
+        ground.body.addWidget(self.reason)
         self.readiness = muted()
         ground.body.addWidget(self.readiness)
 
@@ -376,6 +382,12 @@ class GcpPage(QWidget):
         point.use = use
         self.state.touch(self.state.points_changed)
 
+    def _set_reason(self) -> None:
+        point, text = self._reason_point, self.reason.text().strip()
+        if point is not None and point in self.state.project.points and text != point.reason:
+            point.reason = text
+            self.state.set_modified()
+
     def _edited(self, item) -> None:
         row, col = item.row(), item.column()
         point = self.state.project.points[row]
@@ -530,6 +542,12 @@ class GcpPage(QWidget):
 
     def _show_point(self) -> None:
         point = self.current_point()
+        self._reason_point = point
+        self.reason.setVisible(point is not None and point.role == ROLE_OFF)
+        if point is not None:
+            self.reason.setPlaceholderText(
+                f"Why is {point.name} turned off? Optional, printed in the Quality Report.")
+            self.reason.setText(point.reason)
         previous = self.photo_list.currentItem()
         previous = previous.data(Qt.ItemDataRole.UserRole) if previous else None
         same_point = point is not None and point.name == self.map.highlight_point

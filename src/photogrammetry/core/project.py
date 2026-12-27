@@ -100,6 +100,7 @@ class GroundPoint:
     # Auto-mark's spot on photos marked by hand. Only shown, never used in any calculation.
     compare: dict[str, list[float]] = field(default_factory=dict)
     use: str = USE_BOTH
+    reason: str = ""  # why it is turned off, in the user's words
 
     @property
     def uses_position(self) -> bool:
