@@ -14,10 +14,12 @@ from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel, Q
 from pyvistaqt import QtInteractor
 from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
+from photogrammetry.core.options import DenseOptions
 from photogrammetry.core import classes, linework as geometry, model3d, pointlod
 from photogrammetry.core.project import Feature, KIND_LINE, KIND_POINT, ROLE_OFF
 from photogrammetry.pipeline import automark
 
+from .fine_panel import FinePanel
 from . import cloud_view, theme
 from .class_tools import ClassTools
 from .camera_controls import Controls, screen_lines
@@ -140,6 +142,12 @@ class View3D(QWidget):
         bar.addWidget(self.size)
         self.linework_slot = QHBoxLayout()
         bar.addLayout(self.linework_slot)
+        self.fine_button = chip("Fine Detail")
+        self.fine_button.setAutoExclusive(False)
+        self.fine_button.toggled.connect(self._show_fine)
+        self.fine_panel: FinePanel | None = None
+        if source is None:
+            bar.addWidget(self.fine_button)
         bar.addWidget(button("Open File…", self._open))
         for title, name in (("Top", "top"), ("Front", "front"), ("Side", "side"), ("Fit", "fit")):
             bar.addWidget(button(title, lambda _=False, n=name: self.controls.view(n)))
@@ -185,6 +193,61 @@ class View3D(QWidget):
         state.features_changed.connect(self._draw_linework)
         state.products_changed.connect(self._stale)
         state.project_replaced.connect(self._new_project)
+        state.products_changed.connect(self._allow_fine)
+        self.source.currentIndexChanged.connect(lambda _: self._allow_fine())
+
+    # Fine Detail ---------------------------------------------------------
+
+    def _allow_fine(self) -> None:
+        """The button works on a dense cloud made with OpenMVS; its tooltip says why not."""
+        why = ("Run Dense Point Cloud first." if not self._has("dense") else
+               "Fine Detail needs the OpenMVS engine, set on the Dense Point Cloud card."
+               if DenseOptions.of(self.state.project).engine != "openmvs" else
+               "Show the Dense Cloud tab first."
+               if self.source.currentData() != "dense" else "")
+        self.fine_button.setEnabled(not why)
+        self.fine_button.setToolTip(why or "Outline curbs and walls to measure them again on "
+                                           "the full size photos.")
+        if why:
+            self.fine_button.setChecked(False)
+
+    def _show_fine(self, on: bool) -> None:
+        if on:
+            if self.card_open and not self.close_card():
+                self.fine_button.setChecked(False)
+                return
+            if self.fine_panel is None:
+                self.fine_panel = FinePanel(self.state)
+                self.fine_panel.zoom_requested.connect(self.zoom_to)
+            if self.dock is not None:
+                self.dock.apply()  # the Linework panel makes way
+            self.row.addWidget(self.fine_panel)
+            self.fine_panel.show()
+            self.fine_panel.reload()
+        elif self.fine_panel is not None:
+            self.fine_panel.hide()
+            self.row.removeWidget(self.fine_panel)
+            self.state.set_tool(TOOL_PAN)
+            if self.dock is not None:
+                self.dock.apply()
+        self._wrap()
+
+    def zoom_to(self, index: int) -> None:
+        if self.model is None:
+            return
+        corners = self._local(self.state.project.features[index].vertices)
+        flat = np.isnan(corners[:, 2])
+        corners[flat, 2] = self.model.data.center[2]
+        low, high = corners.min(0), corners.max(0)
+        centre, size = (low + high) / 2, max(float(np.linalg.norm(high - low)), 1.0)
+        camera = self.plotter.camera
+        back = np.subtract(camera.position, camera.focal_point)
+        back /= max(np.linalg.norm(back), 1e-9)
+        camera.focal_point = tuple(centre)
+        camera.position = tuple(centre + back * size * 2.0)
+        self.plotter.renderer.ResetCameraClippingRange()
+        self._update_detail()
+        self.plotter.render()
 
     def _new_project(self):
         self._picked_tab = False
@@ -236,9 +299,11 @@ class View3D(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         self.detail.setValue(self.state.detail)
+        self._allow_fine()
         if self.dock is not None:
             self.dock.apply()
         self._choose_tab()
+        self._allow_fine()
         if self._loaded != self._path():
             self.reload()
         else:
@@ -352,6 +417,7 @@ class View3D(QWidget):
         self._show_info(None)
         if not self.card_open:
             self.card_open = True
+            self.fine_button.setChecked(False)
             if self.dock is not None:
                 self.dock.apply()  # the Linework panel makes way
             self.row.addWidget(self.card)

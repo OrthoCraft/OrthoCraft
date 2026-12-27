@@ -59,9 +59,8 @@ HELP = {
              "the usual (0.30 m).<br><b>1.5 ft:</b> widest (0.46 m), for surfaces that differ "
              "more.",
     "fine": "Outline curbs or building edges to measure them on the full size photos, for about "
-            "four times as many points there. Draw a closed polygon on the Orthomosaic page; it "
-            "goes on the <b>FINE</b> layer. Takes effect the next time the dense cloud runs, "
-            "with OpenMVS.",
+            "four times as many points there. The outline is a closed polygon "
+            "on the <b>FINE</b> layer. Needs OpenMVS.",
     "area": "Outline your site to process only that ground, which is quicker and smaller. "
             "Draw a closed polygon on the Orthomosaic page; it goes on the <b>AREA</b> layer. "
             "Delete the polygon to process the whole site again.",
@@ -94,6 +93,7 @@ def segment_line(panel, column, name: str, label: str, items, tip: str = "") -> 
 class DensePanel(QWidget):
     report = Signal()  # open the Dense Cloud part of the quality report
     draw_area = Signal()  # go and draw the processing area
+    show_fine = Signal()  # go to the Fine Detail panel in 3D View
 
     def __init__(self, state: AppState, changed):
         super().__init__()
@@ -123,26 +123,11 @@ class DensePanel(QWidget):
         line.addWidget(self.area, 1)
         line.addWidget(draw)
         column.addLayout(line)
-        line = QHBoxLayout()
-        label = muted("Fine Detail")
-        label.setFixedWidth(LABEL_WIDTH)
-        label.setToolTip(HELP["fine"])
-        self.fine = QLabel()
-        self.fine.setToolTip(HELP["fine"])
-        draw = button("Draw Area\u2026", lambda: self._draw_area(area.FINE, "#00e5ff"))
-        draw.setToolTip(HELP["fine"])
-        line.addWidget(label)
-        line.addWidget(self.fine, 1)
-        line.addWidget(draw)
-        column.addLayout(line)
-        segment_line(self, column, "fine_points", "Fine Points",
-                     (("fewer", "Fewer"), ("more", "More"), ("all", "All")))
-        segment_line(self, column, "blend", "Edge Blend",
-                     ((0.1524, "0.5 ft"), (0.3048, "1 ft"), (0.4572, "1.5 ft")))
-        self.patch = button("Add Fine Detail to Current Cloud", self._add_patch)
-        self.patch.setToolTip("Measures just the fine outlines on the full size photos and swaps "
-                              "those points into the cloud you have.")
-        column.addWidget(self.patch)
+        self.fine = QPushButton(objectName="more")
+        self.fine.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.fine.setToolTip("A full run measures these outlines too. Click to see them in 3D View.")
+        self.fine.clicked.connect(self.show_fine.emit)
+        column.addWidget(self.fine)
         self.apply = button("Apply to Current Cloud", self._apply)
         self.apply.setToolTip("Applies Noise Filtering and Edge Cleanup to the cloud you have, "
                               "without running it again. You can change them back.")
@@ -222,23 +207,6 @@ class DensePanel(QWidget):
         self.note.setText(" ".join(said) + " Run Orthomosaic again to update its surface model.")
         self.note.setVisible(True)
 
-    def _add_patch(self) -> None:
-        project = self.state.project
-        if self._cloud() is None or self.state.processing:
-            return
-        snapshot = copy.deepcopy(project)
-        folder = work_folder(self.state.path)
-        done = run_task(self, "Adding fine detail",
-                        lambda p: dense.run(snapshot, folder, p, patch_only=True), cancellable=True)
-        if done is None or self.state.project is not project:
-            return
-        if self.state.project.products.orthomosaic:  # it can use the new surface
-            project.settings[ORTHO_STALE] = True
-        self.state.touch(self.state.products_changed)
-        self.changed()
-        self.note.setText("Fine detail added. Run Orthomosaic again to update its surface model.")
-        self.note.setVisible(True)
-
     def _draw_area(self, layer: str, colour: str) -> None:
         project = self.state.project
         if project.layer(layer) is None:
@@ -269,11 +237,9 @@ class DensePanel(QWidget):
         self.area.setText("Drawn outline" if drawn == 1 else f"{drawn} drawn outlines"
                           if drawn else "Whole site")
         fine = len(area.outlines(self.state.project, area.FINE))
-        self.fine.setText("Drawn outline" if fine == 1 else f"{fine} drawn outlines"
-                          if fine else "None")
+        self.fine.setVisible(fine > 0)
+        self.fine.setText(f"Includes {fine} Fine Detail outline{'' if fine == 1 else 's'}")
         self.view_report.setVisible(self._cloud() is not None)
-        self.patch.setVisible(self._cloud() is not None and fine > 0
-                              and DenseOptions.of(self.state.project).engine == "openmvs")
         cloud = self._cloud()
         self.apply.setVisible(cloud is not None and any(self._wanted(cloud)))
         self.note.setVisible(bool(self.note.text()))

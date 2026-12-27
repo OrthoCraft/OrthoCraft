@@ -20,7 +20,8 @@ import numpy as np
 from scipy.sparse import coo_matrix
 from scipy.spatial.transform import Rotation
 
-from ..core import classes, denoise, densereport, edgeclean, georef, model3d, thin
+from ..core import (classes, denoise, densereport, edgeclean, finedetail, georef, model3d,
+                    thin)
 from ..core.area import FINE, FINE_CELL, Area, outlines
 from ..core.options import DenseOptions
 from ..core.project import UNITS, Products, Project, Results
@@ -133,6 +134,12 @@ def run(project: Project, folder: Path, progress, longest: int = 0,
                    georef.wkt(project.crs))
         if not keep_work:
             shutil.rmtree(work, ignore_errors=True)
+        finedetail.record(project.products.dense, project)
+        marks = classes.noise_file(Path(project.products.dense))
+        marks.unlink(missing_ok=True)  # they counted the points as they were
+        if options.edge_cleanup != "off":
+            edgeclean.run(Path(project.products.dense), project.crs.unit, options.edge_cleanup,
+                          lambda f, m: progress(0.99, m))
         return Products(**vars(project.products)), results
     # High keeps everything fused; the others keep one point per square of this size (metres).
     # OpenMVS repeats points where blocks meet, so it always keeps one per spacing.
@@ -170,6 +177,9 @@ def run(project: Project, folder: Path, progress, longest: int = 0,
         record["fine_outlines"] = len(outlines(project, FINE)) if fine else 0
         thin.record_path(cloud).write_text(json.dumps(record))
     classes.noise_file(cloud).unlink(missing_ok=True)  # it belongs to the previous cloud
+    finedetail.record_path(cloud).unlink(missing_ok=True)
+    if fine:
+        finedetail.record(cloud, project)
     if options.edge_cleanup != "off":
         edgeclean.run(cloud, project.crs.unit, options.edge_cleanup,
                       lambda f, m: progress(0.99, m))

@@ -66,7 +66,8 @@ class MainWindow(QMainWindow):
                                           self.map_page.linework_slot, self.map_page.map,
                                           other=self.map_page.color_button)
         self.view3d.dock = LineworkDock(self.linework, self.view3d, self.view3d.row,
-                                        self.view3d.linework_slot, self.view3d.plotter.interactor)
+                                        self.view3d.linework_slot, self.view3d.plotter.interactor,
+                                        other=self.view3d.fine_button)
         self.map_page.map.line_menu.connect(self.linework.view_menu)
         self.view3d.line_menu.connect(self.linework.view_menu)
         self.state.line_finished.connect(self._line_saved)
@@ -79,6 +80,7 @@ class MainWindow(QMainWindow):
         self.sub_nav.chosen.connect(self._section)
         self.process_page.go_to.connect(self.nav.setCurrentRow)
         self.process_page.area_requested.connect(self._draw_area)
+        self.process_page.fine_requested.connect(self._fine_detail)
         self.map_page.back_requested.connect(lambda: self._section("dense"))
         processing = self.nav.items[PAGES.index("Processing")]
         self.process_page.progressed.connect(processing.set_count)
@@ -207,6 +209,11 @@ class MainWindow(QMainWindow):
         self.nav.setCurrentRow(PAGES.index("Processing"))
         self.sub_nav.light(key)
         self.process_page.show_section(key)
+
+    def _fine_detail(self) -> None:
+        self.nav.setCurrentRow(PAGES.index("3D View"))
+        self.view3d.source.setCurrentIndex(self.view3d.source.findData("dense"))
+        self.view3d.fine_button.setChecked(self.view3d.fine_button.isEnabled())
 
     def _draw_area(self) -> None:
         if not full_is_current(self.state.project):

@@ -113,6 +113,7 @@ class ProcessPage(QWidget):
     report_requested = Signal()
     dense_report_requested = Signal()
     area_requested = Signal()
+    fine_requested = Signal()
     progressed = Signal(object)  # percentage text while running, None when idle
     step_progress = Signal(float, str)
     step_ended = Signal(str, str, str)  # step, "done", "cancelled" or "failed", and why
@@ -199,6 +200,7 @@ class ProcessPage(QWidget):
         self.dense_panel = DensePanel(self.state, self._fill_panel)
         self.dense_panel.report.connect(self.dense_report_requested.emit)
         self.dense_panel.draw_area.connect(self.area_requested.emit)
+        self.dense_panel.show_fine.connect(self.fine_requested.emit)
         column.addWidget(self.dense_panel)
         self.splat_panel = SplatPanel(self.state, self._fill_panel)
         column.addWidget(self.splat_panel)
