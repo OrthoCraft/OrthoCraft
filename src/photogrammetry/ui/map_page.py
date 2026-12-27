@@ -23,7 +23,7 @@ from .state import AppState
 from .widgets import Card, ChipRow, button, chip
 
 LAYERS = (("Orthomosaic", "orthomosaic"), ("Surface model (DSM)", "dsm"),
-          ("Sparse DSM", "sparse_dsm"))
+          ("Ground model (DTM)", "dtm"), ("Sparse DSM", "sparse_dsm"))
 
 
 def _cloud_picture(path: str, width: int = 1800):
@@ -47,6 +47,21 @@ def _cloud_picture(path: str, width: int = 1800):
             r, c = np.minimum(row + dy, height - 1), np.minimum(col + dx, width - 1)
             rgba[r, c, :3], rgba[r, c, 3] = colour, 255
     return to_qimage(rgba), (w, e, s, n)
+
+
+def layer_path(products, key: str) -> str:
+    """The file a layer shows. The ground model has no entry of its own: it is the dtm.tif
+    beside the surface model, unless that one is left from an earlier run."""
+    if key != "dtm":
+        return getattr(products, key)
+    if not products.dsm:
+        return ""
+    surface = Path(products.dsm)
+    ground = surface.with_name("dtm.tif")
+    if (not ground.exists() or not surface.exists()
+            or ground.stat().st_mtime < surface.stat().st_mtime - 60):
+        return ""
+    return str(ground)
 
 
 class MapPage(QWidget):
@@ -259,7 +274,7 @@ class MapPage(QWidget):
         self.map.update()
 
     def export(self) -> None:
-        path = getattr(self.state.project.products, self.source.currentData())
+        path = layer_path(self.state.project.products, self.source.currentData())
         if not path or not Path(path).exists():
             return
         self._close_export()
@@ -285,9 +300,12 @@ class MapPage(QWidget):
     def reload(self) -> None:
         self.edit_button.setChecked(False)
         self._close_export()  # it was about the layer being left
-        path = getattr(self.state.project.products, self.source.currentData())
+        path = layer_path(self.state.project.products, self.source.currentData())
         self.map.placeholder = (f"No {self.source.currentText().lower()} yet. "
                                 "Process the photos or open a GeoTIFF.")
+        if self.source.currentData() == "dtm":
+            self.map.placeholder = ("No ground model yet. Turn on Raster DTM under Additional "
+                                    "Outputs and run Orthomosaic.")
         raster = None
         if self.state.rewriting:
             self.map.placeholder = "Being remade. It will show when processing finishes."
@@ -341,7 +359,7 @@ class MapPage(QWidget):
     def _color_source(self):
         if self._lighting is None:
             return None, None
-        return getattr(self.state.project.products, self.source.currentData()), self._lighting
+        return layer_path(self.state.project.products, self.source.currentData()), self._lighting
 
     def _open(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "Open GeoTIFF", "", "GeoTIFF (*.tif *.tiff)")
@@ -369,6 +387,8 @@ class MapPage(QWidget):
         # A single-band file is elevation, not imagery, and the other way round.
         if raster.is_elevation != (key != "orthomosaic"):
             key = "dsm" if raster.is_elevation else "orthomosaic"
+        if key == "dtm":  # an opened elevation file is taken as the surface model
+            key = "dsm"
         setattr(self.state.project.products, key, path)
         self.source.setCurrentIndex(self.source.findData(key))
         self.state.touch(self.state.products_changed)
