@@ -10,10 +10,11 @@ from photogrammetry.core.options import SMOOTHING, OrthoOptions
 
 from .dense_options import LABEL_WIDTH, segment_line
 from .state import AppState
-from .widgets import ChipRow, muted, rule
+from .widgets import ChipRow, OnOff, muted, rule
 
 RESOLUTIONS = ((1, "1"), (2, "2"), (3, "3"), (5, "5"), (0, "Custom"))
 ON_OFF = ((False, "Off"), (True, "On"))
+GRID = ("grid_xyz", "grid_las", "grid_laz")
 HELP = {
     "resolution": "The orthomosaic's pixel size, in multiples of the ground sample distance."
                   "<br><b>1:</b> every detail the photos have. <b>Larger:</b> smaller files."
@@ -27,6 +28,7 @@ HELP = {
                    "<br><b>Filled:</b> takes the colour of the ground next to it. It isn't a "
                    "real picture of that spot.<br><b>Transparent:</b> left empty."
                    "<br>Both save the outlines in filled_ground.geojson.",
+    "grid": "Also save the surface as points on a grid. The orthomosaic does not need it.",
     "dtm": "A ground model with buildings, cars and trees taken off. It is approximate: check "
            "it before using it for design.",
 }
@@ -71,16 +73,48 @@ class OrthoPanel(QWidget):
         inner = QVBoxLayout(self.extra)
         inner.setContentsMargins(0, 0, 0, 0)
         inner.setSpacing(8)
-        inner.addWidget(QLabel("<b>Grid DSM</b>"))
-        self._checks(inner, (("grid_xyz", "XYZ"), ("grid_las", "LAS"), ("grid_laz", "LAZ")))
-        self._number(inner, "grid_spacing", "Grid Spacing")
+        self.grid_on, self.grid_more = self._switch(inner, "Grid DSM", HELP["grid"])
+        self.grid_on.toggled.connect(self._grid)
+        self._checks(self.grid_more.layout(), tuple((n, n[5:].upper()) for n in GRID))
+        self._number(self.grid_more.layout(), "grid_spacing", "Grid Spacing")
         inner.addWidget(rule())
-        inner.addWidget(QLabel("<b>Raster DTM</b>"))
-        self._box(inner, "dtm", "GeoTIFF", HELP["dtm"])
-        segment_line(self, inner, "dtm_resolution", "x GSD",
+        self.dtm_on, self.dtm_more = self._switch(inner, "Raster DTM", HELP["dtm"])
+        self.dtm_on.toggled.connect(lambda on: self._set("dtm", on))
+        segment_line(self, self.dtm_more.layout(), "dtm_resolution", "x GSD",
                      ((1, "1"), (3, "3"), (5, "5"), (10, "10")), HELP["dtm"])
         column.addWidget(self.extra)
         self.load()
+
+    def _switch(self, column, title: str, tip: str) -> tuple[OnOff, QWidget]:
+        """A heading with an Off/On pair, and the holder for what On shows."""
+        line = QHBoxLayout()
+        label, switch = QLabel(f"<b>{title}</b>"), OnOff()
+        label.setToolTip(tip)
+        switch.setToolTip(tip)
+        line.addWidget(label)
+        line.addStretch(1)
+        line.addWidget(switch)
+        column.addLayout(line)
+        holder = QWidget()
+        inner = QVBoxLayout(holder)
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.setSpacing(8)
+        column.addWidget(holder)
+        return switch, holder
+
+    def _grid(self, on: bool) -> None:
+        """Off unticks every format; On starts with LAS."""
+        options = OrthoOptions.of(self.state.project)
+        if on == any(getattr(options, n) for n in GRID):
+            self._enable()
+            return
+        for name in GRID:
+            setattr(options, name, on and name == "grid_las")
+            self._boxes[name].setChecked(getattr(options, name))
+        options.store(self.state.project)
+        self._enable()
+        self.state.set_modified()
+        self.changed()
 
     def _box(self, column, name: str, text: str, tip: str = "") -> None:
         box = self._boxes[name] = QCheckBox(text)
@@ -132,6 +166,11 @@ class OrthoPanel(QWidget):
             row.setCurrentIndex(values.index(value) if value in values else 0)
         for name, box in self._boxes.items():
             box.setChecked(getattr(options, name))
+        for switch, on in ((self.grid_on, any(getattr(options, n) for n in GRID)),
+                           (self.dtm_on, options.dtm)):
+            switch.blockSignals(True)
+            switch.setChecked(on)
+            switch.blockSignals(False)
         for name, (field, unit, _) in self._numbers.items():
             field.setText(f"{getattr(options, name):g}")
             unit.setText(self.state.project.crs.unit)
@@ -156,3 +195,10 @@ class OrthoPanel(QWidget):
         open_ = self.more.isChecked()
         self.more.setText(("\u25be" if open_ else "\u25b8") + "  Additional Outputs")
         self.extra.setVisible(open_)
+        # unticking the last format turns Grid DSM off
+        grid = any(getattr(options, n) for n in GRID)
+        self.grid_on.blockSignals(True)
+        self.grid_on.setChecked(grid)
+        self.grid_on.blockSignals(False)
+        self.grid_more.setVisible(grid)
+        self.dtm_more.setVisible(options.dtm)
