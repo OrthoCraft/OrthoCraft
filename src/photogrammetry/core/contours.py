@@ -175,13 +175,23 @@ def left_out_again(old: list, old_out: set, new: list, near: float) -> set:
     return out
 
 
-def save(path: Path, lines: list, out: set, made: str) -> None:
+def save(path: Path, lines: list, out: set, made: str, areas: list = ()) -> None:
     sizes = np.array([len(xy) for _, xy in lines], np.int64)
     part = path.with_name(path.stem + ".part.npz")
     np.savez(part, heights=np.array([h for h, _ in lines]), sizes=sizes,
              xy=np.vstack([xy for _, xy in lines]) if lines else np.empty((0, 2)),
-             out=np.array(sorted(out), np.int64), made=made)
+             out=np.array(sorted(out), np.int64), made=made,
+             area_sizes=np.array([len(a) for a in areas], np.int64),
+             areas=np.vstack(areas) if len(areas) else np.empty((0, 2)))
     part.replace(path)
+
+
+def load_areas(path: Path) -> list:
+    """The areas interpolated across (see classedit.Ground.cells_within)."""
+    with np.load(path) as data:
+        if "area_sizes" not in data.files or not len(data["area_sizes"]):
+            return []
+        return np.split(data["areas"], np.cumsum(data["area_sizes"])[:-1])
 
 
 def load(path: Path) -> tuple[list, set, str]:

@@ -7,6 +7,7 @@ each one sits in the cloud file, which is the order the classes are saved in.
 
 from __future__ import annotations
 
+import copy
 import json
 import shutil
 import threading
@@ -202,6 +203,7 @@ class Ground:
 
     def __init__(self, xyz: np.ndarray, cls: np.ndarray, unit: str):
         self.xyz, self.unit = xyz, unit
+        self.filled = None  # cells to carry heights across, whatever is in them
         self.cell = CELL / UNITS[unit]
         low, high = np.full(2, np.inf), np.full(2, -np.inf)
         for i in range(0, len(xyz), CHUNK):
@@ -263,6 +265,8 @@ class Ground:
         wide = ndimage.binary_erosion(ndimage.binary_dilation(wide, iterations=reach),
                                       iterations=reach)
         inside = ndimage.binary_fill_holes(wide)[reach:-reach, reach:-reach] | have
+        if self.filled is not None:
+            inside |= self.filled
         gaps = inside & ~have
         if gaps.any():
             rim = have & ndimage.binary_dilation(gaps)
@@ -284,7 +288,48 @@ class Ground:
             keep &= size[pieces] >= least
         return np.where(keep, z, np.nan)
 
-    def surface(self, origin, spacing: float, lines=(), most: int = 2_000_000):
+    # Areas to interpolate across, each kept as the middles of its cells, (n, 2) east, north.
+
+    def cells_within(self, origin, matrix: np.ndarray, size: tuple[int, int],
+                     outline) -> np.ndarray:
+        """The area of ground inside an outline on screen, given as select() takes it."""
+        z = self.grid()
+        have = np.isfinite(z)
+        if not have.any():
+            return np.empty((0, 2))
+        z = z[tuple(ndimage.distance_transform_edt(~have, return_distances=False,
+                                                   return_indices=True))]
+        row, column = np.indices(self.shape).reshape(2, -1)
+        east = self.west + (column + 0.5) * self.cell
+        north = self.north - (row + 0.5) * self.cell
+        clip = (np.column_stack([east, north, z.ravel(), np.ones(len(east))])
+                @ np.asarray(matrix, float).T)
+        width, height = size
+        ahead = clip[:, 3] > 1e-6
+        safe = np.where(ahead, clip[:, 3], 1.0)
+        x, y = (clip[:, 0] / safe + 1) / 2 * width, (1 - clip[:, 1] / safe) / 2 * height
+        near = np.flatnonzero(ahead & (x >= 0) & (x < width) & (y >= 0) & (y < height))
+        mask = _inside(width, height, outline)
+        near = near[mask[y[near].astype(np.intp), x[near].astype(np.intp)] > 0]
+        return np.column_stack([east[near] + origin[0], north[near] + origin[1]])
+
+    def _without(self, origin, areas) -> "Ground":
+        """This ground with nothing measured inside the areas, to be filled from around."""
+        if not areas:
+            return self
+        at = np.vstack(areas)
+        column = np.floor((at[:, 0] - origin[0] - self.west) / self.cell).astype(np.int64)
+        row = np.floor((self.north + origin[1] - at[:, 1]) / self.cell).astype(np.int64)
+        ok = (row >= 0) & (row < self.shape[0]) & (column >= 0) & (column < self.shape[1])
+        other = copy.copy(self)
+        other.filled = np.zeros(self.shape, bool)
+        other.filled[row[ok], column[ok]] = True
+        other.total, other.count = self.total.copy(), self.count.copy()
+        other.total[other.filled.ravel()] = 0
+        other.count[other.filled.ravel()] = 0
+        return other
+
+    def surface(self, origin, spacing: float, lines=(), most: int = 2_000_000, areas=()):
         """The ground as a TIN: (n, 3) east, north, height and (m, 3) corners of each triangle.
 
         Points are taken from the same grid as the contours, about spacing apart, so the two
@@ -292,6 +337,8 @@ class Ground:
         around. lines are breaklines from breaklines.lines_of: with them the result has a
         third value, how many pieces of line couldn't be followed.
         """
+        if areas:
+            return self._without(origin, areas).surface(origin, spacing, lines, most)
         step = max(spacing / self.cell, 1.0)
         rows, columns = (np.round(np.arange(0, n, step)).astype(np.int64).clip(0, n - 1)
                          for n in self.shape)
@@ -362,23 +409,28 @@ class Ground:
         return breaklines.held_apart(lines, height, 0.3048 / UNITS[self.unit])
 
     def lines(self, origin, interval: float, spacing: float, lines=(),
-              base: float = 0.0, smoothing: str = "Off", excluded=None) -> list:
+              base: float = 0.0, smoothing: str = "Off", excluded=None, areas=()) -> list:
         """Contours of the surface at this spacing, as surface() makes it, left off where
         no ground was seen. excluded are (n, 3) points taken out of the ground by hand:
         where they were, the lines carry on across from the ground around."""
         from . import contours
 
+        if areas:  # nothing measured inside them counts: the ground around carries across
+            return self._without(origin, areas).lines(origin, interval, spacing, lines, base,
+                                                      smoothing, excluded)
         lines = self.walls(origin, list(lines))
         made = self.surface(origin, spacing, lines)
         points, faces = made[:2]
         if len(faces):
-            seen = np.isfinite(self.grid())
-            if excluded is not None and len(excluded):
-                column = ((excluded[:, 0] - self.west) / self.cell).astype(np.int64)
-                row = ((self.north - excluded[:, 1]) / self.cell).astype(np.int64)
-                taken = np.zeros(self.shape, bool)
-                taken[row.clip(0, self.shape[0] - 1), column.clip(0, self.shape[1] - 1)] = True
-                seen |= ndimage.binary_dilation(taken, iterations=max(int(round(1 / CELL)), 1))
+            seen = np.isfinite(self.grid())
+            if excluded is not None and len(excluded):
+                column = ((excluded[:, 0] - self.west) / self.cell).astype(np.int64)
+                row = ((self.north - excluded[:, 1]) / self.cell).astype(np.int64)
+                taken = np.zeros(self.shape, bool)
+                taken[row.clip(0, self.shape[0] - 1), column.clip(0, self.shape[1] - 1)] = True
+                seen |= ndimage.binary_dilation(taken, iterations=max(int(round(1 / CELL)), 1))
+            if self.filled is not None:
+                seen |= self.filled
             middle = points[faces][:, :, :2].mean(axis=1)
             column = ((middle[:, 0] - origin[0] - self.west) / self.cell).astype(np.int64)
             row = ((self.north + origin[1] - middle[:, 1]) / self.cell).astype(np.int64)

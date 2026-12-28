@@ -56,6 +56,8 @@ class ClassTools(QObject):
         self.out: set = set()  # numbers of the lines that exports skip
         self._made = ""  # contours.signature() of what they were made from
         self.chosen: set = set()  # contour lines selected
+        self.areas: list = []  # interpolated across
+        self.for_area = False  # the outline being drawn is one of them
         self._undo_out: list = []  # (left out before, where linework's undo stood)
         self._pressed = None
         self._band: tuple | None = None  # corners of a Shift+drag box
@@ -122,6 +124,16 @@ class ClassTools(QObject):
                           "Strong 1.5 ft. Press Update Contours to apply it.")
         box.addWidget(QLabel("Smoothing"))
         box.addWidget(choice)
+        self.area_button = button("Interpolate Area", self._draw_area)
+        self.area_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.area_button.setToolTip(
+            "Draw round an area as for Draw Selection. Its contours are redrawn from the\n"
+            "ground around it, whatever is inside. Ctrl+Z takes the area back.")
+        box.addWidget(self.area_button)
+        self.no_areas_button = button("Clear Areas", self.clear_areas)
+        self.no_areas_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.no_areas_button.hide()
+        box.addWidget(self.no_areas_button)
         self.all_button = button("Include All", self.include_all)
         self.all_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.all_button.setToolTip(
@@ -224,6 +236,7 @@ class ClassTools(QObject):
         self.picked, self.outline, self.drawing = np.empty(0, np.int64), [], False
         self._line_actors, self._picked_actor, self._outline_actors = [], None, []
         self.lines, self.out, self._made = [], set(), ""
+        self.areas, self.for_area = [], False
         self.chosen, self._undo_out, self._band, self._band_actors = set(), [], None, []
         ready = usable and model.cls is not None
         self.contour_box.setVisible(ready)
@@ -249,6 +262,7 @@ class ClassTools(QObject):
             try:
                 if self._store().is_file():
                     self.lines, self.out, self._made = contours.load(self._store())
+                    self.areas = contours.load_areas(self._store())
                     self.on.setChecked(True)
             except (OSError, ValueError, KeyError):
                 pass  # unreadable: Create Contours makes them again
@@ -268,6 +282,7 @@ class ClassTools(QObject):
 
     def set_drawing(self, on: bool) -> None:
         self.drawing, self.outline, self.hover = on and self.model is not None, [], None
+        self.for_area = False
         if self.drawing:
             self._pick(np.empty(0, np.int64))
             self.view.plotter.interactor.setFocus()
@@ -353,8 +368,48 @@ class ClassTools(QObject):
                    if not i or self._apart(p, self.outline[i - 1]) > 2]
         if len(outline) < 3:
             return
+        area = self.for_area
         self.set_drawing(False)
-        self.select(outline)
+        if area:
+            self.interpolate(outline)
+        else:
+            self.select(outline)
+
+    # Areas the contours are interpolated across -----------------------------
+
+    def _draw_area(self) -> None:
+        if self.drawing and self.for_area:
+            self.set_drawing(False)
+        else:
+            self.set_drawing(True)
+            self.for_area = self.drawing
+            self.draw_button.setText("Draw Selection")  # the other button cancels this one
+        self._status()
+
+    def interpolate(self, outline) -> None:
+        """Redraw the contours inside an outline on the view from the ground around it."""
+        ground = self._ground()
+        if ground is None:
+            return
+        widget = self.view.plotter.interactor
+        cells = ground.cells_within(self.model.origin, self.matrix(),
+                                    (widget.width(), widget.height()), outline)
+        if not len(cells):
+            self.state.message.emit("There is no ground in that area.")
+            self._status()
+            return
+        self.areas.append(cells)
+        if self.create():
+            self._undo_out.append((None, self._stood()))  # None: an area to take back
+        else:
+            self.areas.pop()
+        self._status()
+
+    def clear_areas(self) -> None:
+        kept, self.areas = self.areas, []
+        if not self.create():
+            self.areas = kept
+        self._status()
 
     def matrix(self) -> np.ndarray:
         """Model coordinates to clip space, as the camera has it now."""
@@ -496,14 +551,18 @@ class ClassTools(QObject):
             self._ground_mark = hashlib.sha1(ground.tobytes()).hexdigest()
         return contours.signature(Path(self.state.project.products.dense), self._settings()[0],
                                   self._spacing(), breaklines.lines_of(self.state.project)[0],
-                                  self._smoothing(), self._ground_mark)
+                                  self._smoothing(), self._ground_mark + "".join(
+                                      f" {len(a)}@{a.mean(axis=0).round(1)}" for a in self.areas))
 
     def _status(self) -> None:
         """Say whether the lines still match, and enable what needs lines."""
         if self.model is None or self.model.cls is None:
             return
-        for b in (self.all_button, self.export_button):
+        for b in (self.all_button, self.export_button, self.area_button):
             b.setEnabled(bool(self.lines))
+        self.area_button.setText("Cancel Area" if self.drawing and self.for_area
+                                 else "Interpolate Area")
+        self.no_areas_button.setVisible(bool(self.areas))
         if not self.lines:
             self.status.setText("None yet.")
             return
@@ -513,45 +572,49 @@ class ClassTools(QObject):
             old = True
         self.create_button.setText("Update Contours" if old else "Create Contours")
         said = f"{len(self.lines):,} lines"
+        if self.areas:
+            said += f", {len(self.areas)} area{'s' if len(self.areas) > 1 else ''} interpolated"
         if self.out:
             said += f", {len(self.out):,} left out"
         self.status.setText(said + (". Out of date: press Update Contours." if old else "."))
 
-    def create(self) -> None:
+    def create(self) -> bool:
         if self.model is None or self.model.cls is None:
-            return
+            return False
         try:
             interval, _ = self._settings()
             spacing, ground, origin = self._spacing(), self._ground(), self.model.origin
             if ground is None:
-                return
+                return False
             runs, without = breaklines.lines_of(self.state.project)
             made, smoothing = self._signature(), self._smoothing()
             lines = run_task(self.view, "Create Contours",
                              lambda progress: ground.lines(origin, interval, spacing, runs,
                                                         smoothing=smoothing,
-                                                        excluded=self._excluded()))
+                                                        excluded=self._excluded(),
+                                                        areas=self.areas))
             if lines is None:
-                return
+                return False
             if not lines:
                 raise ValueError("There is no ground to draw contours from.")
             near = 1.5 if self.state.project.crs.unit != "m" else 0.5  # smoothing moves lines
             self.out = contours.left_out_again(self.lines, self.out, lines, near)
             self.lines, self._made = lines, made
             self.chosen, self._undo_out = set(), []
-            contours.save(self._store(), self.lines, self.out, self._made)
+            contours.save(self._store(), self.lines, self.out, self._made, self.areas)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self.view, "Contours", str(exc))
-            return
+            return False
         self.set_contours(True)
         self._status()
         if without:
             self.state.message.emit(f"{without} breakline{'s have' if without > 1 else ' has'} "
                                     "points with no elevation, which were left out.")
+        return True
 
     def _keep_out(self) -> None:
         try:
-            contours.save(self._store(), self.lines, self.out, self._made)
+            contours.save(self._store(), self.lines, self.out, self._made, self.areas)
         except OSError as exc:
             QMessageBox.warning(self.view, "Contours", str(exc))
         self.redraw_contours()
@@ -697,13 +760,24 @@ class ClassTools(QObject):
         self._keep_out()
 
     def undo_left_out(self) -> None:
-        if self._undo_out:
-            self.out = self._undo_out.pop()[0]
+        if not self._undo_out:
+            return
+        before = self._undo_out.pop()[0]
+        if before is not None:
+            self.out = before
             self._keep_out()
+        elif self.areas:
+            last = self.areas.pop()
+            earlier = self._undo_out
+            if self.create():
+                self._undo_out = earlier
+            else:
+                self.areas.append(last)
+            self._status()
 
     def _keep_out(self) -> None:
         try:
-            contours.save(self._store(), self.lines, self.out, self._made)
+            contours.save(self._store(), self.lines, self.out, self._made, self.areas)
         except OSError as exc:
             QMessageBox.warning(self.view, "Contours", str(exc))
         self.redraw_contours()
@@ -862,7 +936,7 @@ class ClassTools(QObject):
             lines = ground.walls(model.origin, lines)
 
             def work(progress):
-                made = ground.surface(model.origin, spacing, lines)
+                made = ground.surface(model.origin, spacing, lines, areas=self.areas)
                 points, faces = made[:2]
                 if len(faces):
                     outputs.save_landxml(path, points, faces, unit,

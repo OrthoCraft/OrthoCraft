@@ -104,3 +104,18 @@ def test_lines_carry_across_ground_taken_out_by_hand():
 
     assert not crossed(ground.lines(np.zeros(3), 0.5, 1.0))
     assert crossed(ground.lines(np.zeros(3), 0.5, 1.0, excluded=xyz[hole]))
+
+
+def test_an_area_is_interpolated_from_the_ground_around_it():
+    x, y = np.meshgrid(np.arange(0, 40, 0.2), np.arange(0, 40, 0.2))
+    z = x / 4 + np.where((np.abs(x - 18) < 4) & (np.abs(y - 20) < 4), 3.0, 0.0)  # a mound
+    xyz = np.column_stack([x.ravel(), y.ravel(), z.ravel()]).astype(np.float32)
+    ground = classedit.Ground(xyz, np.full(len(xyz), classes.GROUND, np.uint8), "m")
+    area = np.stack(np.meshgrid(np.arange(11, 25, 0.3), np.arange(13, 27, 0.3)), -1).reshape(-1, 2)
+
+    def top(areas):
+        made = ground.lines(np.zeros(3), 0.5, 1.0, areas=areas)
+        return max(h for h, xy in made if ((np.abs(xy - (18, 20)) < 3).all(axis=1)).any())
+
+    assert top([]) >= 7 and top([area]) <= 5.5
+    assert ground.filled is None and ground.count.sum() == len(xyz)  # left as it was
