@@ -43,6 +43,13 @@ GROW_NEAR = 0.08  # ground points are no higher than this over the ground beside
 STRIP_LIFT = 0.35  # a narrow strip of CSF ground this low is a curb or step, and is kept
 OBJECT = 3.0  # "surroundings": objects narrower than this are lifted out
 
+# Walls taken back out of the ground (metres).
+WALL_CELL = 0.1
+WALL_WIDE = 1.5  # anything narrower than this that stands up is a wall or an object
+WALL_STAND = 0.25  # by this much or more: curbs stay
+WALL_BESIDE = 1.5  # beside a building, faces steeper than 45 degrees are wall too,
+WALL_RISE = 0.3  # from this height over the ground there
+
 
 def folder() -> Path | None:
     """Where pdal, pcclassify and the model are, if they have been put in the tools folder."""
@@ -221,6 +228,39 @@ def buildings(xyz: np.ndarray, classes: np.ndarray, above: np.ndarray) -> np.nda
     return out
 
 
+def walls(xyz: np.ndarray, ground: np.ndarray, roof: np.ndarray) -> np.ndarray:
+    """Which ground points are really wall: a free-standing wall seen from above, or the face
+    of a building or of a step right beside one. Level ground on either side is left alone."""
+    shape = _shape(xyz, WALL_CELL)
+    cells = _cells(xyz, WALL_CELL, shape)
+
+    def grid(pick: np.ndarray, pair, start: float) -> np.ndarray:
+        out = np.full(shape, start, np.float32)
+        pair.at(out, (cells[0][pick], cells[1][pick]), xyz[pick, 2].astype(np.float32))
+        return out
+
+    low = grid(ground, np.minimum, np.inf)
+    have = np.isfinite(low)
+    if not have.any():
+        return np.zeros(len(xyz), bool)
+    filled = low[tuple(ndimage.distance_transform_edt(~have, return_distances=False,
+                                                      return_indices=True))]
+    opened = ndimage.grey_opening(filled, size=int(round(WALL_WIDE / WALL_CELL)) | 1)
+    narrow = xyz[:, 2] - opened[cells] > WALL_STAND
+    if not roof.any():
+        return ground & narrow
+    high = ndimage.maximum_filter(grid(ground, np.maximum, -np.inf), 3)
+    steep = high - ndimage.minimum_filter(low, 3) > WALL_RISE
+    covered = np.zeros(shape, bool)
+    covered[cells[0][roof], cells[1][roof]] = True
+    near = ndimage.distance_transform_edt(~covered) * WALL_CELL < WALL_BESIDE
+    floor = ndimage.minimum_filter(filled, size=int(round(4 / WALL_CELL)) | 1)
+    # Not the lip at the top, which belongs to the level ground behind it.
+    face = (near[cells] & steep[cells] & (xyz[:, 2] - floor[cells] > WALL_RISE)
+            & (xyz[:, 2] < high[cells] - 0.1))
+    return ground & (narrow | face)
+
+
 def vegetation(classes: np.ndarray, above: np.ndarray) -> np.ndarray:
     """Split by height over the ground: under 0.5 m, under 2 m, and taller."""
     out = classes.copy()
@@ -334,6 +374,9 @@ def run(project: Project, progress=lambda f, message: None) -> dict:
     above = heights_above(xyz, ground)
     classes[above < -1.0] = NOISE
     classes = buildings(xyz, classes, above)
+    wall = walls(xyz, classes == GROUND, classes == BUILDING)
+    classes[wall] = np.where(np.isin(found[wall], (LOW, MEDIUM, HIGH)), HIGH, UNCLASSIFIED)
+    above = heights_above(xyz, classes == GROUND)
     classes = vegetation(classes, above)
     classes = by_hand(project, xyz, classes, above, corner, unit)
 

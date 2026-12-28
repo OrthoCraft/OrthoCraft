@@ -202,3 +202,16 @@ def test_class_switches_count_only_in_the_classification_view():
     assert cloud_view.left_out(cloud_view.CLASSIFICATION, off) == off
     assert cloud_view.left_out(cloud_view.RGB, off) == {classes.NOISE}
     assert cloud_view.left_out(cloud_view.HEIGHT, {classes.GROUND}) == {classes.NOISE}
+
+
+def test_a_wall_is_not_ground_but_a_bank_is():
+    step = 0.05
+    x, y = (a.ravel() for a in np.meshgrid(np.arange(0, 20, step), np.arange(0, 6, step)))
+    z = np.where(x > 14, 1.0, 0.0)  # higher ground behind a step
+    z[(x > 5) & (x < 5.4)] = 0.9  # a free-standing wall, 0.4 m thick
+    xyz = np.column_stack([x, y, z])
+    ground, roof = np.ones(len(x), bool), np.zeros(len(x), bool)
+    wall = classify.walls(xyz, ground, roof)
+    assert wall[(x > 5.05) & (x < 5.35)].all()
+    lip = np.abs(x - 14) < 0.15  # the edge of the step itself may go
+    assert not wall[((x < 4.8) | (x > 5.6)) & ~lip].any()
