@@ -82,6 +82,16 @@ def by_hand_mask(cloud: Path, total: int) -> np.ndarray:
     return np.zeros(total, bool)
 
 
+def automatic(cloud: Path, total: int) -> np.ndarray | None:
+    """The classes as they were before any were given by hand, or None if none have been."""
+    before = cloud.with_name("dense_classes_auto.npz")
+    if before.exists():
+        with np.load(before) as held:
+            if str(held["stamp"]) == stamp(cloud) and len(held["classes"]) == total:
+                return held["classes"]
+    return None
+
+
 def load(project: Project) -> tuple[np.ndarray, dict] | None:
     """(class of each point, figures), or None if this cloud hasn't been classified."""
     cloud = densereport.cloud_of(project)

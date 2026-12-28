@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
 
-METHOD = 3  # raise when the same inputs would give other lines
+METHOD = 4  # raise when the same inputs would give other lines
 LEAST = 5  # vertices: shorter lines are left out
 
 
@@ -153,10 +153,10 @@ def _thinned(xy: np.ndarray, off: float) -> np.ndarray:
 
 
 def signature(cloud: Path, interval: float, spacing: float, breaklines: list,
-              smoothing: str = "Off") -> str:
-    """Changes when the lines would: other classes, interval, spacing, smoothing or
-    breaklines."""
-    made = hashlib.sha1(f"{METHOD} {cloud.stat().st_mtime_ns} {interval:g} {spacing:g} {smoothing}".encode())
+              smoothing: str = "Off", ground: str = "") -> str:
+    """Changes when the lines would: another cloud, interval, spacing, smoothing or
+    breaklines, or other points being ground (ground: a fingerprint of which are)."""
+    made = hashlib.sha1(f"{METHOD} {cloud.stat().st_mtime_ns} {interval:g} {spacing:g} {smoothing} {ground}".encode())
     for name, run in breaklines:
         made.update(name.encode())
         made.update(np.round(run, 4).tobytes())

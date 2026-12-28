@@ -362,16 +362,23 @@ class Ground:
         return breaklines.held_apart(lines, height, 0.3048 / UNITS[self.unit])
 
     def lines(self, origin, interval: float, spacing: float, lines=(),
-              base: float = 0.0, smoothing: str = "Off") -> list:
+              base: float = 0.0, smoothing: str = "Off", excluded=None) -> list:
         """Contours of the surface at this spacing, as surface() makes it, left off where
-        no ground was seen."""
+        no ground was seen. excluded are (n, 3) points taken out of the ground by hand:
+        where they were, the lines carry on across from the ground around."""
         from . import contours
 
         lines = self.walls(origin, list(lines))
         made = self.surface(origin, spacing, lines)
         points, faces = made[:2]
         if len(faces):
-            seen = np.isfinite(self.grid())
+            seen = np.isfinite(self.grid())
+            if excluded is not None and len(excluded):
+                column = ((excluded[:, 0] - self.west) / self.cell).astype(np.int64)
+                row = ((self.north - excluded[:, 1]) / self.cell).astype(np.int64)
+                taken = np.zeros(self.shape, bool)
+                taken[row.clip(0, self.shape[0] - 1), column.clip(0, self.shape[1] - 1)] = True
+                seen |= ndimage.binary_dilation(taken, iterations=max(int(round(1 / CELL)), 1))
             middle = points[faces][:, :, :2].mean(axis=1)
             column = ((middle[:, 0] - origin[0] - self.west) / self.cell).astype(np.int64)
             row = ((self.north + origin[1] - middle[:, 1]) / self.cell).astype(np.int64)

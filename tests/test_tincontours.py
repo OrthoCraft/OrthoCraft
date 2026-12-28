@@ -89,3 +89,18 @@ def test_smoothing_takes_out_jags_without_moving_far_or_crossing():
         assert np.allclose(low[[0, -1]], jagged[[0, -1]])  # ends stay
         assert (two - one).min() > 0.5 and np.abs(low[:, 1]).max() <= 0.4 + most
     assert contours.smoothed(lines, "Off") is lines
+
+
+def test_lines_carry_across_ground_taken_out_by_hand():
+    x, y = np.meshgrid(np.arange(0, 40, 0.2), np.arange(0, 40, 0.2))
+    xyz = np.column_stack([x.ravel(), y.ravel(), x.ravel() / 4]).astype(np.float32)
+    cls = np.full(len(xyz), classes.GROUND, np.uint8)
+    hole = (np.abs(xyz[:, 0] - 18) < 6) & (np.abs(xyz[:, 1] - 20) < 6)
+    cls[hole] = classes.UNCLASSIFIED
+    ground = classedit.Ground(xyz, cls, "m")
+
+    def crossed(lines):  # the 4.5 line runs north at x = 18, through the hole
+        return any(np.ptp(xy[:, 1]) > 38 for h, xy in lines if h == 4.5)
+
+    assert not crossed(ground.lines(np.zeros(3), 0.5, 1.0))
+    assert crossed(ground.lines(np.zeros(3), 0.5, 1.0, excluded=xyz[hole]))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import shutil
 from pathlib import Path
 
@@ -219,6 +220,7 @@ class ClassTools(QObject):
                   and Path(view._loaded) == Path(dense))
         self.model = model if usable else None
         self.ground, self.edits = None, None
+        self._ground_mark = ""  # which points are ground, worked out when first asked
         self.picked, self.outline, self.drawing = np.empty(0, np.int64), [], False
         self._line_actors, self._picked_actor, self._outline_actors = [], None, []
         self.lines, self.out, self._made = [], set(), ""
@@ -432,6 +434,7 @@ class ClassTools(QObject):
             self.view.refresh_points(index)
             if self.ground is not None:
                 self.ground.changed(index, before, after)
+            self._ground_mark = ""
         self._status()
         self.state.message.emit(f"{len(index):,} points changed. Saved with the cloud.")
         self._enable()
@@ -465,6 +468,17 @@ class ClassTools(QObject):
     def _smoothing(self) -> str:
         return next(name for name, b in self.smoothing.items() if b.isChecked())
 
+    def _excluded(self) -> np.ndarray | None:
+        """Where the points taken out of the ground by hand are."""
+        model = self.model
+        if model.order is None:
+            return None
+        auto = classes.automatic(Path(self.state.project.products.dense), model.total_points)
+        if auto is None:
+            return None
+        gone = (auto[model.order] == classes.GROUND) & (model.cls != classes.GROUND)
+        return np.asarray(model.data.points)[gone]
+
     def _ground(self) -> classedit.Ground | None:
         model = self.model
         if self.ground is None:
@@ -477,9 +491,12 @@ class ClassTools(QObject):
         return Path(self.state.project.products.dense).with_name("contours.npz")
 
     def _signature(self) -> str:
+        if not self._ground_mark:
+            ground = np.packbits(self.model.cls == classes.GROUND)
+            self._ground_mark = hashlib.sha1(ground.tobytes()).hexdigest()
         return contours.signature(Path(self.state.project.products.dense), self._settings()[0],
                                   self._spacing(), breaklines.lines_of(self.state.project)[0],
-                                  self._smoothing())
+                                  self._smoothing(), self._ground_mark)
 
     def _status(self) -> None:
         """Say whether the lines still match, and enable what needs lines."""
@@ -512,7 +529,8 @@ class ClassTools(QObject):
             made, smoothing = self._signature(), self._smoothing()
             lines = run_task(self.view, "Create Contours",
                              lambda progress: ground.lines(origin, interval, spacing, runs,
-                                                        smoothing=smoothing))
+                                                        smoothing=smoothing,
+                                                        excluded=self._excluded()))
             if lines is None:
                 return
             if not lines:
