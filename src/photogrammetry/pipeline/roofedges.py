@@ -51,7 +51,7 @@ def _ring(mask):
     h, w = mask.shape
     source = gdal.GetDriverByName("MEM").Create("", w, h, 1, gdal.GDT_Byte)
     source.GetRasterBand(1).WriteArray(mask.astype(np.uint8))
-    store = ogr.GetDriverByName("Memory").CreateDataSource("")
+    store = ogr.GetDriverByName("MEM").CreateDataSource("")
     layer = store.CreateLayer("o", geom_type=ogr.wkbPolygon)
     gdal.Polygonize(source.GetRasterBand(1), source.GetRasterBand(1), layer, -1)
     best = max((f.GetGeometryRef().GetGeometryRef(0).Clone() for f in layer),
@@ -158,7 +158,7 @@ def straight(ring, off, most):
 def _inside(corners, shape):
     """Which cells have their middle inside the polygon (corners as column, row edges)."""
     source = gdal.GetDriverByName("MEM").Create("", shape[1], shape[0], 1, gdal.GDT_Byte)
-    store = ogr.GetDriverByName("Memory").CreateDataSource("")
+    store = ogr.GetDriverByName("MEM").CreateDataSource("")
     layer = store.CreateLayer("p", geom_type=ogr.wkbPolygon)
     ring = ogr.Geometry(ogr.wkbLinearRing)
     for column, row in [*corners, corners[0]]:
