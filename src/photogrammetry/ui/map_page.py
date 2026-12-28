@@ -135,6 +135,7 @@ class MapPage(QWidget):
         self.local.hide()
         row.addWidget(self.local)  # its own card beside the view, as Linework is
         self.edit_button.toggled.connect(self._edit)
+        self.map.dismissed.connect(lambda: self.edit_button.setChecked(False))
         self.local_button.toggled.connect(self._local)
         for other in (self.color_button, self.edit_button):  # they share the right side
             other.toggled.connect(lambda on: on and self.local_button.setChecked(False))

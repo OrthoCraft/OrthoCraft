@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox,
                                QVBoxLayout)
@@ -68,6 +68,13 @@ class MosaicPanel(Card):
         column.addWidget(self.undo_button)
         view.outline_changed.connect(self.outlined)
         self._enable()
+
+    def event(self, event):
+        # Esc and Ctrl+Z work the same with the focus on this card as on the map.
+        if (event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
+                and self.view.outline_key(event)):
+            return True
+        return super().event(event)
 
     # Opening -------------------------------------------------------------
 

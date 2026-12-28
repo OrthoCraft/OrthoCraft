@@ -9,8 +9,9 @@ from __future__ import annotations
 import math
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSizeF, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF,
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSizeF, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QKeySequence, QPainter, QPainterPath, QPen,
+                           QPolygonF,
                            QTransform)
 from PySide6.QtWidgets import QWidget
 
@@ -48,6 +49,7 @@ class MapView(QWidget):
     point_clicked = Signal(str)
     line_menu = Signal(str, int, object)  # "point" or "piece", its number, where on screen
     outline_changed = Signal()  # the mosaic edit area was closed or cleared
+    dismissed = Signal()  # Esc with no mosaic edit area: leave editing
     located = Signal(float, float)  # a click made while locating local points
     cropped = Signal(object)  # [(e, n), ...] drawn for export, None if dropped
 
@@ -160,6 +162,39 @@ class MapView(QWidget):
         self._outline, self._closed, self._overlay = [], False, None
         self.outline_changed.emit()
         self.update()
+
+    def outline_key(self, event) -> bool:
+        """Esc and Ctrl+Z while editing the mosaic; True for those used up here.
+
+        Also takes the ShortcutOverride, so the linework's own Esc and Ctrl+Z don't run."""
+        undo = event.matches(QKeySequence.StandardKey.Undo)
+        if not self.outlining or not (undo or event.key() == Qt.Key.Key_Escape):
+            return False
+        event.accept()
+        if event.type() != QEvent.Type.KeyPress:
+            return True
+        if undo:
+            self._step_back()
+        elif self._outline:
+            self.clear_outline()
+        else:
+            self.dismissed.emit()
+        return True
+
+    def _step_back(self) -> None:
+        """Open a closed area again, or take back its last corner."""
+        if self._closed:
+            self._closed, self._overlay = False, None
+            self.outline_changed.emit()
+        elif self._outline:
+            self._outline.pop()
+        self.update()
+
+    def event(self, event):
+        if (event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
+                and self.outline_key(event)):
+            return True
+        return super().event(event)
 
     def set_overlay(self, picture) -> None:
         """(rgba, extent) drawn over the mosaic, or None."""
@@ -921,8 +956,6 @@ class MapView(QWidget):
         if self.outlining:
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
                 self._close_outline()
-            elif key == Qt.Key.Key_Escape:
-                self.clear_outline()
             elif key == Qt.Key.Key_Backspace and not self._closed and self._outline:
                 self._outline.pop()
                 self.update()
