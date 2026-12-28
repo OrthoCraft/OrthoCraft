@@ -125,6 +125,24 @@ def _inside(corners, shape):
     return source.ReadAsArray().astype(bool)
 
 
+def _face(z, known):
+    """The roof's height and slope at its known cells, none of it taken from beyond them."""
+    smooth = ndimage.median_filter(z, 5)
+    weight = ndimage.gaussian_filter(known.astype(np.float32), 3)
+    slopes = [ndimage.gaussian_filter(np.where(known, d, 0).astype(np.float32), 3)
+              / np.maximum(weight, 1e-6) for d in np.gradient(smooth)]
+    return smooth, slopes
+
+
+def _carried(z, known, where):
+    """Heights for the cells picked by where, on the face of the nearest known cell."""
+    smooth, (dr, dc) = _face(z, known)
+    _, (r, c) = ndimage.distance_transform_edt(~known, return_indices=True)
+    rows, cols = np.nonzero(where)
+    rr, cc = r[rows, cols], c[rows, cols]
+    return smooth[rr, cc] + dr[rr, cc] * (rows - rr) + dc[rr, cc] * (cols - cc)
+
+
 def straighten(grid, cell):
     """The grid with the edges of its roofs made straight; also which cells changed."""
     out = grid.copy()
@@ -151,12 +169,7 @@ def straighten(grid, cell):
         core = ndimage.binary_erosion(mine, iterations=4)
         add &= z < np.median(z[mine]) + 1.0  # never cut down what stands higher
         if add.any() and core.any():
-            smooth = ndimage.median_filter(grid[box], 5)
-            dr, dc = np.gradient(ndimage.gaussian_filter(smooth, 3))
-            _, (r, c) = ndimage.distance_transform_edt(~core, return_indices=True)
-            rows, cols = np.nonzero(add)
-            rr, cc = r[rows, cols], c[rows, cols]
-            z[add] = smooth[rr, cc] + dr[rr, cc] * (rows - rr) + dc[rr, cc] * (cols - cc)
+            z[add] = _carried(grid[box], core, add)
         if take.any():
             outside = ~ndimage.binary_dilation(mine | wanted, iterations=2)
             if outside.any():
@@ -169,11 +182,6 @@ def straighten(grid, cell):
         inner = wanted & (depth > RIM) & (depth < 2 * RIM)
         rim = wanted & (depth <= RIM) & near
         if inner.any() and rim.any():
-            smooth = ndimage.median_filter(grid[box], 5)
-            dr, dc = np.gradient(ndimage.gaussian_filter(smooth, 3))
-            _, (r, c) = ndimage.distance_transform_edt(~inner, return_indices=True)
-            rows, cols = np.nonzero(rim)
-            rr, cc = r[rows, cols], c[rows, cols]
-            z[rim] = smooth[rr, cc] + dr[rr, cc] * (rows - rr) + dc[rr, cc] * (cols - cc)
+            z[rim] = _carried(grid[box], inner, rim)
             changed[box] |= rim
     return out, changed

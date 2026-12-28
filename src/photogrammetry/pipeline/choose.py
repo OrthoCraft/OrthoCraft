@@ -19,10 +19,14 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage
 
+from . import roofedges
+
 SMALL = 8  # photos are compared at an eighth of their size
 SMOOTH = 0.5  # metres over which the height of trees is evened out
 EDGE_SMOOTH = 1.5  # the same where few photos see them, at the edge of the site
 MOST = 48  # photos compared at one place
+TALL = 0.7  # metres above the ground around it before something beside a roof can be a tree
+BESIDE = 1.5  # metres from a roof that this applies
 PALE = 150  # darkest colour channel of what counts as a white roof
 NEAR_ROOF = 0.3  # held against a photo just beside what it cannot see
 _TILE = 512  # nodes square worked out at a time
@@ -131,6 +135,8 @@ class Choice:
         low = ndimage.minimum_filter(ground[::4, ::4], max(int(6 / (4 * s)), 3))
         low = np.repeat(np.repeat(low, 4, 0), 4, 1)[:ground.shape[0], :ground.shape[1]]
         self._rise = ground - low
+        roofs = roofedges.roofs(ground, s) > 0
+        self._beside = _spread(roofs, BESIDE / s)
 
     def look(self, cameras, photos: SmallPhotos, gains, falloff, view, hidden, progress) -> None:
         """view(camera, rows, columns) and hidden(i, rows, columns) work on node slices."""
@@ -163,7 +169,7 @@ class Choice:
                             (r, c, values.shape, zlib.compress(values.tobytes(), 1)))
         finally:
             pool.shutdown(cancel_futures=True)
-        del self._soft, self._softer, self._bumpy, self._uneven, self._rise
+        del self._soft, self._softer, self._bumpy, self._uneven, self._rise, self._beside
 
     def against(self, photo: int, window) -> np.ndarray:
         """How much less a photo counts at each node of a window."""
@@ -239,6 +245,8 @@ class Choice:
         green = _greenness(broad)
         bumpy = self._bumpy[here]
         tree = _spread((green > 0.06) & (bumpy > 0.10), 0.5 / s) & (green > 0.02) & (bumpy > 0.06)
+        # Grass at the foot of a wall is green, and looks bumpy because of the drop beside it.
+        tree &= (rise > TALL) | ~self._beside[here]
         r = max(int(0.4 / s), 1)
         disk = np.hypot(*np.mgrid[-r:r + 1, -r:r + 1]) <= r
         tree = ndimage.binary_opening(np.pad(tree, r, mode="edge"), disk)[r:-r, r:-r]
