@@ -130,11 +130,16 @@ def _clearance(vertices: np.ndarray, owner: np.ndarray, lines: list, foot: float
     return reach
 
 
-def triangulate(ground: np.ndarray, lines: list, spacing: float, inside, foot: float = 1.0):
+def triangulate(ground: np.ndarray, lines: list, spacing: float, inside, foot: float = 1.0,
+                follow=()):
     """A TIN of the (n, 3) ground points and the lines.
 
     inside(xy) says which plan positions are within the surface. Returns (points, faces,
     pieces of line that the triangles couldn't follow, which is where lines cross).
+
+    follow are smoothed contours as (height, (n, 2)): they become sides of triangles too, so
+    that contours cut from this surface run along them. They are never walls, and give way to
+    the lines.
     """
     origin = ground[0, :2].copy() if len(ground) else np.zeros(2)
     ground = ground - [*origin, 0]
@@ -180,6 +185,22 @@ def triangulate(ground: np.ndarray, lines: list, spacing: float, inside, foot: f
             facing = np.einsum("nd,nkd->nk", off[:, 0], off) < -0.7
             keep &= ~(found[:, 0] & (facing & found).any(axis=1))
         ground = ground[keep]
+    for height, xy in follow:
+        xy = np.asarray(xy, float) - origin
+        run = _dense(np.column_stack([xy, np.full(len(xy), height)]), spacing / 2)
+        ok = inside(run[:, :2] + origin)
+        if len(vertices):
+            ok &= cKDTree(vertices[:, :2]).query(run[:, :2])[0] > spacing / 4
+        for part in _runs(run, ok):
+            if len(part) > 1:
+                first = len(vertices)
+                vertices = np.vstack([vertices, part])
+                pieces = np.vstack([pieces, np.column_stack(
+                    [np.arange(first, len(vertices) - 1), np.arange(first + 1, len(vertices))])])
+    if len(follow):
+        vertices, pieces = _merge(vertices, pieces)  # a closed ring ends where it began
+        if len(ground):
+            ground = ground[cKDTree(vertices[:, :2]).query(ground[:, :2])[0] > spacing / 2]
     missed = np.empty((0, 2), np.int64)
     for attempt in range(PASSES + 1):
         points = np.vstack([vertices, ground])

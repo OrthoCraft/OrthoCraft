@@ -329,7 +329,8 @@ class Ground:
         other.count[other.filled.ravel()] = 0
         return other
 
-    def surface(self, origin, spacing: float, lines=(), most: int = 2_000_000, areas=()):
+    def surface(self, origin, spacing: float, lines=(), most: int = 2_000_000, areas=(),
+                follow=()):
         """The ground as a TIN: (n, 3) east, north, height and (m, 3) corners of each triangle.
 
         Points are taken from the same grid as the contours, about spacing apart, so the two
@@ -338,7 +339,7 @@ class Ground:
         third value, how many pieces of line couldn't be followed.
         """
         if areas:
-            return self._without(origin, areas).surface(origin, spacing, lines, most)
+            return self._without(origin, areas).surface(origin, spacing, lines, most, follow=follow)
         step = max(spacing / self.cell, 1.0)
         rows, columns = (np.round(np.arange(0, n, step)).astype(np.int64).clip(0, n - 1)
                          for n in self.shape)
@@ -347,7 +348,7 @@ class Ground:
         whole = self._continuous()
         z = whole[np.ix_(rows, columns)]
         have = np.isfinite(z)
-        if lines:
+        if lines or follow:
             r, c = np.nonzero(have)
             ground = np.column_stack([
                 self.west + origin[0] + (columns[c] + 0.5) * self.cell,
@@ -364,7 +365,7 @@ class Ground:
                 return ok
 
             return breaklines.triangulate(ground, lines, step * self.cell, inside,
-                                          0.3048 / UNITS[self.unit])
+                                          0.3048 / UNITS[self.unit], follow)
         number = np.full(z.shape, -1, np.int64)
         number[have] = np.arange(have.sum())
         nw, ne = number[:-1, :-1], number[:-1, 1:]
@@ -391,6 +392,22 @@ class Ground:
             self.north + origin[1] - (rows[r] + 0.5) * self.cell,
             z[have][used] + origin[2]])
         return points, np.searchsorted(used, faces)
+
+    def calm_surface(self, origin, spacing: float, lines=(), areas=(), interval: float = 1.0,
+                     smoothing: str = "Off"):
+        """surface(), but with contours cut from it elsewhere, as in Civil 3D, running as
+        smoothly as the ones drawn here: the smoothed contours are built into its triangles."""
+        from . import contours
+
+        made = self.surface(origin, spacing, lines, areas=areas)
+        points, faces = made[:2]
+        if smoothing == "Off" or not len(faces):
+            return made
+        foot = 0.3048 / UNITS[self.unit]
+        runs = [run for _, run in lines if len(run) > 1]
+        follow = contours.smoothed(contours.of_tin(points, faces, interval, least=2), smoothing,
+                                   foot, lambda xy: breaklines.between(xy, runs, foot))
+        return self.surface(origin, spacing, lines, areas=areas, follow=follow)
 
     def walls(self, origin, lines: list) -> list:
         """Breaklines as the surface can follow them: see breaklines.held_apart."""

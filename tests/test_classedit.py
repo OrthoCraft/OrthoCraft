@@ -219,3 +219,29 @@ def test_older_projects_treat_the_breakline_layer_as_one(tmp_path):
         del layer["breakline"]
     path.write_text(json.dumps(data))
     assert [x.name for x in Project.load(path).layers if x.breakline] == ["BREAKLINE"]
+
+
+def test_exported_contours_are_as_smooth_as_the_drawn_ones():
+    """Contours cut from the exported TIN, as Civil 3D does it, on a bumpy slope."""
+    from photogrammetry.core import contours
+
+    rng = np.random.default_rng(7)
+    x, y = rng.uniform(0, 120, 60_000), rng.uniform(0, 120, 60_000)
+    z = 0.08 * x + 0.3 * np.sin(y / 9) + rng.normal(0, 0.12, len(x))
+    xyz = np.column_stack([x, y, z]).astype(np.float32)
+    ground = classedit.Ground(xyz, np.full(len(x), classes.GROUND, np.uint8), "us-ft")
+
+    def turning(made):
+        total = length = 0.0
+        for _, xy in contours.of_tin(made[0], made[1], 1.0):
+            step = np.diff(xy, axis=0)
+            angle = np.arctan2(step[:, 1], step[:, 0])
+            total += np.abs((np.diff(angle) + np.pi) % (2 * np.pi) - np.pi).sum()
+            length += np.hypot(*step.T).sum()
+        return total / length
+
+    origin = np.zeros(3)
+    raw = ground.surface(origin, 2.0)
+    calm = ground.calm_surface(origin, 2.0, smoothing="Light")
+    assert turning(calm) < 0.7 * turning(raw)
+    assert len(ground.calm_surface(origin, 2.0)[0]) == len(raw[0])  # Off leaves it alone

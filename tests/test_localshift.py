@@ -11,7 +11,7 @@ from osgeo import gdal, osr
 from PySide6.QtWidgets import QApplication
 
 from photogrammetry.core import localshift
-from photogrammetry.core.project import KIND_LINE, Feature, Project, Products
+from photogrammetry.core.project import KIND_LINE, Feature, Layer, Project, Products
 
 gdal.UseExceptions()
 
@@ -118,6 +118,7 @@ def test_cloud_and_linework_copies(tmp_path):
 
     project = Project(name="t", features=[
         Feature("CURB", KIND_LINE, [list(p) for p in SITE[:2]], [None])])
+    project.layers.append(Layer("CURB", "#ff7a1a"))
     localshift.save_linework(project, tmp_path / "lines.dxf", TRUE)
     line = next(iter(ezdxf.readfile(tmp_path / "lines.dxf").modelspace()))
     got = np.array([list(v.dxf.location) for v in line.vertices])

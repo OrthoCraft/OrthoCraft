@@ -94,6 +94,12 @@ SIZE_SHADER = SIZE_AT + """
 LEAST, MOST = 1.3, 18.0  # pixels, before Windows display scaling
 
 
+def left_out(mode: str, off: set[int]) -> set[int]:
+    """The classes not drawn. The class switches are for the Classification view; the other
+    views show the cloud as it is, always without the noise."""
+    return set(off) if mode == CLASSIFICATION else {classes.NOISE}
+
+
 class CloudPanel(QFrame):
     changed = Signal()  # the colours
     switched = Signal()  # a class turned off or on
@@ -168,7 +174,16 @@ class CloudPanel(QFrame):
     def _pick(self, mode: str) -> None:
         if mode != self.mode:
             self.mode = mode
+            self._show_switches()
             self.changed.emit()
+
+    def _show_switches(self) -> None:
+        """The class switches belong to the Classification view."""
+        model = self._model
+        self.list.setVisible(model is not None and model.cls is not None
+                             and self.mode == CLASSIFICATION)
+        if not self.isHidden():
+            self.place()
 
     def _switch(self, code: int) -> None:
         """A click anywhere on a class's Off/On pair turns it the other way."""
@@ -176,6 +191,10 @@ class CloudPanel(QFrame):
         off, on = self.switches[code]
         (off if code in self.hidden_classes else on).setChecked(True)
         self.switched.emit()
+
+    def hidden(self) -> set[int]:
+        """The classes not drawn in the view showing now."""
+        return left_out(self.mode, self.hidden_classes)
 
     def reset(self) -> None:
         """Another project: colours as measured, every class but noise drawn."""
@@ -200,7 +219,7 @@ class CloudPanel(QFrame):
             b.setEnabled(has[mode])
             b.setToolTip("" if has[mode] else why[mode])
             b.setChecked(mode == self.mode)
-        self.list.setVisible(model.cls is not None)
+        self._show_switches()
         self.show()
         self.place()
         self.raise_()

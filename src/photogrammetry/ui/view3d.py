@@ -479,7 +479,7 @@ class View3D(QWidget):
             shader.AddFragmentShaderReplacement(cloud_view.SHADER_AT, True, cloud_view.SHADER,
                                                 False)
             shader.GetFragmentCustomUniforms().SetUniformi(
-                "hiddenClasses", cloud_view.hidden_mask(self.cloud_panel.hidden_classes))
+                "hiddenClasses", cloud_view.hidden_mask(self.cloud_panel.hidden()))
             for name in ("pointScale", "pointLeast", "pointMost"):
                 shader.GetVertexCustomUniforms().SetUniformf(name, 2.0)
             self._shaders.append(shader)
@@ -540,7 +540,7 @@ class View3D(QWidget):
     def _hide_classes(self) -> None:
         for shader in self._shaders:
             shader.GetFragmentCustomUniforms().SetUniformi(
-                "hiddenClasses", cloud_view.hidden_mask(self.cloud_panel.hidden_classes))
+                "hiddenClasses", cloud_view.hidden_mask(self.cloud_panel.hidden()))
         self._depths = (None, None)  # what is in front has changed
         self.plotter.render()
 
@@ -551,7 +551,7 @@ class View3D(QWidget):
         if model is None or model.tiles is None:
             return
         self._new_colors()
-        self.plotter.render()
+        self._hide_classes()  # which switches count depends on the view; also renders
 
     # Level of detail -------------------------------------------------------
 
@@ -1095,7 +1095,7 @@ class View3D(QWidget):
             if apart[i] >= best:
                 break
             part = xyz[tiles.start[i]:tiles.start[i + 1]]
-            drawn = cloud_view.shown(self.model, self.cloud_panel.hidden_classes,
+            drawn = cloud_view.shown(self.model, self.cloud_panel.hidden(),
                                      slice(tiles.start[i], tiles.start[i + 1]))
             if drawn is not None:  # not a point of a class turned off
                 part = part[drawn]

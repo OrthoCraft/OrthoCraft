@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from photogrammetry.core import localshift, tiffexport as tx
-from photogrammetry.core.project import KIND_LINE, Feature, Project, Products
+from photogrammetry.core.project import KIND_LINE, Feature, Layer, Project, Products
 
 gdal.UseExceptions()
 WEST, NORTH = 1000.0, 2000.0
@@ -122,6 +122,7 @@ def test_tiles_skip_the_empty_ones(job):
 
 def test_linework_is_drawn_in_its_layer_colour(job):
     project, _ = job
+    project.layers.append(Layer("CURB", "#ff7a1a"))
     project.features = [Feature("CURB", KIND_LINE, [[1010, 1950, None], [1290, 1950, None]],
                                 [None])]
     _, ds = run(job, linework=True)

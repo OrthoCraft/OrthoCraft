@@ -222,11 +222,9 @@ class Products:
 
 def default_layers() -> list[Layer]:
     return [
-        Layer("EDGE-PAVEMENT", "#ffd400"),
-        Layer("CURB", "#ff7a1a"),
-        Layer("BUILDING", "#ff4fa3"),
         Layer("BREAKLINE", "#33e0ff", breakline=True),
-        Layer("SPOT", "#7dff5a"),
+        Layer("AREA", "#ffffff"),  # core.area: what gets processed
+        Layer("FINE", "#00e5ff"),  # core.area: where full size photos are used
     ]
 
 

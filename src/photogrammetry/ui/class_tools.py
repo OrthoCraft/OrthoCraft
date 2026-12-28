@@ -126,7 +126,8 @@ class ClassTools(QObject):
             b.clicked.connect(lambda _=False: self._status())
         self.smoothing["Light"].setChecked(True)
         choice.setToolTip("Evens out jags in the lines. Light moves a line 0.5 ft at most,\n"
-                          "Strong 1.5 ft. Press Update Contours to apply it.")
+                          "Strong 1.5 ft. Press Update Contours to apply it. Export Surface\n"
+                          "follows it too.")
         box.addWidget(QLabel("Smoothing"))
         box.addWidget(choice)
         self.area_button = button("Interpolate Area", self._draw_area)
@@ -159,7 +160,8 @@ class ClassTools(QObject):
         self.surface_button.setToolTip(
             "The ground as a TIN surface in a LandXML file, which Civil 3D imports as a\n"
             "surface. It carries straight across buildings, cars and clutter, and follows lines\n"
-            "drawn on breakline layers.")
+            "drawn on breakline layers. Unless Smoothing is Off, its contours at this Interval\n"
+            "come out as smooth as the ones drawn here.")
         self.surface_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         box.addWidget(self.surface_button)
         panel.layout().addWidget(self.contour_box)
@@ -498,7 +500,7 @@ class ClassTools(QObject):
         xyz = np.asarray(model.data.points)
         if matrix is None:
             matrix, size = self.matrix(), (widget.width(), widget.height())
-        hidden = set(self.view.cloud_panel.hidden_classes)
+        hidden = self.view.cloud_panel.hidden()
         found = run_task(self.view, "Selecting points",
                          lambda progress: classedit.select(xyz, model.tiles, model.cls, matrix,
                                                            size, outline, hidden))
@@ -1011,8 +1013,11 @@ class ClassTools(QObject):
 
             lines = ground.walls(model.origin, lines)
 
+            interval, smoothing = self._settings()[0], self._smoothing()
+
             def work(progress):
-                made = ground.surface(model.origin, spacing, lines, areas=self.areas)
+                made = ground.calm_surface(model.origin, spacing, lines, self.areas, interval,
+                                           smoothing)
                 points, faces = made[:2]
                 if len(faces):
                     outputs.save_landxml(path, points, faces, unit,

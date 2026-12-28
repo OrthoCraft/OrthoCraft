@@ -9,7 +9,7 @@ from PIL import Image, ImageFilter
 from photogrammetry.core import (crs, denoise, dxf, gcp, geotags, linework, model3d, photos, pointlod, report,
                                  report_html, quality,
                                  sample)
-from photogrammetry.core.project import (CameraResult, CoordinateSystem, Feature, GroundPoint, Photo,
+from photogrammetry.core.project import (CameraResult, CoordinateSystem, Feature, Layer, GroundPoint, Photo,
                                          PointResult, Project)
 from photogrammetry.core.raster import Raster
 
@@ -72,6 +72,7 @@ def test_dxf_keeps_coordinates_and_heights(tmp_path):
         Feature("SPOT", "point", [[5.0, 6.0, 7.0]]),
         Feature("BUILDING", "line", [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]),
     ])
+    project.layers += [Layer("CURB", "#ff7a1a"), Layer("BUILDING", "#ff4fa3"), Layer("SPOT", "#7dff5a")]
     project.layer("BUILDING").visible = False
     assert dxf.export_dxf(project, tmp_path / "a.dxf") == {"3d": 2, "2d": 1}
     doc = ezdxf.readfile(tmp_path / "a.dxf")
@@ -130,6 +131,7 @@ def test_linework_export_layer_choices(tmp_path):
         Feature("CURB", "line", [[10.0, 0.0, 1.0], [0.0, 10.0, 3.0]], *arc),
         Feature("BUILDING", "line", [[10.0, 0.0, 1.0], [0.0, 10.0, 3.0]], *arc),
         Feature("SPOT", "point", [[5.0, 6.0, 7.0]])])
+    project.layers += [Layer("CURB", "#ff7a1a"), Layer("BUILDING", "#ff4fa3"), Layer("SPOT", "#7dff5a")]
     project.layer("BUILDING").elevations = False
     project.layer("SPOT").export = False
     assert dxf.export_dxf(project, tmp_path / "a.dxf") == {"3d": 1, "2d": 1}

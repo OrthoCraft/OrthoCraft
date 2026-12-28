@@ -192,3 +192,13 @@ def test_either_button_of_a_class_pair_flips_it():
         assert (C.GROUND in panel.hidden_classes) == hidden
         assert off.isChecked() == hidden and on.isChecked() != hidden
     assert cloud_view.hidden_mask({C.GROUND, C.BUILDING}) == (1 << 2) | (1 << 6)
+
+
+def test_class_switches_count_only_in_the_classification_view():
+    from photogrammetry.core import classes
+    from photogrammetry.ui import cloud_view
+
+    off = {classes.GROUND, classes.NOISE}
+    assert cloud_view.left_out(cloud_view.CLASSIFICATION, off) == off
+    assert cloud_view.left_out(cloud_view.RGB, off) == {classes.NOISE}
+    assert cloud_view.left_out(cloud_view.HEIGHT, {classes.GROUND}) == {classes.NOISE}
