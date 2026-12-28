@@ -168,3 +168,19 @@ def test_opening_another_project_ends_the_queue(queue):
     queue.state.set_project(Project(), None)
     assert queue.phase == queue_window.SETUP and not queue.active
     assert not queue.page.queue_button.isEnabled()  # not calibrated
+
+
+def test_settings_are_locked_while_a_step_runs(queue):
+    page = queue.page
+    queue.hold.add("dense")
+    page.show_section("dense")
+    assert page.run(queue_window.STEPS[1])
+    queue.until(lambda: queue.ran)
+    assert not any(w.isEnabled() for w in (page.options_panel, page.ortho_panel,
+                                           page.splat_panel, page.preview_switch,
+                                           page.dense_panel.more))
+    assert page.dense_panel.view_report.isEnabled()
+    queue.hold.clear()
+    queue.until(lambda: not page.busy)
+    assert all(w.isEnabled() for w in (page.options_panel, page.ortho_panel, page.splat_panel,
+                                       page.preview_switch, page.dense_panel.more))

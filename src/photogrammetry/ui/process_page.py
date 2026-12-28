@@ -530,6 +530,7 @@ class ProcessPage(QWidget):
         self.notice.setVisible(bool(notice))
         self.panel_button.setText(action)
         self.panel_button.setEnabled(enabled)
+        self._lock_settings()
 
     @staticmethod
     def _file(path: str) -> bool:
@@ -614,6 +615,20 @@ class ProcessPage(QWidget):
         elif self.section:
             self._fill_panel()
         self.running.setVisible(self.busy and self.section == "sparse")
+        self._lock_settings()
+
+    def _lock_settings(self) -> None:
+        """While a step runs, no setting can change."""
+        free = not self.busy
+        for widget in (self.options_panel, self.options_panel.gear, self.splat_panel,
+                       self.ortho_panel, self.preview_switch, self.unlock_button,
+                       self.lock_button):
+            widget.setEnabled(free)
+        # The dense panel keeps its report and its Fine Detail link: they only show things.
+        for child in self.dense_panel.findChildren(
+                QWidget, options=Qt.FindChildOption.FindDirectChildrenOnly):
+            if child not in (self.dense_panel.view_report, self.dense_panel.fine):
+                child.setEnabled(free)
 
     def _show_progress(self, fraction: float, activity: str) -> None:
         self.ring.set_fraction(fraction)

@@ -84,6 +84,9 @@ class MainWindow(QMainWindow):
         self.map_page.back_requested.connect(lambda: self._section("dense"))
         processing = self.nav.items[PAGES.index("Processing")]
         self.process_page.progressed.connect(processing.set_count)
+        # A new coordinate system would throw away the result of the step that is running.
+        self.process_page.progressed.connect(
+            lambda running: self.gcp_page.crs_button.setEnabled(running is None))
 
         # The status bar sits beside the sidebar, not under it.
         self.status = QStatusBar()
