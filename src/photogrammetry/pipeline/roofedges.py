@@ -14,6 +14,7 @@ LEAST = 12.0  # square metres
 FLAT = 0.75  # share of a roof's cells that lie on an even face
 OFF = 0.4  # metres: how ragged an edge may be and still be one straight side
 MOST = 0.6  # metres: a corner never moves further than this
+RIM = 0.5  # metres in from the eave: the cloud is unsure here, so the roof's face carries on
 
 
 def roofs(grid, cell):
@@ -162,4 +163,17 @@ def straighten(grid, cell):
                 _, (r, c) = ndimage.distance_transform_edt(~outside, return_indices=True)
                 z[take] = grid[box][r[take], c[take]]
         changed[box] |= add | take
+        # The outermost roof is measured poorly, and photos laid over it bend. Carry the face
+        # measured just inside straight out to the edge.
+        depth = ndimage.distance_transform_edt(wanted) * cell
+        inner = wanted & (depth > RIM) & (depth < 2 * RIM)
+        rim = wanted & (depth <= RIM) & near
+        if inner.any() and rim.any():
+            smooth = ndimage.median_filter(grid[box], 5)
+            dr, dc = np.gradient(ndimage.gaussian_filter(smooth, 3))
+            _, (r, c) = ndimage.distance_transform_edt(~inner, return_indices=True)
+            rows, cols = np.nonzero(rim)
+            rr, cc = r[rows, cols], c[rows, cols]
+            z[rim] = smooth[rr, cc] + dr[rr, cc] * (rows - rr) + dc[rr, cc] * (cols - cc)
+            changed[box] |= rim
     return out, changed
