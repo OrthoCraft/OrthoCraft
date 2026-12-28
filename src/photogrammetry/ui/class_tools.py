@@ -88,11 +88,13 @@ class ClassTools(QObject):
         pair = QButtonGroup(switch)
         self.off, self.on = panel._button("Off"), panel._button("On")
         for b in (self.off, self.on):
-            b.setFixedWidth(34)
+            b.setFixedWidth(30)
             pair.addButton(b)
             line.addWidget(b)
-            b.clicked.connect(lambda _=False, b=b: self.set_contours(b is self.on))
+            # as for a class: a click anywhere on the pair turns it the other way
+            b.clicked.connect(lambda _=False: self.set_contours(not self._shown))
         self.off.setChecked(True)
+        self._shown = False  # the clicked button is checked before the click is heard
         box.addLayout(_row("<b>Contours</b>", None, switch))
         self.create_button = button("Create Contours", self.create, primary=True)
         self.create_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -243,6 +245,7 @@ class ClassTools(QObject):
         self.panel.setVisible(usable)
         if not ready:
             self.off.setChecked(True)
+            self._shown = False
         unit = self.state.project.crs.unit
         self.unit.setText("m" if unit == "m" else "ft")
         if not self.interval.text():
@@ -265,6 +268,7 @@ class ClassTools(QObject):
                     self.areas = contours.load_areas(self._store())
                     self._undo_out = self._area_undos()
                     self.on.setChecked(True)
+                    self._shown = True
             except (OSError, ValueError, KeyError):
                 pass  # unreadable: Create Contours makes them again
             self.redraw_contours()
@@ -566,6 +570,7 @@ class ClassTools(QObject):
 
     def set_contours(self, on: bool) -> None:
         (self.on if on else self.off).setChecked(True)
+        self._shown = on
         if not on:
             self.chosen = set()
         self.redraw_contours()
