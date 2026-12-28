@@ -811,7 +811,8 @@ class View3D(QWidget):
         """Press on a vertex and move to drag it; a press without a move is still a click."""
         kind, grab = event.type(), self._grab
         if (kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton
-                and not event.modifiers() and self.model is not None):
+                and not event.modifiers() and self.model is not None
+                and not (self.tools_3d is not None and self.tools_3d.drawing)):
             what, vertices = self._vertices()
             if not vertices:
                 return False
@@ -1168,6 +1169,10 @@ class View3D(QWidget):
 
     def _clicked(self, pos: QPointF, button, modifiers=None) -> None:
         if self.model is None:
+            return
+        if self.tools_3d is not None and self.tools_3d.drawing:  # corners of an area
+            if button == Qt.MouseButton.LeftButton:
+                self.tools_3d.add_corner(pos)
             return
         if button == Qt.MouseButton.RightButton:
             line = self._feature_at(pos) if self.state.tool == TOOL_SELECT else None

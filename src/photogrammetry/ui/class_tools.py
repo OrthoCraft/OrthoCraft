@@ -28,7 +28,7 @@ MINOR, MAJOR = "#ffffff", "#ffd400"
 PICKED = "#ff50c8"
 LEFT_OUT = "#ff3b30"  # contour lines that exports skip
 SHOWN = 200_000  # most selected points highlighted
-CLOSE = 10  # pixels: a click this near the first point closes the outline
+CLOSE = 14  # pixels: this near the first corner, the next one snaps to it and closes
 
 
 def _row(*parts) -> QHBoxLayout:
@@ -48,8 +48,11 @@ class ClassTools(QObject):
         self.model = None  # the dense cloud the tools are on, when they are
         self.edits: classedit.Edits | None = None
         self.ground: classedit.Ground | None = None
-        self.outline: list = []  # (x, y) on the view while drawing
+        self.corners: list = []  # of the outline being drawn, on the cloud, model coordinates
         self.hover = None
+        self._seen = None  # the camera the outline was last drawn for
+        self._looked = None  # which way it faced when the first corner went down
+        view.plotter.renderer.AddObserver("StartEvent", lambda *_: self._follow())
         self.drawing = False
         self.picked = np.empty(0, np.int64)
         self.lines: list = []  # the contours made, shown when On
@@ -130,10 +133,6 @@ class ClassTools(QObject):
             "Draw round an area as for Draw Selection. Its contours are redrawn from the\n"
             "ground around it, whatever is inside. Ctrl+Z takes the area back.")
         box.addWidget(self.area_button)
-        self.no_areas_button = button("Clear Areas", self.clear_areas)
-        self.no_areas_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.no_areas_button.hide()
-        box.addWidget(self.no_areas_button)
         self.all_button = button("Include All", self.include_all)
         self.all_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.all_button.setToolTip(
@@ -185,9 +184,10 @@ class ClassTools(QObject):
         self.draw_button = button("Draw Selection", lambda: self.set_drawing(not self.drawing),
                                   primary=True)
         self.draw_button.setToolTip(
-            "Click points round an area, then double-click, press Enter or click the first\n"
-            "point. It takes every point inside it, at any depth, except classes turned off.\n"
-            "Backspace removes a point, Esc cancels.")
+            "Click corners round an area, then click the first one again (the ring), double-click\n"
+            "or press Enter. It takes every point inside, at any depth, except classes turned\n"
+            "off. Drag, scroll or middle-drag to move the view while drawing; after turning it,\n"
+            "the area is taken as seen from above. Backspace removes a corner, Esc cancels.")
         inner.addWidget(self.draw_button)
         self.count = QLabel()
         inner.addWidget(self.count)
@@ -233,7 +233,7 @@ class ClassTools(QObject):
         self.model = model if usable else None
         self.ground, self.edits = None, None
         self._ground_mark = ""  # which points are ground, worked out when first asked
-        self.picked, self.outline, self.drawing = np.empty(0, np.int64), [], False
+        self.picked, self.corners, self.drawing = np.empty(0, np.int64), [], False
         self._line_actors, self._picked_actor, self._outline_actors = [], None, []
         self.lines, self.out, self._made = [], set(), ""
         self.areas, self.for_area = [], False
@@ -263,6 +263,7 @@ class ClassTools(QObject):
                 if self._store().is_file():
                     self.lines, self.out, self._made = contours.load(self._store())
                     self.areas = contours.load_areas(self._store())
+                    self._undo_out = self._area_undos()
                     self.on.setChecked(True)
             except (OSError, ValueError, KeyError):
                 pass  # unreadable: Create Contours makes them again
@@ -281,13 +282,13 @@ class ClassTools(QObject):
     # Drawing the outline ------------------------------------------------------
 
     def set_drawing(self, on: bool) -> None:
-        self.drawing, self.outline, self.hover = on and self.model is not None, [], None
+        self.drawing, self.corners, self.hover = on and self.model is not None, [], None
         self.for_area = False
         if self.drawing:
             self._pick(np.empty(0, np.int64))
             self.view.plotter.interactor.setFocus()
-            self.state.message.emit("Click points round the area and double-click to close. "
-                                    "Esc cancels.")
+            self.state.message.emit("Click corners round the area, then the first one again "
+                                    "to close. The view still moves. Esc cancels.")
         self.draw_button.setText("Cancel Selection" if self.drawing else "Draw Selection")
         self._draw_outline()
 
@@ -316,64 +317,137 @@ class ClassTools(QObject):
                 if key == Qt.Key.Key_Escape:
                     self.set_drawing(False)
                 elif key == Qt.Key.Key_Backspace:
-                    del self.outline[-1:]
+                    del self.corners[-1:]
                     self._draw_outline()
                 else:
                     self.finish()
             return True
-        if kind == QEvent.Type.MouseButtonPress:
-            if event.button() == Qt.MouseButton.LeftButton:
-                at = (event.position().x(), event.position().y())
-                if len(self.outline) > 2 and self._apart(at, self.outline[0]) <= CLOSE:
-                    self.finish()
-                else:
-                    self.outline.append(at)
-                    self._draw_outline()
-            return True
+        # The camera gets everything else, so the view can be moved; plain clicks come
+        # back through View3D._clicked as corners.
         if kind == QEvent.Type.MouseButtonDblClick:
-            self.finish()
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.finish()
             return True
         if kind == QEvent.Type.MouseMove:
             self.hover = (event.position().x(), event.position().y())
-            if self.outline:
+            if self.corners:
                 self._draw_outline()
-            return True
-        if kind == QEvent.Type.Wheel:  # the outline is on the screen: hold the view still
-            return bool(self.outline)
-        return kind == QEvent.Type.MouseButtonRelease
+        return False
+
+    def add_corner(self, pos) -> None:
+        """A click on the view while drawing: the next corner, or the first one again."""
+        at = (pos.x(), pos.y())
+        if self._snaps(at):
+            self.finish()
+            return
+        found = self.view._surface_point(pos)
+        if found is None:  # empty space: level with the last corner
+            origin = self.model.origin
+            height = (self.corners[-1][2] + origin[2] if self.corners
+                      else self.view.plotter.camera.focal_point[2] + origin[2])
+            found = self.view._on_plane(pos, height)
+        if found is None:
+            self.state.message.emit("Nothing to click there.")
+            return
+        if not self.corners:
+            self._looked = np.array(self.view.plotter.camera.direction)
+        self.corners.append(np.asarray(found, float) - self.model.origin)
+        self._draw_outline()
+
+    def on_screen(self) -> list:
+        """The corners as the view shows them now; those behind the eye left out."""
+        if not self.corners:
+            return []
+        widget = self.view.plotter.interactor
+        clip = np.column_stack([self.corners, np.ones(len(self.corners))]) @ self.matrix().T
+        ahead = clip[:, 3] > 1e-9
+        xy = clip[ahead, :2] / clip[ahead, 3:]
+        return [((x + 1) / 2 * widget.width(), (1 - y) / 2 * widget.height()) for x, y in xy]
+
+    def _snaps(self, at) -> bool:
+        if len(self.corners) < 3:
+            return False
+        first = self.on_screen()[0]
+        return float(np.hypot(at[0] - first[0], at[1] - first[1])) <= CLOSE
+
+    def _follow(self) -> None:
+        """Before each frame: keep the outline on the ground as the view moves."""
+        if not self.drawing or not self.corners:
+            return
+        if self.matrix().tobytes() != self._seen:
+            self._draw_outline(render=False)
 
     @staticmethod
     def _apart(a, b) -> float:
         return abs(a[0] - b[0]) + abs(a[1] - b[1])
 
-    def _draw_outline(self) -> None:
+    def _draw_outline(self, render: bool = True) -> None:
         renderer, widget = self.view.plotter.renderer, self.view.plotter.interactor
         for actor in self._outline_actors:
             renderer.RemoveViewProp(actor)
         self._outline_actors = []
-        points = self.outline + ([self.hover] if self.drawing and self.outline
-                                 and self.hover else [])
-        if self.drawing and len(points) > 1:
+        self._seen = self.matrix().tobytes() if self.corners else None
+        points = self.on_screen()
+        if self.drawing and points:
             ratio = widget.devicePixelRatioF()
-            flipped = [(x * ratio, (widget.height() - y) * ratio) for x, y in points]
+            closing = self.hover is not None and self._snaps(self.hover)
+            if self.hover is not None:
+                points = points + [points[0] if closing else self.hover]
+
+            def flip(x, y):
+                return x * ratio, (widget.height() - y) * ratio
+
+            flipped = [flip(*p) for p in points]
             cells = [[flipped[i], flipped[i + 1]] for i in range(len(flipped) - 1)]
-            for color, width in (("#000000", 4), (PICKED, 2)):
-                actor = screen_lines(cells, color, width * ratio)
-                renderer.AddViewProp(actor)
-                self._outline_actors.append(actor)
-        self.view.plotter.render()
+            # A ring on the first corner once three are down, larger when the cursor snaps.
+            if len(self.corners) > 2:
+                radius = (CLOSE if closing else 5) * ratio
+                cx, cy = flipped[0]
+                cells.append([(cx + radius * np.cos(a), cy + radius * np.sin(a))
+                              for a in np.linspace(0, 2 * np.pi, 25)])
+            if cells:
+                for color, width in (("#000000", 5 if closing else 4),
+                                     (PICKED, 3 if closing else 2)):
+                    actor = screen_lines(cells, color, width * ratio)
+                    renderer.AddViewProp(actor)
+                    self._outline_actors.append(actor)
+        if render:
+            self.view.plotter.render()
 
     def finish(self) -> None:
-        outline = [p for i, p in enumerate(self.outline)
-                   if not i or self._apart(p, self.outline[i - 1]) > 2]
-        if len(outline) < 3:
+        if len(self.corners) < 3:
+            return
+        matrix, size, outline = self._picture()
+        apart = [p for i, p in enumerate(outline)
+                 if not i or self._apart(p, outline[i - 1]) > 2]
+        if len(apart) < 3:
             return
         area = self.for_area
         self.set_drawing(False)
         if area:
-            self.interpolate(outline)
+            self.interpolate(apart, matrix, size)
         else:
-            self.select(outline)
+            self.select(apart, matrix, size)
+
+    def _picture(self) -> tuple:
+        """(matrix, size, outline) to pick by: the view as it is, or, if it has been turned
+        since the first corner, straight down on the outline."""
+        widget = self.view.plotter.interactor
+        now = np.array(self.view.plotter.camera.direction)
+        points = self.on_screen()
+        if float(now @ self._looked) > 0.999 and len(points) == len(self.corners):
+            return self.matrix(), (widget.width(), widget.height()), points
+        xy = np.array(self.corners)[:, :2]
+        low, high = xy.min(axis=0), xy.max(axis=0)
+        margin = (high - low).max() * 0.02 + 1e-3
+        low, high = low - margin, high + margin
+        span = high - low
+        size = tuple(int(v) for v in np.maximum(np.rint(span / span.max() * 2048), 1))
+        matrix = np.array([[2 / span[0], 0, 0, -2 * low[0] / span[0] - 1],
+                           [0, 2 / span[1], 0, -2 * low[1] / span[1] - 1],
+                           [0, 0, 0, 0], [0, 0, 0, 1.0]])
+        unit = (xy - low) / span
+        return matrix, size, [(x * size[0], (1 - y) * size[1]) for x, y in unit]
 
     # Areas the contours are interpolated across -----------------------------
 
@@ -386,29 +460,22 @@ class ClassTools(QObject):
             self.draw_button.setText("Draw Selection")  # the other button cancels this one
         self._status()
 
-    def interpolate(self, outline) -> None:
+    def interpolate(self, outline, matrix=None, size=None) -> None:
         """Redraw the contours inside an outline on the view from the ground around it."""
         ground = self._ground()
         if ground is None:
             return
         widget = self.view.plotter.interactor
-        cells = ground.cells_within(self.model.origin, self.matrix(),
-                                    (widget.width(), widget.height()), outline)
+        if matrix is None:
+            matrix, size = self.matrix(), (widget.width(), widget.height())
+        cells = ground.cells_within(self.model.origin, matrix, size, outline)
         if not len(cells):
             self.state.message.emit("There is no ground in that area.")
             self._status()
             return
         self.areas.append(cells)
-        if self.create():
-            self._undo_out.append((None, self._stood()))  # None: an area to take back
-        else:
-            self.areas.pop()
-        self._status()
-
-    def clear_areas(self) -> None:
-        kept, self.areas = self.areas, []
         if not self.create():
-            self.areas = kept
+            self.areas.pop()
         self._status()
 
     def matrix(self) -> np.ndarray:
@@ -418,11 +485,12 @@ class ClassTools(QObject):
             renderer.GetTiledAspectRatio(), -1, 1)
         return np.array([[m.GetElement(i, j) for j in range(4)] for i in range(4)])
 
-    def select(self, outline) -> None:
+    def select(self, outline, matrix=None, size=None) -> None:
         """Take in the points inside an outline given in the view's own pixels."""
         widget, model = self.view.plotter.interactor, self.model
         xyz = np.asarray(model.data.points)
-        matrix, size = self.matrix(), (widget.width(), widget.height())
+        if matrix is None:
+            matrix, size = self.matrix(), (widget.width(), widget.height())
         hidden = set(self.view.cloud_panel.hidden_classes)
         found = run_task(self.view, "Selecting points",
                          lambda progress: classedit.select(xyz, model.tiles, model.cls, matrix,
@@ -562,7 +630,6 @@ class ClassTools(QObject):
             b.setEnabled(bool(self.lines))
         self.area_button.setText("Cancel Area" if self.drawing and self.for_area
                                  else "Interpolate Area")
-        self.no_areas_button.setVisible(bool(self.areas))
         if not self.lines:
             self.status.setText("None yet.")
             return
@@ -600,7 +667,7 @@ class ClassTools(QObject):
             near = 1.5 if self.state.project.crs.unit != "m" else 0.5  # smoothing moves lines
             self.out = contours.left_out_again(self.lines, self.out, lines, near)
             self.lines, self._made = lines, made
-            self.chosen, self._undo_out = set(), []
+            self.chosen, self._undo_out = set(), self._area_undos()
             contours.save(self._store(), self.lines, self.out, self._made, self.areas)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self.view, "Contours", str(exc))
@@ -743,6 +810,10 @@ class ClassTools(QObject):
                                     " selected. Delete leaves them out of exports.")
         self.redraw_contours()
 
+    def _area_undos(self) -> list:
+        """An entry for each area, so Ctrl+Z takes them back even in a reopened project."""
+        return [(None, self._stood()) for _ in self.areas]
+
     def _stood(self):
         return self.state._undo[-1] if self.state._undo else None
 
@@ -768,10 +839,7 @@ class ClassTools(QObject):
             self._keep_out()
         elif self.areas:
             last = self.areas.pop()
-            earlier = self._undo_out
-            if self.create():
-                self._undo_out = earlier
-            else:
+            if not self.create():
                 self.areas.append(last)
             self._status()
 
