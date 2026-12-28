@@ -37,6 +37,14 @@ from .choose import Choice, SmallPhotos, fill_pits
 from .objects import Objects
 
 STEP = 8  # output pixels between the nodes of the coarse grid
+DROP = 1.0  # metres: nodes this far apart in height have an edge between them, an eave say
+PAST = 0.08  # metres past a roof's surface that its gutter still gets in the way
+FADE = 0.3  # metres over which the redrawing of a roof's edge hands back to the rest
+NEAR = 1.5  # metres around a place searched for what may hide it
+NICK = 0.2  # metres: half the width of the notches filled in a roof's edge
+JAG = 0.12  # metres: half the width of the jags evened out of an outline
+FAT = 0.6  # metres a roof in the cloud may reach past the real one
+UNSEEN = 100.0  # how much a photo is marked down on a pixel it cannot see, past an edge
 DSM_EVERY = 2  # nodes between the cells of the saved surface model
 FEATHER = 0.015  # how quickly one photo takes over from another
 TREE_FEATHER = 0.004  # the same on trees, where a blend of two photos is a blur
@@ -205,7 +213,7 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
     try:
         with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as pool:
             for i, camera in enumerate(cameras):
-                progress(begin + (0.85 - begin) * i / len(cameras), f"Drawing: photo {i + 1} of {len(cameras)}")
+                progress(begin + (0.82 - begin) * i / len(cameras), f"Drawing: photo {i + 1} of {len(cameras)}")
                 view = look(i, camera)
                 if not view:
                     continue
@@ -221,6 +229,11 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
                     _draw(pool, mosaic, camera, gains[i], window, uv, weight, total[window],
                           min(coarse, 8), falloff, lit[window])
                     total[window] += weight
+        if dense and coarse == 1:
+            edges = _Edges(surface, ground, tree, total > 0, west, north, pixel)
+            edges.draw(cameras, gains, falloff, lit, mosaic,
+                       lambda camera: _view(camera, ex, ny, drawn_on),
+                       lambda f: progress(0.82 + 0.03 * f, "Drawing: roof edges"))
         if dense:
             woods = ndimage.binary_dilation(tree > 0, iterations=max(int(1 / (STEP * pixel)), 1))
             filled = _fill_hidden(mosaic, ground, trusted & (overlap > 0) & ~clear & ~woods,
@@ -435,6 +448,184 @@ def _blocked(C, east, north, ground, window, spacing: float) -> np.ndarray:
     return blocked
 
 
+def _lens(lens, x, y):
+    """Pixel positions of rays given as x, y one unit in front of the camera."""
+    fx, fy, cx, cy, k1, k2, p1, p2 = lens[:8]
+    k3 = lens[8] if len(lens) > 8 else 0.0
+    r2 = x * x + y * y
+    radial = 1 + r2 * (k1 + r2 * (k2 + r2 * k3))
+    u = fx * (x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x)) + cx
+    v = fy * (y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y) + cy
+    return u, v
+
+
+class _Edges:
+    """Where the surface drops, such as past an eave, the map is drawn again pixel by pixel.
+
+    Everywhere else photo positions are interpolated between nodes, which is right on anything
+    smooth but drags a photo from the roof to the ground across a drop, leaving wavy copies of
+    the gutter. Here each pixel has its own height, and takes only photos that can see it."""
+
+    def __init__(self, surface, ground, tree, covered, west: float, north: float, pixel: float):
+        spacing = STEP * pixel
+        self.surface = surface
+        grid = surface.grid if surface.drawn is None else surface.drawn
+        # Nicks narrower than this in a roof's edge are filled, so the ground does not cut into it.
+        size = 2 * int(round(NICK / surface.cell)) + 1
+        grid = ndimage.minimum_filter(ndimage.maximum_filter(grid, size), size)
+        # A median evens out a jagged outline and leaves a straight one where it is.
+        self.grid = ndimage.median_filter(grid, 2 * int(round(JAG / surface.cell)) + 1)
+        self.solid = ndimage.maximum_filter(self.grid, 2 * int(round(PAST / surface.cell)) + 1)
+        corner = lambda a: np.stack([a[:-1, :-1], a[:-1, 1:], a[1:, :-1], a[1:, 1:]])
+        heights = corner(ground)
+        # Trees keep their smoothed surface.
+        cells = ((np.ptp(heights, axis=0) > DROP) & ~corner(tree > 0).any(0)
+                 & corner(covered).all(0))
+        # How far each node is from a drop, to fade the redrawing out into the rest.
+        away = ndimage.distance_transform_edt(~cells).astype(np.float32) * spacing
+        cells = (ndimage.binary_dilation(cells, iterations=max(round(FAT / spacing), 1))
+                 & corner(covered).all(0) & ~corner(tree > 0).any(0))
+        # The highest thing near each place, which may hide it from a photo.
+        above = ndimage.maximum_filter(ground, 2 * round(NEAR / spacing) + 1)
+        r, c = np.nonzero(cells)
+        # The cloud's roofs often reach a little past the real ones. A pixel up there, placed
+        # by a photo taken from the roof's side, would look past the eave at ground further
+        # off, so within FAT of a drop only photos from the open side are used. Theirs look
+        # in under the eave instead, and see real roof just as well.
+        smooth = ndimage.uniform_filter(ground, 2 * round(FAT / spacing) + 1)
+        south, east_ = np.gradient(smooth)
+        steep = np.maximum(np.hypot(south, east_), 1e-9)
+        drops = ground - ndimage.minimum_filter(ground, 2 * round(FAT / spacing) + 1) > DROP
+        out_e = np.where(drops, -east_ / steep, 0)[r, c]
+        out_n = np.where(drops, south / steep, 0)[r, c]
+        self.out_e = np.repeat(out_e.astype(np.float32), STEP * STEP)
+        self.out_n = np.repeat(out_n.astype(np.float32), STEP * STEP)
+        inner = np.arange(STEP)
+        t = (inner + 0.5) / STEP
+        a, b, e, f = corner(np.pad(away, (0, 1), "edge"))[:, r, c][..., None, None]
+        near = ((a * (1 - t) + b * t) * (1 - t[:, None]) + (e * (1 - t) + f * t) * t[:, None])
+        self.near = near.astype(np.float32).ravel()
+        self.cell_row, self.cell_column = r, c
+        self.top = np.repeat(corner(above).max(0)[r, c], STEP * STEP)
+        self.rows = (r[:, None] * STEP + np.repeat(inner, STEP)).ravel()
+        self.columns = (c[:, None] * STEP + np.tile(inner, STEP)).ravel()
+        self.east = west + (self.columns + 0.5) * pixel
+        self.north = north - (self.rows + 0.5) * pixel
+        self.z = self._height(self.grid, self.east, self.north)
+
+    def draw(self, cameras, gains, falloff, lit, mosaic, view, progress) -> None:
+        count = len(self.rows)
+        if not count:
+            return
+        colour = np.zeros((count, 3), np.float32)
+        total = np.zeros(count, np.float32)
+        best = np.full(count, -np.inf, np.float32)  # most straight-down photo that sees it
+
+        def add(camera, gain, image, part) -> None:
+            _, _, R, C, lens = camera
+            e, n, z = self.east[part], self.north[part], self.z[part]
+            seen = np.column_stack([e - C[0], n - C[1], z - C[2]]) @ R.T
+            depth = np.maximum(seen[:, 2], 0.1)
+            x, y = seen[:, 0] / depth, seen[:, 1] / depth
+            u, v = _lens(lens, x, y)
+            height, width = image.shape[:2]
+            margin = EDGE * width
+            ok = ((seen[:, 2] > 0.1) & (np.hypot(x, y) < 1.2) & (u > margin) & (u < width - margin)
+                  & (v > margin) & (v < height - margin))
+            score = (-np.hypot(e - C[0], n - C[1]) / (C[2] - z)).astype(np.float32)
+            ok &= score > best[part] - 8 * FEATHER  # no others can add anything
+            at = np.flatnonzero(ok)
+            score = score[at] - UNSEEN * self._hidden(C, e[at], n[at], z[at], self.top[part[at]])
+            to = part[at]
+            score -= UNSEEN * ((C[0] - e[at]) * self.out_e[to] + (C[1] - n[at]) * self.out_n[to] < 0)
+            keeps = score > best[part[at]] - 8 * FEATHER
+            at, score = at[keeps], score[keeps].astype(np.float32)
+            if not len(at):
+                return
+            to = part[at]
+            newer = np.maximum(best[to], score)
+            keep = np.exp((best[to] - newer) / FEATHER)  # what was there counts for this much
+            share = np.exp((score - newer) / FEATHER)
+            best[to] = newer
+            u = np.clip(u[at] - 0.5, 0, width - 1.001)
+            v = np.clip(v[at] - 0.5, 0, height - 1.001)
+            x0, y0 = u.astype(np.int32), v.astype(np.int32)
+            fx, fy = (u - x0)[:, None], (v - y0)[:, None]
+            found = ((image[y0, x0] * (1 - fx) + image[y0, x0 + 1] * fx) * (1 - fy)
+                     + (image[y0 + 1, x0] * (1 - fx) + image[y0 + 1, x0 + 1] * fx) * fy)
+            centre = np.array([width, height]) / 2
+            out = (((u - centre[0]) ** 2 + (v - centre[1]) ** 2) / (centre @ centre))[:, None]
+            found = found * gain * np.exp(-(falloff[0] + falloff[1] * out) * out)
+            found = _ease(found * lit[self.rows[to] // STEP, self.columns[to] // STEP][:, None])
+            colour[to] = colour[to] * keep[:, None] + found * share[:, None]
+            total[to] = total[to] * keep + share
+
+        with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as pool:
+            for i, camera in enumerate(cameras):
+                progress(i / len(cameras))
+                found = view(camera)
+                if not found:
+                    continue
+                (rows, columns), _, _, seen = found
+                inside = ((self.cell_row >= rows.start) & (self.cell_row < rows.stop - 1)
+                          & (self.cell_column >= columns.start)
+                          & (self.cell_column < columns.stop - 1))
+                part = np.flatnonzero(np.repeat(inside, STEP * STEP))
+                if not len(part):
+                    continue
+                with Image.open(camera[0]) as picture:
+                    image = np.asarray(picture.convert("RGB"))
+                size = 200_000
+                list(pool.map(lambda s: add(camera, gains[i], image, part[s:s + size]),
+                              range(0, len(part), size)))
+        some = np.flatnonzero(total > 0)
+        share = np.clip((FAT - self.near[some]) / FADE, 0, 1)[:, None]
+        at = self.rows[some], self.columns[some]
+        before = mosaic[at].astype(np.float32)
+        found = colour[some] / total[some, None]
+        mosaic[at] = np.clip(before + (found - before) * share + 0.5, 0, 255).astype(np.uint8)
+
+    def _hidden(self, C, east, north, z, top):
+        """Whether something stands between each point and the camera at C."""
+        hidden = np.zeros(len(z), bool)
+        low = np.flatnonzero(z < top - DROP)  # nothing is in the way of what is up top
+        if not len(low):
+            return hidden
+        e, n, h = east[low], north[low], z[low]
+        away = np.maximum(np.hypot(C[0] - e, C[1] - n), 1e-6)
+        step_e, step_n = (C[0] - e) / away, (C[1] - n) / away
+        rise = (C[2] - h) / away
+        top = top[low]
+        cell = self.surface.cell
+        left = np.arange(len(low))
+        for along in np.arange(2 * PAST, SIGHT, 1.5 * cell):
+            line = h[left] + rise[left] * along + cell
+            going = line <= top[left]
+            left, line = left[going], line[going]
+            if not len(left):
+                break
+            met = self._height(self.solid, e[left] + step_e[left] * along,
+                               n[left] + step_n[left] * along) > line
+            hidden[low[left[met]]] = True
+            left = left[~met]
+        return hidden
+
+    def _height(self, grid, east, north):
+        """A point is on the roof or below it, never between: across a drop, the height of
+        whichever side is nearer, with the dividing line drawn smoothly between cells."""
+        low, cell = self.surface.low, self.surface.cell
+        height, width = grid.shape
+        column = np.clip((east - low[0]) / cell - 0.5, 0, width - 1.001)
+        row = np.clip((north - low[1]) / cell - 0.5, 0, height - 1.001)
+        c, r = column.astype(np.intp), row.astype(np.intp)
+        fc, fr = column - c, row - r
+        a, b, d, e = grid[r, c], grid[r, c + 1], grid[r + 1, c], grid[r + 1, c + 1]
+        blend = (a * (1 - fc) + b * fc) * (1 - fr) + (d * (1 - fc) + e * fc) * fr
+        top = np.maximum(np.maximum(a, b), np.maximum(d, e))
+        foot = np.minimum(np.minimum(a, b), np.minimum(d, e))
+        return np.where(top - foot > DROP, np.where(blend > (top + foot) / 2, top, foot), blend)
+
+
 def _view(camera, east, north, ground, level: float | None = None):
     """Where one photo sees the coarse grid.
 
@@ -460,12 +651,7 @@ def _view(camera, east, north, ground, level: float | None = None):
     x, y = at[..., 0] / safe, at[..., 1] / safe
     # Far outside the picture the lens formula folds back on itself.
     sane = (depth > 0.1) & (np.hypot(x, y) < 1.2)
-    fx, fy, cx, cy, k1, k2, p1, p2 = lens[:8]
-    k3 = lens[8] if len(lens) > 8 else 0.0
-    r2 = x * x + y * y
-    radial = 1 + r2 * (k1 + r2 * (k2 + r2 * k3))
-    u = fx * (x * radial + 2 * p1 * x * y + p2 * (r2 + 2 * x * x)) + cx
-    v = fy * (y * radial + p1 * (r2 + 2 * y * y) + 2 * p2 * x * y) + cy
+    u, v = _lens(lens, x, y)
     margin = EDGE * width
     seen = sane & (u > margin) & (u < width - margin) & (v > margin) & (v < height - margin)
     u, v = np.where(sane, u, -1e6), np.where(sane, v, -1e6)

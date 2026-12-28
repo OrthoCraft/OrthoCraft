@@ -114,4 +114,11 @@ def _drop_spikes(grid: np.ndarray, have: np.ndarray, cell: float) -> None:
     labels, _ = ndimage.label(odd)
     small = np.bincount(labels.ravel()) * cell ** 2 < 0.5
     small[0] = False
+    # The point of a roof stands alone like a spike in what is around it, but it runs level
+    # into the rest of the roof.
+    heights = np.where(have, grid, 0)  # empty cells hold infinities
+    for axis, way in ((0, 1), (0, -1), (1, 1), (1, -1)):
+        beside = np.roll(have & ~odd, way, axis)
+        level = np.abs(np.roll(heights, way, axis) - heights) < 0.15
+        small[labels[odd & beside & level]] = False
     have[small[labels]] = False
