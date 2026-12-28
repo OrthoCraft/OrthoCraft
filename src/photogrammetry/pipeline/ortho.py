@@ -89,13 +89,27 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
         surface = _Surface(np.vstack([_tie_points(folder, cameras), control]))
 
     pixel = results.gsd * unit * coarse  # metres
-    west, south = surface.low
-    width = int(np.ceil((surface.high[0] - west) / (STEP * pixel))) * STEP
-    height = int(np.ceil((surface.high[1] - south) / (STEP * pixel))) * STEP
+    # With an outline on the AREA layer, nothing beyond it is worked out, only a little to
+    # spare so that the trimmed edge is complete.
+    near = Area.of(project, origin, margin=1.0)
+    low, high = surface.low, surface.high
+    if near:
+        corners = np.vstack([(p - origin[:2]) * unit for p in outlines(project)])
+        low = np.maximum(low, corners.min(axis=0) - 1.0)
+        high = np.minimum(high, corners.max(axis=0) + 1.0)
+        if (high <= low).any():
+            raise ValueError("The drawn area is nowhere near the site. Check the outline on the "
+                             "AREA layer, or delete it to map the whole site.")
+    west, south = low
+    width = int(np.ceil((high[0] - west) / (STEP * pixel))) * STEP
+    height = int(np.ceil((high[1] - south) / (STEP * pixel))) * STEP
     north = south + height * pixel
     ex = west + (np.arange(width // STEP + 1) * STEP) * pixel
     ny = north - (np.arange(height // STEP + 1) * STEP) * pixel
     ground, trusted = surface.at(ex, ny)
+    if near:
+        trusted &= near.contains(np.stack(np.meshgrid(ex, ny), axis=-1).reshape(-1, 2)
+                                 ).reshape(trusted.shape)
     heights = ground  # as measured, for the saved surface model
     if dense:
         ground = fill_pits(ground, STEP * pixel)
@@ -264,9 +278,8 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
             ok = ok & area.contains(at.reshape(-1, 2)).reshape(ok.shape)
         return z / unit + origin[2], ok
 
-    low = origin[:2] + surface.low / unit
-    high = origin[:2] + surface.high / unit
-    outputs.write(options, out, sample, low, high, results.gsd, wkt, unit, project.crs.unit,
+    outputs.write(options, out, sample, origin[:2] + low / unit, origin[:2] + high / unit,
+                  results.gsd, wkt, unit, project.crs.unit,
                   lambda f, m: progress(0.98 + 0.02 * f, m),
                   partial(classes.ground_grid, project) if options.classified_ground else None)
 
