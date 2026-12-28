@@ -102,6 +102,9 @@ def run(project: Project, folder: Path, progress, longest: int = 0,
     if patch_only and not fine:
         raise ValueError("Fewer than 3 photos see the Fine Detail outline.")
     detail = work / "fine.ply"
+    # Depth is measured a little past the outline so its edge is complete; the saved points
+    # stop at the line.
+    cut = Area.of(project, origin, margin=0.0, cell=FINE_CELL)
     if programs:
         begin = 0.0 if patch_only else 0.6
         if not patch_only:
@@ -132,7 +135,7 @@ def run(project: Project, folder: Path, progress, longest: int = 0,
                    origin, unit, _fine_spacing(options, results.gsd, unit, longest, full),
                    options.noise, progress,
                    near if options.thin and options.fine_points != "all" else 0.0,
-                   georef.wkt(project.crs))
+                   georef.wkt(project.crs), cut)
         if not keep_work:
             shutil.rmtree(work, ignore_errors=True)
         finedetail.record(project.products.dense, project)
@@ -155,9 +158,9 @@ def run(project: Project, folder: Path, progress, longest: int = 0,
     if ramp:
         closer = _fine_spacing(options, results.gsd, unit, longest, full)
         count = _to_las([(fused, apart, ramp, False), (detail, closer, ramp, True)], made, origin,
-                        unit, area=area, blend=options.blend, wkt=georef.wkt(project.crs))
+                        unit, area=cut, blend=options.blend, wkt=georef.wkt(project.crs))
     else:
-        count = _to_las(fused, made, origin, unit, apart, area, wkt=georef.wkt(project.crs))
+        count = _to_las(fused, made, origin, unit, apart, cut, wkt=georef.wkt(project.crs))
     if not count:
         raise RuntimeError("No dense points came out. Check the photos overlap.")
     if made != cloud:
@@ -317,12 +320,12 @@ def _measure_once(programs: Path, straighten, cameras: list, options, longest: i
 
 def _add_patch(cloud: Path, detail: Path, ramp: Area, blend: float, origin: np.ndarray, unit: float,
                closer: float, noise: str, progress, thinned: float = 0.0,
-               wkt: str = "") -> None:
+               wkt: str = "", cut: Area | None = None) -> None:
     """Swap the fine points into a finished cloud, and into its unfiltered copy if it has one."""
     import laspy
 
     fine = detail.with_suffix(".las")
-    if not _to_las([(detail, closer, ramp, True)], fine, origin, unit, blend=blend):
+    if not _to_las([(detail, closer, ramp, True)], fine, origin, unit, area=cut, blend=blend):
         raise RuntimeError("No fine points came out. The cloud is unchanged.")
     cleaned = fine
     if noise != "off":

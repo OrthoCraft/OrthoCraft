@@ -22,6 +22,9 @@ def test_the_drawn_outline_limits_the_dense_cloud(tmp_path):
     ply = tmp_path / "fused.ply"
     ply.write_bytes(b"ply\nelement vertex 5\nend_header\n" + points.tobytes())
     assert dense._to_las(ply, tmp_path / "dense.las", origin, metres, 0.0, inside) == 2
+    # The saved points stop at the line itself, not at the margin around it.
+    cut = area.Area.of(project, origin, margin=0.0, cell=area.FINE_CELL)
+    assert dense._to_las(ply, tmp_path / "cut.las", origin, metres, 0.0, cut) == 1
 
 
 def test_a_fine_outline_hands_over_evenly_across_its_edge():
