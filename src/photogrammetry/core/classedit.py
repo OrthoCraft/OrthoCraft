@@ -310,7 +310,8 @@ class Ground:
                 ok[ok] = site[row[ok], column[ok]]
                 return ok
 
-            return breaklines.triangulate(ground, lines, step * self.cell, inside)
+            return breaklines.triangulate(ground, lines, step * self.cell, inside,
+                                          0.3048 / UNITS[self.unit])
         number = np.full(z.shape, -1, np.int64)
         number[have] = np.arange(have.sum())
         nw, ne = number[:-1, :-1], number[:-1, 1:]
@@ -338,20 +339,44 @@ class Ground:
             z[have][used] + origin[2]])
         return points, np.searchsorted(used, faces)
 
-    def lines(self, origin, interval: float, spacing: float, breaklines=(),
+    def walls(self, origin, lines: list) -> list:
+        """Breaklines as the surface can follow them: see breaklines.held_apart."""
+        z = self.grid()
+        have = np.isfinite(z)
+        if not lines or not have.any():
+            return lines
+        z = z[tuple(ndimage.distance_transform_edt(~have, return_distances=False,
+                                                   return_indices=True))]
+
+        def height(xy):
+            column = np.floor((xy[:, 0] - origin[0] - self.west) / self.cell).astype(np.int64)
+            row = np.floor((self.north + origin[1] - xy[:, 1]) / self.cell).astype(np.int64)
+            return z[row.clip(0, self.shape[0] - 1), column.clip(0, self.shape[1] - 1)] + origin[2]
+
+        return breaklines.held_apart(lines, height, 0.3048 / UNITS[self.unit])
+
+    def lines(self, origin, interval: float, spacing: float, lines=(),
               base: float = 0.0) -> list:
         """Contours of the surface at this spacing, as surface() makes it, left off where
         no ground was seen."""
         from . import contours
 
-        made = self.surface(origin, spacing, breaklines)
+        lines = self.walls(origin, list(lines))
+        made = self.surface(origin, spacing, lines)
         points, faces = made[:2]
         if len(faces):
             seen = np.isfinite(self.grid())
             middle = points[faces][:, :, :2].mean(axis=1)
             column = ((middle[:, 0] - origin[0] - self.west) / self.cell).astype(np.int64)
             row = ((self.north + origin[1] - middle[:, 1]) / self.cell).astype(np.int64)
-            faces = faces[seen[row.clip(0, self.shape[0] - 1), column.clip(0, self.shape[1] - 1)]]
+            keep = seen[row.clip(0, self.shape[0] - 1), column.clip(0, self.shape[1] - 1)]
+            if lines:  # never a gap at a breakline, though the cloud may have a hole there
+                runs = [run for _, run in lines if len(run) > 1]
+                for run in runs:
+                    at = points[faces[~keep]][:, :, :2].mean(axis=1)
+                    near = breaklines._nearest(at, run)[0] <= 3 * 0.3048 / UNITS[self.unit]
+                    keep[np.flatnonzero(~keep)[near]] = True
+            faces = faces[keep]
         return contours.of_tin(points, faces, interval, base)
 
     def contours(self, origin, interval: float, base: float = 0.0, least: int = 20) -> list:

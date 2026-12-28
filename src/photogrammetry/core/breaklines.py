@@ -14,6 +14,11 @@ from .project import KIND_POINT, KIND_POLYGON, Project
 
 SAME = 0.02  # project units: points this close in plan are one point
 PASSES = 8  # most times a piece is halved to make the triangles follow it
+# In feet. A line with another beside it, higher or lower, is the top or bottom of a wall or curb.
+WALL = 6.0  # the widest a wall or curb is taken to be, seen from above
+STEP = 0.4  # the least difference in height between its two lines
+CLEAR = 2.0  # how far beside them the cloud is ignored, for a tall wall
+APART = 0.25  # the least the bottom line stands off the top one
 
 
 def lines_of(project: Project) -> tuple[list, int]:
@@ -40,7 +45,72 @@ def _runs(points: np.ndarray, keep: np.ndarray) -> list:
     return [points[a:b] for a, b in zip(edges[::2], edges[1::2])]
 
 
-def triangulate(ground: np.ndarray, lines: list, spacing: float, inside):
+def _nearest(points: np.ndarray, run: np.ndarray):
+    """For each point, its distance in plan to the line, the foot on it, and which piece."""
+    a, along = run[:-1], np.diff(run, axis=0)
+    length = np.maximum((along[:, :2] ** 2).sum(1), 1e-12)
+    t = np.clip(((points[:, None, :2] - a[None, :, :2]) * along[None, :, :2]).sum(2) / length, 0, 1)
+    feet = a[None] + along[None] * t[..., None]
+    apart = np.hypot(*np.moveaxis(points[:, None, :2] - feet[..., :2], 2, 0))
+    piece = apart.argmin(1)
+    at = np.arange(len(points))
+    return apart[at, piece], feet[at, piece], piece
+
+
+def _dense(run: np.ndarray, every: float) -> np.ndarray:
+    out = [run[:1]]
+    for a, b in zip(run[:-1], run[1:]):
+        n = max(int(np.ceil(np.hypot(*(b - a)[:2]) / every)), 1)
+        out.append(a + (b - a) * np.linspace(0, 1, n + 1)[1:, None])
+    return np.vstack(out)
+
+
+def held_apart(lines: list, height, foot: float) -> list:
+    """The lines, with the bottom of each wall kept from reaching or crossing the line on top.
+
+    A wall is nearly upright, so lines traced along its top and bottom often touch or cross
+    seen from above, which no surface can follow. height(xy) is the ground's height there;
+    it says which side of the top line is the low one. foot: one foot in project units.
+    """
+    lines = [(name, np.asarray(run, float)) for name, run in lines
+             if len(run) > 1 and np.ptp(run[:, :2], axis=0).max() > SAME]
+    out = []
+    for i, (name, run) in enumerate(lines):
+        dense = _dense(run, foot / 2)
+        moved = False
+        for j, (_, other) in enumerate(lines):
+            if i == j:
+                continue
+            apart, feet, piece = _nearest(dense, other)
+            under = (apart < APART * foot) & (feet[:, 2] - dense[:, 2] > STEP * foot)
+            if not under.any():
+                continue
+            along = np.diff(other[:, :2], axis=0)
+            along /= np.maximum(np.hypot(*along.T), 1e-12)[:, None]
+            left = np.column_stack([-along[:, 1], along[:, 0]])  # of each piece of the top line
+            middle = (other[:-1, :2] + other[1:, :2]) / 2
+            weight = np.hypot(*np.diff(other[:, :2], axis=0).T)
+            higher = height(middle + left * 4 * foot) - height(middle - left * 4 * foot)
+            higher = np.nansum(higher * weight)
+            side = -1.0 if higher > 0 else 1.0  # towards the low ground
+            dense[under, :2] = feet[under, :2] + side * APART * foot * left[piece[under]]
+            moved = True
+        out.append((name, dense if moved else run))
+    return out
+
+
+def _clearance(vertices: np.ndarray, owner: np.ndarray, lines: list, foot: float):
+    """How far round each vertex the cloud is ignored: 0 unless it is part of a wall."""
+    reach = np.zeros(len(vertices))
+    for j, run in enumerate(lines):
+        apart, feet, _ = _nearest(vertices, run)
+        step = np.abs(feet[:, 2] - vertices[:, 2])
+        wall = (owner != j) & (apart <= WALL * foot) & (step > STEP * foot)
+        reach[wall] = np.maximum(reach[wall], np.minimum(step[wall], CLEAR * foot))
+    return reach
+
+
+def triangulate(ground: np.ndarray, lines: list, spacing: float, inside, foot: float = 1.0):
     """A TIN of the (n, 3) ground points and the lines.
 
     inside(xy) says which plan positions are within the surface. Returns (points, faces,
@@ -54,22 +124,42 @@ def triangulate(ground: np.ndarray, lines: list, spacing: float, inside):
 
     vertices: list = []
     pieces: list = []
-    for line in lines:
+    owner: list = []
+    for number, line in enumerate(lines):
         for a, b in zip(line[:-1], line[1:]):
             n = max(int(np.ceil(np.hypot(*(b - a)[:2]) / (spacing / 2))), 1)
             at = a + (b - a) * np.linspace(0, 1, n + 1)[:, None]
             first = len(vertices)
             vertices.extend(at)
+            owner.extend([number] * len(at))
             pieces.extend((first + i, first + i + 1) for i in range(n))
     if not vertices:
         vertices = np.empty((0, 3))
     vertices = np.asarray(vertices, float)
+    reach = _clearance(vertices, np.asarray(owner, int), lines, foot) if len(vertices) else []
+    walls = vertices[np.asarray(reach) > 0] if len(vertices) else vertices
+    reach = np.asarray(reach)[np.asarray(reach) > 0] if len(vertices) else np.empty(0)
     vertices, pieces = _merge(vertices, np.asarray(pieces, np.int64).reshape(-1, 2))
     vertices, pieces = _junctions(vertices, pieces)
 
     if len(vertices) and len(ground):
         near, _ = cKDTree(vertices[:, :2]).query(ground[:, :2])
-        ground = ground[near > spacing / 2]
+        keep = near > spacing / 2
+        if len(walls):
+            # Between and beside a wall's lines the cloud is its blurred face: go straight
+            # across. A point is between them if it has wall on two opposite sides.
+            tree = cKDTree(walls[:, :2])
+            apart, which = tree.query(ground[:, :2], k=min(24, len(walls)),
+                                      distance_upper_bound=WALL * foot)
+            apart, which = apart.reshape(len(ground), -1), which.reshape(len(ground), -1)
+            found = np.isfinite(apart)
+            which = np.where(found, which, 0)
+            keep &= ~(found & (apart <= reach[which])).any(axis=1)
+            off = walls[which, :2] - ground[:, None, :2]
+            off /= np.maximum(apart, 1e-9)[..., None]
+            facing = np.einsum("nd,nkd->nk", off[:, 0], off) < -0.7
+            keep &= ~(found[:, 0] & (facing & found).any(axis=1))
+        ground = ground[keep]
     missed = np.empty((0, 2), np.int64)
     for attempt in range(PASSES + 1):
         points = np.vstack([vertices, ground])
@@ -93,7 +183,13 @@ def triangulate(ground: np.ndarray, lines: list, spacing: float, inside):
 
     corners = points[faces][:, :, :2]
     longest = np.hypot(*np.moveaxis(corners - np.roll(corners, 1, axis=1), 2, 0)).max(axis=1)
-    faces = faces[inside(corners.mean(axis=1) + origin) & (longest <= 4 * spacing)]
+    good = inside(corners.mean(axis=1) + origin) & (longest <= 4 * spacing)
+    if len(walls):  # a wall is crossed whatever the cloud saw of it
+        on = np.zeros(len(points), bool)
+        near, _ = cKDTree(walls[:, :2]).query(vertices[:, :2])
+        on[:len(vertices)] = near <= SAME
+        good |= on[faces].all(axis=1) & (longest <= 2 * WALL * foot)
+    faces = faces[good]
     used = np.unique(faces)
     return points[used] + [*origin, 0], np.searchsorted(used, faces), len(missed)
 

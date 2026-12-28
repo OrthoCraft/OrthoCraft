@@ -705,6 +705,8 @@ class ClassTools(QObject):
 
             lines, without = breaklines.lines_of(self.state.project)
 
+            lines = ground.walls(model.origin, lines)
+
             def work(progress):
                 made = ground.surface(model.origin, spacing, lines)
                 points, faces = made[:2]

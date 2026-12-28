@@ -29,3 +29,28 @@ def test_short_lines_are_left_out_and_left_out_lines_are_remembered(tmp_path):
     back, out, made = contours.load(tmp_path / "c.npz")
     assert out == {1} and made == "made" and len(back) == len(lines)
     assert contours.left_out_again(back, out, lines[::-1], 1.0) == {0}
+
+
+def test_contours_run_straight_between_the_lines_of_a_wall():
+    from photogrammetry.core import breaklines
+
+    rng = np.random.default_rng(0)
+    x, y = np.meshgrid(np.arange(-20, 21, 2.0), np.arange(0, 41, 2.0))
+    ground = np.column_stack([x.ravel(), y.ravel(), np.where(x.ravel() > 0, 5.0, 0.0)])
+    smear = np.abs(ground[:, 0]) <= 2  # the cloud's blurred idea of the wall's face
+    ground[smear, 2] = rng.uniform(0, 5, smear.sum())
+    top = np.column_stack([np.zeros(9), np.arange(0, 41, 5.0), np.full(9, 5.0)])
+    wander = np.array([-.4, -.3, .1, -.5, .2, -.3, -.4, .1, -.3])  # crosses the top line
+    bottom = np.column_stack([wander, np.arange(0, 41, 5.0), np.zeros(9)])
+    lines = breaklines.held_apart([("B", top), ("B", bottom)],
+                                  lambda xy: np.where(xy[:, 0] > 0, 5.0, 0.0), 1.0)
+    assert (lines[1][1][:, 0] <= -0.2).all()  # now kept on the low side
+    points, faces, missed = breaklines.triangulate(
+        ground, lines, 2.0, lambda xy: np.ones(len(xy), bool))
+    assert not missed
+    made = contours.of_tin(points, faces, 1.0)
+    across = [xy for h, xy in made if 0.5 < h < 4.5]
+    assert len(across) == 4
+    for xy in across:
+        inner = xy[(xy[:, 1] > 3) & (xy[:, 1] < 37)]
+        assert (np.abs(inner[:, 0]) <= 0.55).all() and np.ptp(xy[:, 1]) > 38
