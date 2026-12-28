@@ -11,6 +11,7 @@ import numpy as np
 from scipy import ndimage
 
 from ..core import classes
+from . import roofedges
 
 CELL = 0.04  # metres
 MOST = 80_000_000  # cells; larger sites get larger cells
@@ -79,6 +80,7 @@ def build(path: Path, origin: np.ndarray, unit: float, extra: np.ndarray, reach:
         grid = ndimage.median_filter(grid, size)
     if smoothing == "smooth":
         grid = ndimage.gaussian_filter(grid, 1.5)
+    grid = roofedges.straighten(grid, cell)[0]  # after smoothing, which would round them
     near = ndimage.distance_transform_edt(~have) * cell <= reach
     return grid, ndimage.binary_fill_holes(near), cell, low, low + np.array([columns, rows]) * cell
 

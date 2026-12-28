@@ -1,0 +1,165 @@
+"""Straighten ragged roof edges in the height model (grid in metres, rows south to north).
+
+The cloud ends unevenly at an eave, and photos laid over a sawtoothed edge come out wavy. Each
+even-faced raised region gets straight sides fitted through its boundary. Trees are uneven and
+are left alone.
+"""
+import numpy as np
+from osgeo import gdal, ogr
+from scipy import ndimage
+
+RISE = 1.8  # metres above the ground around: a roof, or a tree
+AROUND = 24.0  # metres: wider than a building
+LEAST = 12.0  # square metres
+FLAT = 0.75  # share of a roof's cells that lie on an even face
+OFF = 0.4  # metres: how ragged an edge may be and still be one straight side
+MOST = 0.6  # metres: a corner never moves further than this
+
+
+def roofs(grid, cell):
+    """Labelled even-faced raised regions."""
+    step = max(int(round(0.5 / cell)), 1)
+    coarse = grid[::step, ::step]
+    size = int(round(AROUND / (step * cell))) | 1
+    ground = ndimage.maximum_filter(ndimage.minimum_filter(coarse, size), size)
+    ground = np.repeat(np.repeat(ground, step, 0), step, 1)[:grid.shape[0], :grid.shape[1]]
+    raised = grid - ground > RISE
+    high = ndimage.binary_opening(raised, np.ones((5, 5)))
+    # Roofs that meet at a step are told apart, so that the step gets straightened too.
+    jump = ndimage.maximum_filter(grid, 3) - ndimage.minimum_filter(grid, 3) > 0.2
+    labels, n = ndimage.label(high & ~jump)
+    for _ in range(8):  # back over the steps themselves and the tips of the teeth
+        empty = raised & (labels == 0)
+        labels[empty] = ndimage.grey_dilation(labels, 3)[empty]
+    for i, box in enumerate(ndimage.find_objects(labels), 1):
+        mine = labels[box] == i
+        if mine.sum() * cell ** 2 >= LEAST:
+            inner = ndimage.binary_erosion(mine, iterations=int(round(0.5 / cell)))
+            z = grid[box]
+            if inner.any() and (np.abs(z - ndimage.median_filter(z, 9))[inner] < 0.04).mean() >= FLAT:
+                continue
+        labels[box][mine] = 0
+    return labels
+
+
+def _ring(mask):
+    """The outer boundary of a mask as (n, 2) column, row points one cell apart."""
+    h, w = mask.shape
+    source = gdal.GetDriverByName("MEM").Create("", w, h, 1, gdal.GDT_Byte)
+    source.GetRasterBand(1).WriteArray(mask.astype(np.uint8))
+    store = ogr.GetDriverByName("Memory").CreateDataSource("")
+    layer = store.CreateLayer("o", geom_type=ogr.wkbPolygon)
+    gdal.Polygonize(source.GetRasterBand(1), source.GetRasterBand(1), layer, -1)
+    best = max((f.GetGeometryRef().GetGeometryRef(0).Clone() for f in layer),
+               key=lambda r: abs(r.GetArea()))
+    pts = np.array(best.GetPoints())[:, :2]
+    out = []
+    for a, b in zip(pts[:-1], pts[1:]):
+        n = max(int(np.ceil(np.hypot(*(b - a)))), 1)
+        out.append(a + (b - a) * (np.arange(n) / n)[:, None])
+    return np.vstack(out)
+
+
+def _simplify(ring, off):
+    """Indexes of the corners of a closed ring (Douglas and Peucker)."""
+    far = int(np.argmax(((ring - ring[0]) ** 2).sum(1)))
+    keep = {0, far}
+    stack = [(0, far), (far, len(ring))]
+    while stack:
+        a, b = stack.pop()
+        if b - a < 2:
+            continue
+        p, q = ring[a], ring[b % len(ring)]
+        d = q - p
+        rel = ring[a + 1:b] - p
+        dist = np.abs(rel[:, 0] * d[1] - rel[:, 1] * d[0]) / max(np.hypot(*d), 1e-9)
+        k = int(np.argmax(dist))
+        if dist[k] > off:
+            keep.add(a + 1 + k)
+            stack += [(a, a + 1 + k), (a + 1 + k, b)]
+    return sorted(keep)
+
+
+def straight(ring, off, most):
+    """The ring as straight sides fitted through its ragged points."""
+    at = _simplify(ring, off)
+    sides = []
+    for a, b in zip(at, at[1:] + [at[0] + len(ring)]):
+        part = ring[np.arange(a, b + 1) % len(ring)]
+        cut = len(part) // 10  # corners are rounded: fit without them
+        core = part[cut:len(part) - cut] if len(part) > 12 else part
+        middle = core.mean(0)
+        _, _, v = np.linalg.svd(core - middle, full_matrices=False)
+        sides.append((middle, v[0]))
+    corners = []
+    for i, index in enumerate(at):
+        (p, u), (q, v) = sides[i - 1], sides[i]
+        here = ring[index]
+        det = u[0] * -v[1] + v[0] * u[1]
+        if abs(det) > 0.25:
+            t = ((q - p)[0] * -v[1] + v[0] * (q - p)[1]) / det
+            new = p + u * t
+        else:
+            new = (p + u * ((here - p) @ u) + q + v * ((here - q) @ v)) / 2
+        if np.hypot(*(new - here)) > most:
+            new = here
+        corners.append(new)
+    return np.array(corners)
+
+
+def _inside(corners, shape):
+    """Which cells have their middle inside the polygon (corners as column, row edges)."""
+    source = gdal.GetDriverByName("MEM").Create("", shape[1], shape[0], 1, gdal.GDT_Byte)
+    store = ogr.GetDriverByName("Memory").CreateDataSource("")
+    layer = store.CreateLayer("p", geom_type=ogr.wkbPolygon)
+    ring = ogr.Geometry(ogr.wkbLinearRing)
+    for column, row in [*corners, corners[0]]:
+        ring.AddPoint_2D(float(column), float(row))
+    polygon = ogr.Geometry(ogr.wkbPolygon)
+    polygon.AddGeometry(ring)
+    feature = ogr.Feature(layer.GetLayerDefn())
+    feature.SetGeometry(polygon)
+    layer.CreateFeature(feature)
+    gdal.RasterizeLayer(source, [1], layer, burn_values=[1])
+    return source.ReadAsArray().astype(bool)
+
+
+def straighten(grid, cell):
+    """The grid with the edges of its roofs made straight; also which cells changed."""
+    out = grid.copy()
+    labels = roofs(grid, cell)
+    changed = np.zeros(grid.shape, bool)
+    band = int(round(MOST / cell))
+    boxes = ndimage.find_objects(labels)
+    present = [i for i, box in enumerate(boxes, 1) if box is not None]
+    heights = ndimage.median(grid, labels, present) if present else []
+    for _, i in sorted(zip(heights, present)):  # the higher roof has the last word at a step
+        box = boxes[i - 1]
+        box = tuple(slice(max(s.start - 2 * band, 0), min(s.stop + 2 * band, n))
+                    for s, n in zip(box, grid.shape))
+        mine = ndimage.binary_fill_holes(labels[box] == i)
+        if not mine.any():
+            continue
+        corners = straight(_ring(mine), OFF / cell, MOST / cell)
+        wanted = _inside(corners, mine.shape)
+        near = ndimage.binary_dilation(mine, iterations=band) & ~ndimage.binary_erosion(
+            mine, iterations=band)
+        add, take = wanted & ~mine & near, mine & ~wanted & near
+        z = out[box]
+        # Added roof carries the roof's face outwards; removed roof becomes the ground beside.
+        core = ndimage.binary_erosion(mine, iterations=4)
+        add &= z < np.median(z[mine]) + 1.0  # never cut down what stands higher
+        if add.any() and core.any():
+            smooth = ndimage.median_filter(grid[box], 5)
+            dr, dc = np.gradient(ndimage.gaussian_filter(smooth, 3))
+            _, (r, c) = ndimage.distance_transform_edt(~core, return_indices=True)
+            rows, cols = np.nonzero(add)
+            rr, cc = r[rows, cols], c[rows, cols]
+            z[add] = smooth[rr, cc] + dr[rr, cc] * (rows - rr) + dc[rr, cc] * (cols - cc)
+        if take.any():
+            outside = ~ndimage.binary_dilation(mine | wanted, iterations=2)
+            if outside.any():
+                _, (r, c) = ndimage.distance_transform_edt(~outside, return_indices=True)
+                z[take] = grid[box][r[take], c[take]]
+        changed[box] |= add | take
+    return out, changed
