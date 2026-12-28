@@ -22,6 +22,11 @@ AROUND = 16  # the most photos each one is compared with
 ENOUGH = 0.03  # of the photo's tie points a photo must share to be compared with it
 AHEAD = 3  # depth maps read from the disk in advance
 SPARE = 900 << 20  # bytes of the card left for the screen and other programs
+ANGLED = 20.0  # degrees from straight down: a photo tilted more than this is an angled one
+# An angled photo's point is left out if straight-down photos have surface this close to it:
+NEAR_FLAT = 0.25  # metres, the side of the squares of ground looked in (and the ones around)
+NEAR_HIGH = 0.3  # metres above or below
+FEW = 3  # straight-down points a small box needs before it counts as surface
 
 
 @dataclass
@@ -139,6 +144,61 @@ def order(photos: np.ndarray, centres: np.ndarray) -> list[int]:
     return [int(photos[k]) for k in np.lexsort((place, strip))]
 
 
+def tilt(path: Path) -> float:
+    """Degrees between a depth map's line of sight and straight down."""
+    with open(path, "rb") as f:
+        head = f.read(1 << 16)
+    at = 28
+    at += 2 + struct.unpack_from("<H", head, at)[0]
+    at += 4 + 4 * struct.unpack_from("<I", head, at)[0]
+    R = np.frombuffer(head, "<f8", 21, at)[9:18]
+    return float(np.degrees(np.arccos(np.clip(-R[8], -1.0, 1.0))))
+
+
+class Covered:
+    """Where the straight-down photos already have surface.
+
+    Angled photos see the ground at a slant and measure it a little high, which shows as a
+    second, fainter layer. So their points are only for what the others missed: walls,
+    under eaves."""
+
+    def __init__(self):
+        self.parts: list[np.ndarray] = []
+        self.keys: np.ndarray | None = None
+
+    @staticmethod
+    def _cells(xyz: np.ndarray) -> np.ndarray:
+        size = np.array([NEAR_FLAT, NEAR_FLAT, NEAR_HIGH / 2])
+        return np.floor(xyz / size).astype(np.int64) + (1 << 19)
+
+    @staticmethod
+    def _key(cells: np.ndarray) -> np.ndarray:
+        return (cells[:, 0] << 40) | (cells[:, 1] << 20) | cells[:, 2]
+
+    def add(self, xyz: np.ndarray) -> None:
+        self.parts.append(np.stack(np.unique(self._key(self._cells(xyz)), return_counts=True)))
+        self.keys = None
+
+    def has(self, xyz: np.ndarray) -> np.ndarray:
+        """Which of these points have straight-down surface close by."""
+        if self.keys is None:
+            keys, count = (np.concatenate([p[i] for p in self.parts] or [np.empty(0, np.int64)])
+                           for i in (0, 1))
+            keys, back = np.unique(keys, return_inverse=True)
+            self.keys = keys[np.bincount(back, count, len(keys)) >= FEW]
+        found = np.zeros(len(xyz), bool)
+        if not len(self.keys):
+            return found
+        keys = self._key(self._cells(xyz))
+        for x in (-1, 0, 1):
+            for y in (-1, 0, 1):
+                for z in (-2, -1, 0, 1, 2):
+                    other = keys + (x << 40) + (y << 20) + z
+                    at = np.minimum(np.searchsorted(self.keys, other), len(self.keys) - 1)
+                    found |= self.keys[at] == other
+        return found
+
+
 def join(maps: Path, photos: np.ndarray, centres: np.ndarray, shared: np.ndarray,
          ties: np.ndarray, sink, point: np.dtype, least: int, progress,
          rules: Rules = Rules(), only=None) -> int:
@@ -148,7 +208,12 @@ def join(maps: Path, photos: np.ndarray, centres: np.ndarray, shared: np.ndarray
     to write points for, or None for all; progress(share). Returns how many were written."""
     photos = np.array([k for k in photos if (maps / f"{int(k)}.dmap").exists()], int)
     around = neighbours(photos, shared, ties)
+    angled = {int(k) for k in photos if tilt(maps / f"{int(k)}.dmap") > ANGLED}
+    if len(angled) * 2 >= len(photos):
+        angled = set()  # mostly angled, so they are the survey
     todo = [k for k in order(photos, centres) if only is None or k in only]
+    todo.sort(key=lambda k: k in angled)  # straight-down first: angled ones fill in
+    covered = Covered() if angled else None
     if not todo:
         return 0
     with ThreadPoolExecutor(AHEAD) as pool:
@@ -195,6 +260,11 @@ def join(maps: Path, photos: np.ndarray, centres: np.ndarray, shared: np.ndarray
             points = np.zeros(len(made), point)
             for name in point.names:
                 points[name] = made[name]
+            if covered is not None:
+                if i in angled:
+                    points = points[~covered.has(points["xyz"])]
+                else:
+                    covered.add(points["xyz"])
             sink.write(points.tobytes())
             written += len(points)
     return written

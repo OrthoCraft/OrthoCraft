@@ -102,3 +102,12 @@ def test_a_patch_joins_like_the_whole(tmp_path):
     assert len(x) > 5000
     assert np.abs(z - SLOPE * x).max() < 0.002
     assert -14 < x.min() < x.max() < 34
+
+
+def test_an_angled_photo_adds_only_what_straight_down_ones_missed():
+    covered = fusion.Covered()
+    ground = np.random.default_rng(0).uniform((0, 0, -0.005), (5, 5, 0.005), (20000, 3))
+    covered.add(ground)
+    above = np.array([[2.5, 2.5, 0.05], [2.5, 2.5, 0.2],  # the faint second layer
+                      [2.5, 2.5, 1.5], [9.0, 9.0, 0.0]])  # up a wall, and off the side
+    assert covered.has(above).tolist() == [True, True, False, False]
