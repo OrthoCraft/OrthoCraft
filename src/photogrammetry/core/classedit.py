@@ -338,6 +338,22 @@ class Ground:
             z[have][used] + origin[2]])
         return points, np.searchsorted(used, faces)
 
+    def lines(self, origin, interval: float, spacing: float, breaklines=(),
+              base: float = 0.0) -> list:
+        """Contours of the surface at this spacing, as surface() makes it, left off where
+        no ground was seen."""
+        from . import contours
+
+        made = self.surface(origin, spacing, breaklines)
+        points, faces = made[:2]
+        if len(faces):
+            seen = np.isfinite(self.grid())
+            middle = points[faces][:, :, :2].mean(axis=1)
+            column = ((middle[:, 0] - origin[0] - self.west) / self.cell).astype(np.int64)
+            row = ((self.north + origin[1] - middle[:, 1]) / self.cell).astype(np.int64)
+            faces = faces[seen[row.clip(0, self.shape[0] - 1), column.clip(0, self.shape[1] - 1)]]
+        return contours.of_tin(points, faces, interval, base)
+
     def contours(self, origin, interval: float, base: float = 0.0, least: int = 20) -> list:
         """(height, (n, 2) east and north) in project coordinates."""
         from photogrammetry.pipeline import outputs

@@ -152,17 +152,25 @@ class OrthoOptions:
             metric = project.crs.unit == "m"
             return cls(custom=0.03, grid_spacing=1.0, contour_interval=0.5,
                        contour_resolution=1.0) if metric else cls()
-        return cls(**{f.name: saved[f.name] for f in fields(cls) if f.name in saved})
+        # Contours are made and exported in the 3D View now, not with the orthomosaic.
+        return cls(**{f.name: saved[f.name] for f in fields(cls)
+                      if f.name in saved and f.name not in OLD_CONTOUR_FILES})
 
     def store(self, project) -> None:
         project.settings["ortho"] = asdict(self)
+
+
+OLD_CONTOUR_FILES = ("contour_shp", "contour_dxf", "contour_pdf")
 
 
 def ortho_changed(project) -> bool:
     """Whether the settings differ from those the last orthomosaic was made with."""
     used = project.settings.get("ortho_used")
     # Settings added since then were not a choice: it was made with their defaults.
-    return used is not None and {**asdict(OrthoOptions()), **used} != asdict(OrthoOptions.of(project))
+    if used is None:
+        return False
+    used = {k: v for k, v in used.items() if k not in OLD_CONTOUR_FILES}
+    return {**asdict(OrthoOptions()), **used} != asdict(OrthoOptions.of(project))
 
 
 # Gaussian splat training length: (key, title, training steps).

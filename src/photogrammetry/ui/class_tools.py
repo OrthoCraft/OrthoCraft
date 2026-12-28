@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -10,11 +11,11 @@ from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
                                QLabel, QLineEdit, QMessageBox, QVBoxLayout, QWidget)
 
-from photogrammetry.core import breaklines, classedit, classes, georef
+from photogrammetry.core import breaklines, classedit, classes, contours, georef
 from photogrammetry.pipeline import classify, outputs
 
 from .camera_controls import screen_lines
-from .widgets import button, rule
+from .widgets import button, chip, muted, rule
 from .workers import run_task
 
 MARGIN = 12
@@ -23,6 +24,7 @@ SET_TO = (("Ground", classes.GROUND), ("Unclassified", classes.UNCLASSIFIED),
           ("Building", classes.BUILDING), ("Noise", classes.NOISE))
 MINOR, MAJOR = "#ffffff", "#ffd400"
 PICKED = "#ff50c8"
+LEFT_OUT = "#ff3b30"  # contour lines that exports skip
 SHOWN = 200_000  # most selected points highlighted
 CLOSE = 10  # pixels: a click this near the first point closes the outline
 
@@ -48,13 +50,18 @@ class ClassTools(QObject):
         self.hover = None
         self.drawing = False
         self.picked = np.empty(0, np.int64)
-        self.lines: list = []  # the contours shown
+        self.lines: list = []  # the contours made, shown when On
+        self.out: set = set()  # numbers of the lines that exports skip
+        self._made = ""  # contours.signature() of what they were made from
+        self._pressed = None
+        self.choosing = False  # Edit Lines is on
         self._line_actors: list = []
         self._picked_actor = None
         self._outline_actors: list = []
         self._add_contour_rows(view.cloud_panel)
         self._make_panel(view.plotter.interactor, view.cloud_panel)
         view.plotter.interactor.installEventFilter(self)  # asked before the camera controls
+        self.state.features_changed.connect(self._status)
 
     # The panels ------------------------------------------------------------
 
@@ -77,14 +84,33 @@ class ClassTools(QObject):
             b.clicked.connect(lambda _=False, b=b: self.set_contours(b is self.on))
         self.off.setChecked(True)
         box.addLayout(_row("<b>Contours</b>", None, switch))
+        self.create_button = button("Create Contours", self.create, primary=True)
+        self.create_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.create_button.setToolTip(
+            "Draws contours from the same surface Export Surface writes, at its Point Spacing,\n"
+            "following lines on breakline layers. Nothing is redrawn until you press it again.")
+        box.addWidget(self.create_button)
+        self.status = muted()
+        self.status.setWordWrap(True)
+        box.addWidget(self.status)
         self.interval, self.every = QLineEdit(), QLineEdit("5")
         for field in (self.interval, self.every):
             field.setFixedWidth(52)
             field.setStyleSheet("padding: 2px 6px; font-size: 8.5pt;")
-            field.editingFinished.connect(self.redraw_contours)
+        self.interval.editingFinished.connect(self._status)
+        self.every.editingFinished.connect(self.redraw_contours)
         self.unit = QLabel("ft")
         box.addLayout(_row("Interval", None, self.interval, self.unit))
         box.addLayout(_row("Major Every", None, self.every, "lines"))
+        self.edit_button = chip("Edit Lines")
+        self.edit_button.setAutoExclusive(False)
+        self.edit_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.edit_button.setToolTip("Click a contour line to leave it out of exports (it turns "
+                                    "red).\nClick it again to put it back.")
+        self.edit_button.toggled.connect(self.set_choosing)
+        self.all_button = button("Include All", self.include_all)
+        self.all_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        box.addLayout(_row(self.edit_button, self.all_button))
         self.export_button = button("Export Contours…", self.export)
         self.export_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         box.addWidget(self.export_button)
@@ -94,7 +120,8 @@ class ClassTools(QObject):
         self.spacing.setFixedWidth(52)
         self.spacing.setStyleSheet("padding: 2px 6px; font-size: 8.5pt;")
         self.spacing.setToolTip("How far apart the surface's points are. A smaller spacing "
-                                "keeps more\ndetail and makes a bigger file.")
+                                "keeps more\ndetail and makes a bigger file. Contours use it too.")
+        self.spacing.editingFinished.connect(self._status)
         self.spacing_unit = QLabel("ft")
         box.addLayout(_row("Point Spacing", None, self.spacing, self.spacing_unit))
         self.surface_button = button("Export Surface…", self.export_surface)
@@ -149,6 +176,10 @@ class ClassTools(QObject):
         self.redo_button = button("Redo", lambda: self.step("redo"))
         inner.addLayout(_row(self.undo_button, self.redo_button))
         box.addWidget(self.editing)
+        box.addWidget(rule())
+        self.cloud_button = button("Export Point Cloud…", self.export_cloud)
+        self.cloud_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        box.addWidget(self.cloud_button)
         for b in (self.classify_button, self.draw_button, self.undo_button, self.redo_button):
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.panel.hide()
@@ -173,7 +204,7 @@ class ClassTools(QObject):
         self.ground, self.edits = None, None
         self.picked, self.outline, self.drawing = np.empty(0, np.int64), [], False
         self._line_actors, self._picked_actor, self._outline_actors = [], None, []
-        self.lines = []
+        self.lines, self.out, self._made = [], set(), ""
         ready = usable and model.cls is not None
         self.contour_box.setVisible(ready)
         self.panel.setVisible(usable)
@@ -194,8 +225,15 @@ class ClassTools(QObject):
             self.panel.raise_()
         if view.cloud_panel.isVisible():
             view.cloud_panel.place()
-        if ready and self.on.isChecked():
+        if ready:
+            try:
+                if self._store().is_file():
+                    self.lines, self.out, self._made = contours.load(self._store())
+                    self.on.setChecked(True)
+            except (OSError, ValueError, KeyError):
+                pass  # unreadable: Create Contours makes them again
             self.redraw_contours()
+            self._status()
 
     def run_classify(self) -> None:
         if self.model is None:
@@ -229,6 +267,16 @@ class ClassTools(QObject):
             return False
         if kind == QEvent.Type.Resize and self.panel.isVisible():
             self.place()
+        if self.choosing and not self.drawing and self.model is not None:
+            # A click without a drag picks a line; the camera still gets every event.
+            if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+                self._pressed = (event.position().x(), event.position().y())
+            elif kind == QEvent.Type.MouseButtonRelease and self._pressed is not None \
+                    and event.button() == Qt.MouseButton.LeftButton:
+                at = (event.position().x(), event.position().y())
+                if self._apart(at, self._pressed) <= 4:
+                    self.toggle_at(at)
+                self._pressed = None
         if not self.drawing:
             return False
         if kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
@@ -374,8 +422,7 @@ class ClassTools(QObject):
             self.view.refresh_points(index)
             if self.ground is not None:
                 self.ground.changed(index, before, after)
-                if self.on.isChecked():
-                    self.redraw_contours()
+        self._status()
         self.state.message.emit(f"{len(index):,} points changed. Saved with the cloud.")
         self._enable()
 
@@ -383,6 +430,8 @@ class ClassTools(QObject):
 
     def set_contours(self, on: bool) -> None:
         (self.on if on else self.off).setChecked(True)
+        if not on:
+            self.edit_button.setChecked(False)
         self.redraw_contours()
 
     def _settings(self) -> tuple[float, int]:
@@ -394,6 +443,15 @@ class ClassTools(QObject):
             raise ValueError("Interval and Major Every must be more than zero.")
         return interval, every
 
+    def _spacing(self) -> float:
+        try:
+            spacing = float(self.spacing.text())
+        except ValueError:
+            raise ValueError("Point Spacing needs a number.") from None
+        if not spacing > 0:
+            raise ValueError("Point Spacing must be more than zero.")
+        return spacing
+
     def _ground(self) -> classedit.Ground | None:
         model = self.model
         if self.ground is None:
@@ -402,10 +460,106 @@ class ClassTools(QObject):
                                    lambda progress: classedit.Ground(xyz, model.cls, unit))
         return self.ground
 
-    def make_contours(self) -> list:
-        interval, _ = self._settings()
-        ground = self._ground()
-        return ground.contours(self.model.origin, interval) if ground is not None else []
+    def _store(self) -> Path:
+        return Path(self.state.project.products.dense).with_name("contours.npz")
+
+    def _signature(self) -> str:
+        return contours.signature(Path(self.state.project.products.dense), self._settings()[0],
+                                  self._spacing(), breaklines.lines_of(self.state.project)[0])
+
+    def _status(self) -> None:
+        """Say whether the lines still match, and enable what needs lines."""
+        if self.model is None or self.model.cls is None:
+            return
+        for b in (self.edit_button, self.all_button, self.export_button):
+            b.setEnabled(bool(self.lines))
+        if not self.lines:
+            self.status.setText("None yet.")
+            return
+        try:
+            old = self._signature() != self._made
+        except (OSError, ValueError):
+            old = True
+        self.create_button.setText("Update Contours" if old else "Create Contours")
+        said = f"{len(self.lines):,} lines"
+        if self.out:
+            said += f", {len(self.out):,} left out"
+        self.status.setText(said + (". Out of date: press Update Contours." if old else "."))
+
+    def create(self) -> None:
+        if self.model is None or self.model.cls is None:
+            return
+        try:
+            interval, _ = self._settings()
+            spacing, ground, origin = self._spacing(), self._ground(), self.model.origin
+            if ground is None:
+                return
+            runs, without = breaklines.lines_of(self.state.project)
+            made = self._signature()
+            lines = run_task(self.view, "Create Contours",
+                             lambda progress: ground.lines(origin, interval, spacing, runs))
+            if lines is None:
+                return
+            if not lines:
+                raise ValueError("There is no ground to draw contours from.")
+            near = 1.0 if self.state.project.crs.unit != "m" else 0.3
+            self.out = contours.left_out_again(self.lines, self.out, lines, near)
+            self.lines, self._made = lines, made
+            contours.save(self._store(), self.lines, self.out, self._made)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self.view, "Contours", str(exc))
+            return
+        self.set_contours(True)
+        self._status()
+        if without:
+            self.state.message.emit(f"{without} breakline{'s have' if without > 1 else ' has'} "
+                                    "points with no elevation, which were left out.")
+
+    def _keep_out(self) -> None:
+        try:
+            contours.save(self._store(), self.lines, self.out, self._made)
+        except OSError as exc:
+            QMessageBox.warning(self.view, "Contours", str(exc))
+        self.redraw_contours()
+        self._status()
+
+    def set_choosing(self, on: bool) -> None:
+        self.choosing = on
+        if on:
+            self.set_contours(True)
+
+    def toggle(self, number: int) -> None:
+        self.out ^= {number}
+        self._keep_out()
+
+    def include_all(self) -> None:
+        self.out.clear()
+        self._keep_out()
+
+    def toggle_at(self, at, reach: float = 8.0) -> int | None:
+        """Leave out, or put back, the line nearest a place on the view."""
+        widget, matrix = self.view.plotter.interactor, self.matrix()
+        size = np.array([widget.width(), widget.height()], float)
+        best, found = reach, None
+        for number, (height, xy) in enumerate(self.lines):
+            p = np.column_stack([xy, np.full(len(xy), height)]) - self.model.origin
+            clip = np.column_stack([p, np.ones(len(p))]) @ matrix.T
+            ahead = clip[:, 3] > 1e-9
+            screen = (clip[:, :2] / np.where(ahead, clip[:, 3], 1)[:, None] + 1) / 2 * size
+            screen[:, 1] = size[1] - screen[:, 1]
+            a, b = screen[:-1], screen[1:]
+            keep = ahead[:-1] & ahead[1:]
+            if not keep.any():
+                continue
+            a, b = a[keep], b[keep]
+            along = b - a
+            t = np.clip(((at - a) * along).sum(1) / np.maximum((along ** 2).sum(1), 1e-12), 0, 1)
+            distance = float(np.hypot(*(a + along * t[:, None] - at).T).min())
+            if distance < best:
+                best, found = distance, number
+        if found is not None:
+            self.toggle(found)
+        return found
 
     def redraw_contours(self) -> None:
         if self.model is None or self.model.cls is None:
@@ -413,27 +567,27 @@ class ClassTools(QObject):
         top = self.view._top_layer()
         for actor in self._line_actors:
             top.RemoveActor(actor)
-        self._line_actors, self.lines = [], []
-        if self.on.isChecked():
+        self._line_actors = []
+        if self.on.isChecked() and self.lines:
             try:
                 interval, every = self._settings()
-                self.lines = self.make_contours()
             except ValueError as exc:
-                self.off.setChecked(True)
                 QMessageBox.warning(self.view, "Contours", str(exc))
                 return
             lift = 0.1 / (1.0 if self.unit.text() == "m" else 0.3048)
-            for major, color, width in ((False, MINOR, 1.2), (True, MAJOR, 2.6)):
+            kinds = [(MINOR, 1.2, []), (MAJOR, 2.6, []), (LEFT_OUT, 1.6, [])]
+            for number, (height, xy) in enumerate(self.lines):
+                kind = 2 if number in self.out else int(outputs._major(height, 0.0, interval, every))
+                kinds[kind][2].append((height, xy))
+            for color, width, some in kinds:
+                if not some:
+                    continue
                 points, cells, n = [], [], 0
-                for height, xy in self.lines:
-                    if outputs._major(height, 0.0, interval, every) != major:
-                        continue
+                for height, xy in some:
                     at = np.column_stack([xy, np.full(len(xy), height + lift)])
                     points.append(at - self.model.origin)
                     cells.append(np.r_[len(xy), np.arange(n, n + len(xy))])
                     n += len(xy)
-                if not points:
-                    continue
                 mesh = pv.PolyData(np.vstack(points).astype(np.float32), lines=np.hstack(cells))
                 actor = pv.Actor(mapper=pv.DataSetMapper(mesh))
                 actor.prop.color, actor.prop.lighting = color, False
@@ -449,28 +603,76 @@ class ClassTools(QObject):
         name = f"{self.state.project.name} contours.dxf"
         start = str(Path(self.state.path).parent / name) if self.state.path else name
         path, chosen = QFileDialog.getSaveFileName(self.view, "Export Contours", start,
-                                                   "DXF (*.dxf);;Shapefile (*.shp)")
+                                                   "DXF (*.dxf);;Shapefile (*.shp);;PDF (*.pdf)")
         if path:
-            self.export_to(path, "shp" if "shp" in chosen.lower() else "dxf")
+            kind = "shp" if "shp" in chosen.lower() else "pdf" if "pdf" in chosen.lower() else "dxf"
+            self.export_to(path, kind)
 
     def export_to(self, path: str, kind: str = "dxf") -> Path | None:
+        """The lines as shown: the ones made, less those left out."""
         path = Path(path)
-        if path.suffix.lower() not in (".dxf", ".shp"):
+        if path.suffix.lower() not in (".dxf", ".shp", ".pdf"):
             path = path.with_name(f"{path.name}.{kind}")
         crs = self.state.project.crs
         try:
             interval, every = self._settings()
-            lines = self.make_contours()
+            lines = [line for i, line in enumerate(self.lines) if i not in self.out]
             if not lines:
-                raise ValueError("There is no ground to draw contours from.")
+                raise ValueError("There are no contour lines to export. Press Create Contours.")
             if path.suffix.lower() == ".shp":
                 outputs.save_shp(path, lines, georef.wkt(crs))
+            elif path.suffix.lower() == ".pdf":
+                outputs.save_pdf(path, lines, 0.0, interval, crs.unit)
             else:
                 outputs.save_dxf(path, lines, 0.0, interval, crs.unit, every)
         except (OSError, RuntimeError, ValueError) as exc:
             QMessageBox.warning(self.view, "Export Contours", str(exc))
             return None
         self.state.message.emit(f"Exported {len(lines):,} contour lines to {path.name}")
+        return path
+
+    # The cloud itself -----------------------------------------------------------
+
+    def export_cloud(self) -> None:
+        if self.model is None:
+            return
+        name = f"{self.state.project.name} dense cloud.las"
+        start = str(Path(self.state.path).parent / name) if self.state.path else name
+        path, chosen = QFileDialog.getSaveFileName(self.view, "Export Point Cloud", start,
+                                                   "LAS (*.las);;Compressed LAZ (*.laz)")
+        if path:
+            self.export_cloud_to(path, "laz" if "laz" in chosen.lower() else "las")
+
+    def export_cloud_to(self, path: str, kind: str = "las") -> Path | None:
+        """A copy of the dense cloud with its classes."""
+        path, source = Path(path), Path(self.state.project.products.dense)
+        if path.suffix.lower() not in (".las", ".laz"):
+            path = path.with_name(f"{path.name}.{kind}")
+
+        def work(progress):
+            if path.suffix.lower() == source.suffix.lower():
+                shutil.copyfile(source, path)
+                return True
+            import laspy
+
+            with laspy.open(source) as reader, \
+                    laspy.open(path, mode="w", header=reader.header) as writer:
+                done = 0
+                for part in reader.chunk_iterator(2_000_000):
+                    writer.write_points(part)
+                    done += len(part)
+                    progress(done / max(reader.header.point_count, 1), "Writing the point cloud")
+            return True
+
+        try:
+            if path.resolve() == source.resolve():
+                raise ValueError("That is the project's own cloud. Choose another name.")
+            if not run_task(self.view, "Export Point Cloud", work):
+                return None
+        except (OSError, ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self.view, "Export Point Cloud", str(exc))
+            return None
+        self.state.message.emit(f"Exported the dense cloud to {path.name}")
         return path
 
     # Surface -------------------------------------------------------------------

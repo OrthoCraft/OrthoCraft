@@ -79,15 +79,6 @@ class OrthoPanel(QWidget):
         self._box(inner, "dtm", "GeoTIFF", HELP["dtm"])
         segment_line(self, inner, "dtm_resolution", "x GSD",
                      ((1, "1"), (3, "3"), (5, "5"), (10, "10")), HELP["dtm"])
-        inner.addWidget(rule())
-        inner.addWidget(QLabel("<b>Contour Lines</b>"))
-        inner.addWidget(muted("Drawn from the ground model, which is approximate."))
-        self._checks(inner, (("contour_shp", "SHP"), ("contour_dxf", "DXF"),
-                             ("contour_pdf", "PDF")))
-        self._number(inner, "contour_base", "Base")
-        self._number(inner, "contour_interval", "Interval")
-        self._number(inner, "contour_resolution", "Resolution")
-        self._number(inner, "contour_vertices", "Minimum\nVertices")
         column.addWidget(self.extra)
         self.load()
 
@@ -127,8 +118,7 @@ class OrthoPanel(QWidget):
             value = type(current)(float(self._numbers[name][0].text().replace(",", "")))
         except (ValueError, OverflowError):
             value = None
-        # Only the contour base may be zero or below.
-        if value is None or value != value or (name != "contour_base" and value <= 0):
+        if value is None or value != value or value <= 0:
             value = current
         self._numbers[name][0].setText(f"{value:g}")
         if value != current:
@@ -144,7 +134,7 @@ class OrthoPanel(QWidget):
             box.setChecked(getattr(options, name))
         for name, (field, unit, _) in self._numbers.items():
             field.setText(f"{getattr(options, name):g}")
-            unit.setText("" if name == "contour_vertices" else self.state.project.crs.unit)
+            unit.setText(self.state.project.crs.unit)
         self._enable()
 
     def _set(self, name: str, value) -> None:
