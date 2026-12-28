@@ -74,9 +74,89 @@ def of_tin(points: np.ndarray, faces: np.ndarray, interval: float, base: float =
     return lines
 
 
-def signature(cloud: Path, interval: float, spacing: float, breaklines: list) -> str:
-    """Changes when the lines would: other classes, interval, spacing or breaklines."""
-    made = hashlib.sha1(f"{METHOD} {cloud.stat().st_mtime_ns} {interval:g} {spacing:g}".encode())
+# How far along a line its wiggles are evened out, and the most a line may move, in feet.
+SMOOTHING = {"Off": (0.0, 0.0), "Light": (1.5, 0.5), "Strong": (4.0, 1.5)}
+
+
+def smoothed(lines: list, level: str, foot: float = 1.0, fixed=None) -> list:
+    """The lines with their jags evened out.
+
+    No point moves further than the level allows, or half way to a line of another height,
+    so lines stay by their ground and don't cross. Ends stay put. fixed(xy) says which
+    points must not move, such as those on a wall. foot is a foot in the lines' units.
+    """
+    along, most = (v * foot for v in SMOOTHING[level])
+    if not along or not lines:
+        return lines
+    step = along / 3
+    dense = []
+    for _, xy in lines:
+        pieces = np.maximum(np.ceil(np.hypot(*np.diff(xy, axis=0).T) / step), 1).astype(int)
+        dense.append(np.vstack([xy[:1]] + [a + (b - a) * (np.arange(1, n + 1) / n)[:, None]
+                                           for a, b, n in zip(xy[:-1], xy[1:], pieces)]))
+    heights = np.concatenate([np.full(len(xy), h) for (h, _), xy in zip(lines, dense)])
+    every = np.vstack(dense)
+    room = np.full(len(every), most)
+    for height in np.unique(heights):
+        mine = heights == height
+        if not mine.all():
+            apart = cKDTree(every[~mine]).query(every[mine], distance_upper_bound=2 * most)[0]
+            room[mine] = np.minimum(most, 0.45 * apart)
+    out, at = [], 0
+    reach = 9  # three standard deviations, at three points to each
+    weight = np.exp(-0.5 * (np.arange(-reach, reach + 1) / 3) ** 2)
+    weight /= weight.sum()
+    for (height, _), xy in zip(lines, dense):
+        allowed, at = room[at:at + len(xy)].copy(), at + len(xy)
+        ring = len(xy) > 3 and np.allclose(xy[0], xy[-1])
+        if ring:
+            round_ = xy[:-1]
+            wide = round_[np.arange(-reach, len(round_) + reach) % len(round_)]
+        else:  # turned about each end, so that a straight end stays straight
+            k = min(reach, len(xy) - 1)
+            wide = np.vstack([2 * xy[0] - xy[k:0:-1], xy, 2 * xy[-1] - xy[-2:-k - 2:-1]])
+            wide = np.pad(wide, ((reach - k, reach - k), (0, 0)), mode="edge")
+        even = np.column_stack([np.convolve(wide[:, c], weight, "valid") for c in (0, 1)])
+        if ring:
+            even = np.vstack([even, even[:1]])
+        else:
+            allowed[[0, -1]] = 0
+        if fixed is not None:
+            allowed[fixed(xy)] = 0
+        move = even - xy
+        far = np.maximum(np.hypot(*move.T), 1e-12)
+        new = xy + move * np.minimum(1, allowed / far)[:, None]
+        if ring:
+            new[-1] = new[0]
+        out.append((height, _thinned(new, 0.04 * foot)))
+    return out
+
+
+def _thinned(xy: np.ndarray, off: float) -> np.ndarray:
+    """The line without the points it can lose and stay within off of where it was."""
+    keep = np.zeros(len(xy), bool)
+    keep[[0, -1]] = True
+    spans = [(0, len(xy) - 1)]
+    while spans:
+        a, b = spans.pop()
+        if b - a < 2:
+            continue
+        along, rel = xy[b] - xy[a], xy[a + 1:b] - xy[a]
+        length = float(np.hypot(*along))
+        away = (np.abs(rel[:, 0] * along[1] - rel[:, 1] * along[0]) / length if length > 1e-9
+                else np.hypot(*rel.T))
+        k = int(away.argmax())
+        if away[k] > off:
+            keep[a + 1 + k] = True
+            spans += [(a, a + 1 + k), (a + 1 + k, b)]
+    return xy[keep]
+
+
+def signature(cloud: Path, interval: float, spacing: float, breaklines: list,
+              smoothing: str = "Off") -> str:
+    """Changes when the lines would: other classes, interval, spacing, smoothing or
+    breaklines."""
+    made = hashlib.sha1(f"{METHOD} {cloud.stat().st_mtime_ns} {interval:g} {spacing:g} {smoothing}".encode())
     for name, run in breaklines:
         made.update(name.encode())
         made.update(np.round(run, 4).tobytes())

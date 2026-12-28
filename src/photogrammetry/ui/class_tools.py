@@ -106,6 +106,21 @@ class ClassTools(QObject):
         self.unit = QLabel("ft")
         box.addLayout(_row("Interval", None, self.interval, self.unit))
         box.addLayout(_row("Major Every", None, self.every, "lines"))
+        choice = QWidget(objectName="segment")
+        line = QHBoxLayout(choice)
+        line.setContentsMargins(2, 2, 2, 2)
+        line.setSpacing(1)
+        group = QButtonGroup(choice)
+        self.smoothing = {name: panel._button(name) for name in contours.SMOOTHING}
+        for b in self.smoothing.values():
+            group.addButton(b)
+            line.addWidget(b)
+            b.clicked.connect(lambda _=False: self._status())
+        self.smoothing["Light"].setChecked(True)
+        choice.setToolTip("Evens out jags in the lines. Light moves a line 0.5 ft at most,\n"
+                          "Strong 1.5 ft. Press Update Contours to apply it.")
+        box.addWidget(QLabel("Smoothing"))
+        box.addWidget(choice)
         self.all_button = button("Include All", self.include_all)
         self.all_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.all_button.setToolTip(
@@ -447,6 +462,9 @@ class ClassTools(QObject):
             raise ValueError("Point Spacing must be more than zero.")
         return spacing
 
+    def _smoothing(self) -> str:
+        return next(name for name, b in self.smoothing.items() if b.isChecked())
+
     def _ground(self) -> classedit.Ground | None:
         model = self.model
         if self.ground is None:
@@ -460,7 +478,8 @@ class ClassTools(QObject):
 
     def _signature(self) -> str:
         return contours.signature(Path(self.state.project.products.dense), self._settings()[0],
-                                  self._spacing(), breaklines.lines_of(self.state.project)[0])
+                                  self._spacing(), breaklines.lines_of(self.state.project)[0],
+                                  self._smoothing())
 
     def _status(self) -> None:
         """Say whether the lines still match, and enable what needs lines."""
@@ -490,14 +509,15 @@ class ClassTools(QObject):
             if ground is None:
                 return
             runs, without = breaklines.lines_of(self.state.project)
-            made = self._signature()
+            made, smoothing = self._signature(), self._smoothing()
             lines = run_task(self.view, "Create Contours",
-                             lambda progress: ground.lines(origin, interval, spacing, runs))
+                             lambda progress: ground.lines(origin, interval, spacing, runs,
+                                                        smoothing=smoothing))
             if lines is None:
                 return
             if not lines:
                 raise ValueError("There is no ground to draw contours from.")
-            near = 1.0 if self.state.project.crs.unit != "m" else 0.3
+            near = 1.5 if self.state.project.crs.unit != "m" else 0.5  # smoothing moves lines
             self.out = contours.left_out_again(self.lines, self.out, lines, near)
             self.lines, self._made = lines, made
             self.chosen, self._undo_out = set(), []

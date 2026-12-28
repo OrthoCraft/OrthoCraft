@@ -362,7 +362,7 @@ class Ground:
         return breaklines.held_apart(lines, height, 0.3048 / UNITS[self.unit])
 
     def lines(self, origin, interval: float, spacing: float, lines=(),
-              base: float = 0.0) -> list:
+              base: float = 0.0, smoothing: str = "Off") -> list:
         """Contours of the surface at this spacing, as surface() makes it, left off where
         no ground was seen."""
         from . import contours
@@ -382,7 +382,10 @@ class Ground:
                 keep[lost] = breaklines.between(points[faces[lost]][:, :, :2].mean(axis=1), runs,
                                                 0.3048 / UNITS[self.unit])
             faces = faces[keep]
-        return contours.of_tin(points, faces, interval, base)
+        foot = 0.3048 / UNITS[self.unit]
+        runs = [run for _, run in lines if len(run) > 1]
+        return contours.smoothed(contours.of_tin(points, faces, interval, base), smoothing, foot,
+                                 lambda xy: breaklines.between(xy, runs, foot))
 
     def contours(self, origin, interval: float, base: float = 0.0, least: int = 20) -> list:
         """(height, (n, 2) east and north) in project coordinates."""

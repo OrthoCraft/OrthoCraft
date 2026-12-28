@@ -74,3 +74,18 @@ def test_only_a_wall_is_crossed_where_no_ground_was_seen():
     at = np.array([(-0.6, 20), (2, 20), (-3, 20), (0.2, 20)], float)
     assert breaklines.between(at, [top, bottom]).tolist() == [True, False, False, True]
     assert breaklines.between(at, [top]).tolist() == [False, False, False, True]
+
+
+def test_smoothing_takes_out_jags_without_moving_far_or_crossing():
+    x = np.arange(0, 41.0)
+    jagged = np.column_stack([x, np.where(x % 2, 0.4, -0.4)])
+    beside = jagged + [0, 1.0]
+    lines = [(1.0, jagged), (2.0, beside)]
+    at = np.linspace(5, 35, 61)
+    for level, most in (("Light", 0.5), ("Strong", 1.5)):
+        (_, low), (_, high) = contours.smoothed(lines, level)
+        one, two = (np.interp(at, xy[:, 0], xy[:, 1]) for xy in (low, high))
+        assert np.abs(one).max() < 0.25  # the zigzag is gone
+        assert np.allclose(low[[0, -1]], jagged[[0, -1]])  # ends stay
+        assert (two - one).min() > 0.5 and np.abs(low[:, 1]).max() <= 0.4 + most
+    assert contours.smoothed(lines, "Off") is lines
