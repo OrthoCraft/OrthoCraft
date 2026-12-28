@@ -18,12 +18,12 @@ from photogrammetry.core.heights import CloudHeights, LoadedHeights
 from photogrammetry.core.project import KIND_LINE, KIND_POINT, KIND_POLYGON, Layer
 
 from .new_project_dialog import settings
-from .state import TOOL_ARC, TOOL_CURVE, TOOL_PAN, TOOL_SELECT, TOOL_TRACE, AppState
+from .state import TOOL_ARC, TOOL_CURVE, TOOL_PAN, TOOL_SELECT, AppState
 from .widgets import Card, ChipRow, OnOff, button, chip, muted, rule
 from .workers import run_task
 
 TOOLS = ((TOOL_SELECT, "Select"), (KIND_LINE, "Line"), (TOOL_CURVE, "Fit Curve"),
-         (TOOL_ARC, "Arc"), (KIND_POINT, "Spot Elevation"), (TOOL_TRACE, "Trace Edge"))
+         (TOOL_ARC, "Arc"), (KIND_POINT, "Spot Elevation"))
 HINTS = {
     TOOL_SELECT: "Click a line, then one of its points. On the orthomosaic, drag a point to move "
                  "it and right-click a handle for more. In the point cloud, Ctrl+click moves the "
@@ -74,8 +74,6 @@ class LineworkPanel(QWidget):
         super().__init__()
         self.state = state
         self._heights_for = ""
-        self._traced = ("", None)  # the cloud opened for Trace Edge
-        self._opening = False
         self.shown = settings().value("linework/shown", True, bool)
         state.snap_lines = settings().value("linework/snap_lines", True, bool)
         self.setFixedWidth(330)
@@ -143,16 +141,6 @@ class LineworkPanel(QWidget):
         column.addLayout(_row(self.tools[TOOL_SELECT], self.tools[KIND_LINE],
                               self.tools[TOOL_ARC]))
         column.addLayout(_row(self.tools[TOOL_CURVE], self.tools[KIND_POINT]))
-        column.addWidget(self.tools[TOOL_TRACE])
-        self.tools[TOOL_TRACE].setToolTip("Follows curbs and walls through the Dense Point Cloud "
-                                          "as you move along them.")
-        self.trace_lines = ChipRow((("Single Line", "single"), ("Multi Line", "multi")))
-        self.trace_lines.setToolTip("Single Line follows one edge. Multi Line follows several "
-                                    "at once, such as the bottom, face, back and foot of a wall.")
-        for chip_ in self.trace_lines.findChildren(QAbstractButton):
-            chip_.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.trace_lines.picked.connect(self._trace_lines)
-        column.addWidget(self.trace_lines)
         self.hint = muted()
         column.addWidget(self.hint)
         column.addWidget(rule())
@@ -253,9 +241,6 @@ class LineworkPanel(QWidget):
         unit = self.state.project.crs.unit
         self.distance_label.setText(f"Distance ({unit})")
         self.rise_label.setText(f"Height ({unit})")
-        dense = self._dense()
-        if self._traced[0] and self._traced[0] != (dense and classes.version(dense)):
-            self._drop_cloud()
         if self._heights_for:  # a new cloud makes these stale
             path = self._dense()
             if not path or classes.version(path) != self._heights_for:
@@ -292,50 +277,8 @@ class LineworkPanel(QWidget):
 
     def _drop_cloud(self) -> None:
         """Let go of the cloud's files, so they can be written again."""
-        self.state.tracer, self._traced = None, ("", None)
         if self._heights_for:  # it may be reading the same file
             self.state.heights, self._heights_for = None, ""
-
-    def _trace_hint(self) -> str:
-        if not self._dense():
-            return "Trace Edge needs the Dense Point Cloud."
-        tracer = self.state.tracer
-        if tracer is not None and tracer.confirmed:
-            return ("Move along the edge. Click to set a vertex, Enter to end. "
-                    "Ctrl+Z takes back the last one.")
-        if self.state.trace_multi:
-            return ("Click where each line starts, such as bottom, top face, top back and back "
-                    "bottom. Then press Enter.")
-        return "Click where the line starts, then move along the edge."
-
-    def _trace_lines(self, index: int) -> None:
-        state = self.state
-        state.trace_multi = index == 1
-        if state.tracer is not None:
-            state.tracer.finish()
-            state.tracer.multi = state.trace_multi
-        state.features_changed.emit()
-        self.drawn_on.emit()
-
-    def _open_tracer(self) -> None:
-        """Read the dense cloud for Trace Edge, unless it has been read already."""
-        state, path = self.state, self._dense()
-        if not (state.tracing and state.tracer is None and path) or self._opening:
-            return
-        unit = state.project.crs.unit
-        stamp = classes.version(path)
-        cloud = self._traced[1] if self._traced[0] == stamp else self._cloud_at_hand(path)
-        if cloud is None:
-            self._opening = True
-            cloud = run_task(self, "Reading the dense cloud to trace on",
-                             lambda p: featureline.open_cloud(path, unit, p))
-            self._opening = False
-            if cloud is None:
-                state.set_tool(TOOL_SELECT)
-                return
-        self._traced = (stamp, cloud)
-        state.tracer = featureline.Tracer(cloud, state.trace_multi)
-        self.drawn_on.emit()
 
     def _set_snap(self, on: bool) -> None:
         self.state.snap = on
@@ -364,11 +307,6 @@ class LineworkPanel(QWidget):
         for key, b in self.tools.items():
             b.setChecked(key == state.tool)
         self.hint.setText(HINTS.get(state.tool, ""))
-        self.trace_lines.setVisible(state.tracing)
-        if state.tracing:
-            self.hint.setText(self._trace_hint())
-            if state.tracer is None and self._dense():
-                QTimer.singleShot(0, self._open_tracer)
         if not state.snap:
             self.snap_note.setText("Elevations come from the surface model.")
         elif not self._dense():
@@ -445,8 +383,7 @@ class LineworkPanel(QWidget):
             "to_arc": line and vertex,
             "to_line": bool(lines),
             "offset": line,
-            "undo": bool(state._undo or state.draft
-                         or state.tracer is not None and state.tracer.active),
+            "undo": bool(state._undo or state.draft),
             "redo": bool(state._redo),
         }
 
@@ -906,7 +843,7 @@ class LineworkDock(QObject):
 
     def eventFilter(self, obj, event):
         if (event.type() == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Space
-                and (self.state.drawing or self.state.tracing)
+                and self.state.drawing
                 and self.page.isVisible() and self.active
                 and isinstance(obj, QWidget) and obj.window() is self.page.window()
                 and not isinstance(obj, QLineEdit)):

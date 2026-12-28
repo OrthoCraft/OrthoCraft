@@ -184,7 +184,7 @@ class View3D(QWidget):
         self.controls = Controls(
             self.plotter, points=self._grabbable, surface=self._under_cursor,
             clicked=self._clicked,
-            key=self._key_press, may_center=lambda: not (self.state.drawing or self.state.tracing),
+            key=self._key_press, may_center=lambda: not self.state.drawing,
             double_clicked=self.state.finish)
         self.controls.frame = self._frame
         self._shade()
@@ -699,16 +699,6 @@ class View3D(QWidget):
             line(self._flat_nan(geometry.tessellate(self.state.draft_feature(), tol)[0]), color, 3)
             mid = self.state.pending_mid
             dots(self._local(self.state.draft + ([mid] if mid else [])), color, 11)
-        if self.state.tracing and self.state.tracer is not None:
-            done, moving, starts = self.state.tracer.preview()
-            for lines, color in ((done, "#3ddc6f"), (moving, "#ffe000")):
-                for vertices, segments in lines:
-                    drawn = Feature(self.state.active_layer, KIND_LINE, vertices, segments)
-                    line(self._flat_nan(geometry.tessellate(drawn, tol)[0]), color, 3)
-            if starts:
-                dots(self._local(starts), "#ffffff", 11)
-            if done:
-                dots(self._local([v[-1] for v, _ in done]), "#3ddc6f", 12)
         self.plotter.render()
 
     def _top_layer(self):
@@ -743,6 +733,15 @@ class View3D(QWidget):
         if self._top is not None:  # linework must not be picked as surface
             self._top.DrawOff()
         self.markers.solid(False)  # nor the camera lines
+        # Nor anything drawn flat on the screen (the outline being drawn, marks): it would
+        # read as something right in front of the eye and throw the pick far away.
+        flat, found2d = renderer.GetActors2D(), []
+        flat.InitTraversal()
+        for _ in range(flat.GetNumberOfItems()):
+            actor = flat.GetNextActor2D()
+            if actor.GetVisibility():
+                actor.VisibilityOff()
+                found2d.append(actor)
         window.SwapBuffersOff()
         self.plotter.render()
         width, height = window.GetSize()
@@ -768,6 +767,8 @@ class View3D(QWidget):
                 found = at[:3] / at[3]
                 break
         window.SwapBuffersOn()
+        for actor in found2d:
+            actor.VisibilityOn()
         self.markers.solid(True)
         if self._top is not None:
             self._top.DrawOn()
@@ -903,7 +904,7 @@ class View3D(QWidget):
             self.cloud_panel.place()
         if kind == QEvent.Type.MouseMove and not event.buttons():
             self._hover = event.position()
-            if (self.state.drawing or self.state.tracing) and not self._hover_timer.isActive():
+            if self.state.drawing and not self._hover_timer.isActive():
                 self._hover_timer.start()
         elif kind in (QEvent.Type.Leave, QEvent.Type.Wheel, QEvent.Type.MouseButtonPress):
             self._hover_timer.stop()
@@ -979,11 +980,6 @@ class View3D(QWidget):
 
     def _show_snap(self) -> None:
         self._snap = None
-        if (self.state.tracing and self.model is not None and self._hover is not None
-                and not self.controls.busy):
-            world = self._hover_point(self._hover)
-            if world is not None and self.state.trace_move(float(world[0]), float(world[1])):
-                self._draw_linework()
         if (self.model is not None and self._hover is not None and self.state.drawing
                 and not self.controls.busy):
             found = self._line_snap(self._hover)
@@ -1203,16 +1199,9 @@ class View3D(QWidget):
         return at
 
     def _click(self, pos: QPointF, move: bool = False):
-        busy = self.state.drawing or self.state.tracing
-        name = None if busy or move else self.markers.at(pos)
+        name = None if self.state.drawing or move else self.markers.at(pos)
         if name:
             self.open_point(name)
-        elif self.state.tracing:
-            world = self._surface_point(pos)
-            if world is None:
-                self.state.message.emit("Nothing to click there.")
-            else:
-                self.state.trace_click(*(float(v) for v in world))
         elif self.state.drawing:
             placed = self._place_vertex(pos)
             self._show_info(placed)

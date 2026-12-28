@@ -294,6 +294,7 @@ class ClassTools(QObject):
             self.state.message.emit("Click corners round the area, then the first one again "
                                     "to close. The view still moves. Esc cancels.")
         self.draw_button.setText("Cancel Selection" if self.drawing else "Draw Selection")
+        self.area_button.setText("Interpolate Area")  # _draw_area renames it while in use
         self._draw_outline()
 
     def eventFilter(self, obj, event):
@@ -313,6 +314,8 @@ class ClassTools(QObject):
             return False
         if kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
             key = event.key()
+            if event.matches(QKeySequence.StandardKey.Undo):
+                key = Qt.Key.Key_Backspace  # takes back the last corner, not an earlier edit
             if key not in (Qt.Key.Key_Escape, Qt.Key.Key_Return, Qt.Key.Key_Enter,
                            Qt.Key.Key_Backspace):
                 return False
@@ -701,7 +704,7 @@ class ClassTools(QObject):
                         QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
                         QEvent.Type.MouseButtonRelease):
             return False  # others arrive while the window is being torn down
-        if not (self.lines and self.on.isChecked()) or self.state.drawing or self.state.tracing:
+        if not (self.lines and self.on.isChecked()) or self.state.drawing:
             return False
         if kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
             undo = event.matches(QKeySequence.StandardKey.Undo) and self._can_undo()

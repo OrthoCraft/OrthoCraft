@@ -1,12 +1,11 @@
-"""Trace Edge on a made-up curb: 40 ft straight, a quarter turn of 15 ft radius, 20 ft more."""
+"""The loaded cloud's heights, on a made-up curb: 40 ft straight, a turn, 20 ft more."""
 
 import numpy as np
 import pytest
 
-from photogrammetry.core import featureline, linework
+from photogrammetry.core import featureline
 from photogrammetry.core.heights import CloudHeights, LoadedHeights
 from photogrammetry.core.pointlod import Tiles
-from photogrammetry.core.project import Feature, KIND_LINE
 
 ORIGIN = np.array([1_480_000.0, 282_000.0, 300.0])
 WIDTH, HEIGHT, RADIUS = 0.8, 0.5, 15.0
@@ -36,75 +35,6 @@ def cloud():
 
 def at(x, y):
     return ORIGIN[0] + x, ORIGIN[1] + y
-
-
-WALK = [at(x, 0) for x in range(6, 41, 3)] + [
-    at(40 + RADIUS * np.sin(a), RADIUS * (1 - np.cos(a))) for a in np.linspace(0, np.pi / 2, 9)
-] + [at(55, y) for y in range(17, 33, 3)]
-
-# Bottom, top face, top back, back bottom: what each click is, and where it should run.
-FOUR = [(-WIDTH / 2 - 0.05, 0.0), (-WIDTH / 2 + 0.05, HEIGHT),
-        (WIDTH / 2 - 0.05, HEIGHT), (WIDTH / 2 + 0.05, 0.0)]
-
-
-def walk(tracer, places=WALK):
-    for p in places:
-        tracer.move(*p)
-
-
-def off_the_edge(line, offset):
-    vertices, segments = line
-    drawn = linework.tessellate(Feature("x", KIND_LINE, vertices, segments), 0.01)[0]
-    local = drawn - ORIGIN
-    return np.abs(path_distance(local[:, 0], local[:, 1]) - offset), local[:, 2], drawn
-
-
-def test_four_lines_follow_the_cursor_round_the_bend(cloud):
-    tracer = featureline.Tracer(cloud, multi=True)
-    for y, z in FOUR:
-        assert tracer.click(*at(2, y), ORIGIN[2] + z)
-    assert not tracer.move(*at(20, 0))  # the starts aren't closed yet
-    assert tracer.enter() is None
-    walk(tracer)
-    lines = tracer.enter()
-    assert len(lines) == 4 and not tracer.active
-    for (y, z), line in zip(FOUR, lines):
-        off, heights, drawn = off_the_edge(line, np.sign(y) * WIDTH / 2)
-        assert np.percentile(off, 95) < 0.2
-        assert np.median(heights) == pytest.approx(z, abs=0.05)
-        assert linework.length(Feature("x", KIND_LINE, *line), 0.01) > 75
-        assert len(line[0]) <= 9 and any(m is not None for m in line[1])
-
-
-def test_one_line_vertices_and_undo(cloud):
-    tracer = featureline.Tracer(cloud)
-    tracer.click(*at(2, WIDTH / 2), ORIGIN[2] + HEIGHT)
-    walk(tracer, WALK[:5])
-    tracer.click(*WALK[4])
-    walk(tracer, WALK[5:12])
-    tracer.click(*WALK[11])
-    assert len(tracer.done) == 2
-    tracer.undo()
-    assert len(tracer.done) == 1
-    end = tracer.preview()[0][0][0][-1]
-    assert np.hypot(end[0] - WALK[4][0], end[1] - WALK[4][1]) < 1.0
-    walk(tracer, WALK[5:])
-    (line,) = tracer.enter()
-    assert linework.length(Feature("x", KIND_LINE, *line), 0.01) > 75
-    tracer.click(*at(2, WIDTH / 2), ORIGIN[2] + HEIGHT)
-    tracer.undo()
-    assert not tracer.active
-
-
-def test_straight_to_the_cursor_where_there_is_no_edge(cloud):
-    tracer = featureline.Tracer(cloud)
-    tracer.click(*at(2, 25))
-    assert tracer.move(*at(12, 25))
-    tracer.click(*at(12, 25))
-    tracer.move(*at(12, 33))
-    (vertices, segments), = tracer.enter()
-    assert np.allclose(np.array(vertices)[:, :2] - ORIGIN[:2], [[2, 25], [12, 25], [12, 33]], atol=0.05)
-    assert segments == []
 
 
 def test_heights_from_the_loaded_cloud_match_the_grid(cloud, tmp_path):

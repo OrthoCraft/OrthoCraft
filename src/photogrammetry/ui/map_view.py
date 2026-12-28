@@ -23,7 +23,7 @@ from photogrammetry.core.raster import Raster
 from . import theme
 from .basemap import ATTRIBUTION, MAX_ZOOM, TILE, Tiles, corner_of, tile_of
 from .snapping import line_snap
-from .state import TOOL_ARC, TOOL_SELECT, TOOL_TRACE, AppState
+from .state import TOOL_ARC, TOOL_SELECT, AppState
 
 CONTROL_COLOR = QColor("#f47230")
 EXPORT_COLOR = QColor("#00e5ff")  # the drawn export bounds
@@ -660,8 +660,6 @@ class MapView(QWidget):
                 text = f"Point {k + 1}" + ("" if z is None else f"   Z {z:,.2f}")
                 size = _tag_size(qp, text)
                 _tag(qp, QRectF(at + QPointF(12, -size.height() - 6), size), text, True)
-        if self._tracing():
-            self._paint_trace(qp)
         draft = self.state.draft
         if draft:
             layer = project.layer(self.state.active_layer)
@@ -682,25 +680,6 @@ class MapView(QWidget):
             qp.setBrush(color)
             for v in draft + ([mid] if mid else []):
                 qp.drawEllipse(self.to_screen(*v[:2]), 4.5, 4.5)
-
-    def _tracing(self) -> bool:
-        return self.linework and self.state.tracing
-
-    def _paint_trace(self, qp):
-        """The lines followed: green where set, on to the cursor in yellow."""
-        if self.state.tracer is None:
-            return
-        done, moving, starts = self.state.tracer.preview()
-        for lines, color, width in ((done, "#3ddc6f", 3.5), (moving, "#ffe000", 2.5)):
-            for vertices, segments in lines:
-                feature = Feature(self.state.active_layer, KIND_LINE, vertices, segments)
-                self._stroke(qp, self._path(feature), QColor(color), width)
-        qp.setPen(QPen(QColor("black"), 1.5))
-        for dots, color, size in ((starts, "white", 3.5),
-                                  ([v[-1] for v, _ in done], "#3ddc6f", 5)):
-            qp.setBrush(QColor(color))
-            for p in dots:
-                qp.drawEllipse(self.to_screen(*p[:2]), size, size)
 
     def _paint_scale_bar(self, qp):
         target = 120 / self._scale
@@ -775,8 +754,6 @@ class MapView(QWidget):
                 self._center[1] += d.y() / self._scale
                 self._schedule_detail()
             self._last = pos
-        if self._tracing() and not self._dragging and self.state.trace_move(*self.to_world(pos)):
-            self.update()
         if self._extent() is not None:
             e, n = self.to_world(pos)
             z = self.state.elevation(e, n)
@@ -820,9 +797,7 @@ class MapView(QWidget):
             self._doubled = False
             return
         if event.button() == Qt.MouseButton.RightButton:
-            if self._tracing() and click:
-                self.state.finish()
-            elif self.linework and click:
+            if self.linework and click:
                 select = self.state.tool == TOOL_SELECT
                 spot = self._handle_at(event.position()) if select else None
                 line = self._feature_at(event.position()) if select and not spot else None
@@ -931,8 +906,6 @@ class MapView(QWidget):
             self._doubled = True
             self.state.finish()
             return
-        if self._tracing():  # two quick clicks are two clicks
-            return
         for i, p in enumerate(self._positions if self.cameras_visible else ()):
             if p and (self.to_screen(*p[:2]) - event.position()).manhattanLength() <= HIT_RADIUS:
                 self.photo_double_clicked.emit(i)
@@ -976,10 +949,7 @@ class MapView(QWidget):
             if self._raster is not None:
                 self.located.emit(*self.to_world(pos))
             return
-        if self._tracing():
-            if self._extent() is not None:
-                self.state.trace_click(*self.to_world(pos))
-        elif self.linework and self.state.drawing:
+        if self.linework and self.state.drawing:
             if self._extent() is None:
                 return
             snap = self._line_snap(pos)

@@ -15,7 +15,6 @@ TOOL_PAN = "pan"
 TOOL_SELECT = "select"
 TOOL_CURVE = "curve"  # a line whose pieces follow a smooth curve
 TOOL_ARC = "arc"  # a line piece through three clicks
-TOOL_TRACE = "trace"  # a line that follows a curb or wall from three clicks
 LINE_TOOLS = (KIND_LINE, TOOL_CURVE, TOOL_ARC)  # may be mixed within one line
 MIN_VERTICES = {KIND_LINE: 2, TOOL_CURVE: 2, TOOL_ARC: 2, KIND_POLYGON: 3, KIND_POINT: 1}
 UNDO_LIMIT = 100
@@ -52,8 +51,6 @@ class AppState(QObject):
         self.draft_sources: list[str] = []  # where the elevation of each drawn point came from
         self.pending_mid: list | None = None  # an arc's middle click, waiting for its end
         self.snap = True  # take elevations from the dense cloud
-        self.trace_multi = False  # several lines side by side, not one
-        self.tracer = None  # core.featureline.Tracer, while the Trace Edge tool has its cloud
         self.detail = 60  # level of detail in the 3D views, 0 to 100
         self.heights = None  # core.heights.CloudHeights of the dense cloud, once loaded
         self.view_cloud = None  # (path, core.model3d.Model) the 3D view holds
@@ -116,7 +113,6 @@ class AppState(QObject):
     def set_project(self, project: Project, path: Path | None) -> None:
         self.project, self.path = project, path
         self.draft, self.selected, self._dsm = [], None, None
-        self.tracer = None
         self.draft_segments, self.pending_mid, self.vertex = [], None, None
         self.draft_sources = []
         self.heights, self._undo, self._redo = None, [], []
@@ -186,7 +182,6 @@ class AppState(QObject):
         if tool != self.tool:
             if not (tool in LINE_TOOLS and self.tool in LINE_TOOLS):
                 self._drop_draft()
-            self.tracer = None
             self.pending_mid = None
             self.tool = tool
             if tool != TOOL_SELECT:
@@ -226,48 +221,6 @@ class AppState(QObject):
         else:
             self.features_changed.emit()
 
-    # Following an edge ---------------------------------------------------
-
-    @property
-    def tracing(self) -> bool:
-        return self.tool == TOOL_TRACE
-
-    def _traced(self) -> bool:
-        """Whether an edge is being followed right now."""
-        return self.tracing and self.tracer is not None and self.tracer.active
-
-    def trace_click(self, e: float, n: float, z: float | None = None) -> None:
-        if self.tracer is None:
-            self.message.emit("Trace Edge needs the Dense Point Cloud.")
-            return
-        layer = self.project.layer(self.active_layer)
-        if layer is None or layer.locked:
-            self.message.emit("Add a layer before drawing." if layer is None
-                              else f"{layer.name} is locked.")
-            return
-        if not self.tracer.click(e, n, z):
-            self.message.emit("No measured points there. Zoom in, or pick another spot.")
-        self.features_changed.emit()
-
-    def trace_move(self, e: float, n: float) -> bool:
-        """Draw as far as the cursor; True when the view needs painting again."""
-        return self._traced() and self.tracer.move(e, n)
-
-    def _keep_traced(self, lines: list | None) -> None:
-        layer = self.project.layer(self.active_layer)
-        if not lines or layer is None:
-            self.features_changed.emit()
-            return
-        layer.visible = True
-        features = [Feature(self.active_layer, KIND_LINE, vertices, segments,
-                            sources=["edge"] * len(vertices)) for vertices, segments in lines]
-
-        def add():
-            self.project.features.extend(features)
-            self.selected, self.vertex = len(self.project.features) - 1, None
-        self.edit(add)
-        self.line_finished.emit(len(self.project.features) - 1)
-
     def draft_feature(self, extra: list | None = None) -> Feature:
         kind = self.tool if self.tool in (KIND_POINT, KIND_POLYGON) else KIND_LINE
         return Feature(self.active_layer, kind, self.draft + ([extra] if extra else []),
@@ -285,9 +238,6 @@ class AppState(QObject):
         self.finish(closing=(closing,))
 
     def finish(self, closing: tuple | None = None) -> None:
-        if self._traced():  # Enter closes the starts first, then ends the lines
-            self._keep_traced(self.tracer.enter())
-            return
         if not self.drawing or not self.draft:
             return
         if len(self.draft) < MIN_VERTICES[self.tool]:
@@ -308,10 +258,6 @@ class AppState(QObject):
         self.line_finished.emit(len(self.project.features) - 1)
 
     def undo_vertex(self) -> None:
-        if self._traced():
-            self.tracer.undo()
-            self.features_changed.emit()
-            return
         if self.pending_mid is not None:
             self.pending_mid = None
         elif self.draft:
@@ -323,9 +269,6 @@ class AppState(QObject):
 
     def cancel(self) -> None:
         """Drop the line being drawn; with none, clear the selection."""
-        if self._traced():  # what has been set is kept
-            self._keep_traced(self.tracer.finish())
-            return
         if self.draft or self.pending_mid is not None:
             self._drop_draft()
         else:
@@ -366,9 +309,6 @@ class AppState(QObject):
             self.touch(self.features_changed)
 
     def undo(self) -> None:
-        if self._traced():
-            self.undo_vertex()
-            return
         if self.draft or self.pending_mid is not None:
             self.undo_vertex()
         else:
