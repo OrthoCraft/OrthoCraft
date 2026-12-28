@@ -64,3 +64,13 @@ def test_a_narrow_ditch_keeps_its_depth():
     grid = ground.grid()
     assert np.nanmin(grid) < 9.4  # a wide average alone gives about 9.6
     assert abs(np.nanmax(grid) - 10) < 0.01
+
+
+def test_only_a_wall_is_crossed_where_no_ground_was_seen():
+    from photogrammetry.core import breaklines
+
+    top = np.array([(0, 0, 5.0), (0, 40, 5.0)])
+    bottom = np.array([(-1, 0, 0.0), (-1, 40, 0.0)])
+    at = np.array([(-0.6, 20), (2, 20), (-3, 20), (0.2, 20)], float)
+    assert breaklines.between(at, [top, bottom]).tolist() == [True, False, False, True]
+    assert breaklines.between(at, [top]).tolist() == [False, False, False, True]

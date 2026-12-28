@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
 
-METHOD = 2  # raise when the same inputs would give other lines
+METHOD = 3  # raise when the same inputs would give other lines
 LEAST = 5  # vertices: shorter lines are left out
 
 

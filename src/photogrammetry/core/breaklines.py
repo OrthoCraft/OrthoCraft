@@ -99,6 +99,26 @@ def held_apart(lines: list, height, foot: float) -> list:
     return out
 
 
+def between(points: np.ndarray, runs: list, foot: float = 1.0) -> np.ndarray:
+    """Which of the (n, 2) plan points are on a breakline, or have two on opposite sides
+    close enough to be the top and bottom of one wall."""
+    out = np.zeros(len(points), bool)
+    if not len(points) or not runs:
+        return out
+    apart, towards = [], []
+    for run in runs:
+        d, at, _ = _nearest(points, run)
+        apart.append(d)
+        towards.append((at[:, :2] - points) / np.maximum(d, 1e-9)[:, None])
+    apart, towards = np.array(apart), np.array(towards)
+    out |= (apart <= 0.5 * foot).any(axis=0)
+    near = apart <= WALL * foot
+    for i in range(len(runs)):
+        for j in range(i + 1, len(runs)):
+            out |= near[i] & near[j] & ((towards[i] * towards[j]).sum(1) < -0.7)
+    return out
+
+
 def _clearance(vertices: np.ndarray, owner: np.ndarray, lines: list, foot: float):
     """How far round each vertex the cloud is ignored: 0 unless it is part of a wall."""
     reach = np.zeros(len(vertices))

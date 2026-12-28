@@ -376,12 +376,11 @@ class Ground:
             column = ((middle[:, 0] - origin[0] - self.west) / self.cell).astype(np.int64)
             row = ((self.north + origin[1] - middle[:, 1]) / self.cell).astype(np.int64)
             keep = seen[row.clip(0, self.shape[0] - 1), column.clip(0, self.shape[1] - 1)]
-            if lines:  # never a gap at a breakline, though the cloud may have a hole there
+            if lines:  # a wall is crossed whatever the cloud saw of its face
                 runs = [run for _, run in lines if len(run) > 1]
-                for run in runs:
-                    at = points[faces[~keep]][:, :, :2].mean(axis=1)
-                    near = breaklines._nearest(at, run)[0] <= 3 * 0.3048 / UNITS[self.unit]
-                    keep[np.flatnonzero(~keep)[near]] = True
+                lost = np.flatnonzero(~keep)
+                keep[lost] = breaklines.between(points[faces[lost]][:, :, :2].mean(axis=1), runs,
+                                                0.3048 / UNITS[self.unit])
             faces = faces[keep]
         return contours.of_tin(points, faces, interval, base)
 
