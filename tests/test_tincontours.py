@@ -1,6 +1,6 @@
 import numpy as np
 
-from photogrammetry.core import contours
+from photogrammetry.core import classedit, classes, contours
 
 
 def _slope(n=11):
@@ -54,3 +54,13 @@ def test_contours_run_straight_between_the_lines_of_a_wall():
     for xy in across:
         inner = xy[(xy[:, 1] > 3) & (xy[:, 1] < 37)]
         assert (np.abs(inner[:, 0]) <= 0.55).all() and np.ptp(xy[:, 1]) > 38
+
+
+def test_a_narrow_ditch_keeps_its_depth():
+    x, y = np.meshgrid(np.arange(0, 20, 0.1), np.arange(0, 20, 0.1))
+    z = 10 - np.clip(1 - np.abs(x - 10) / 0.8, 0, None)  # 1 m deep, 1.6 m across
+    xyz = np.column_stack([x.ravel(), y.ravel(), z.ravel()]).astype(np.float32)
+    ground = classedit.Ground(xyz, np.full(len(xyz), classes.GROUND, np.uint8), "m")
+    grid = ground.grid()
+    assert np.nanmin(grid) < 9.4  # a wide average alone gives about 9.6
+    assert abs(np.nanmax(grid) - 10) < 0.01

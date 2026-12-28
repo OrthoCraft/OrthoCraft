@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
 
+METHOD = 2  # raise when the same inputs would give other lines
 LEAST = 5  # vertices: shorter lines are left out
 
 
@@ -75,7 +76,7 @@ def of_tin(points: np.ndarray, faces: np.ndarray, interval: float, base: float =
 
 def signature(cloud: Path, interval: float, spacing: float, breaklines: list) -> str:
     """Changes when the lines would: other classes, interval, spacing or breaklines."""
-    made = hashlib.sha1(f"{cloud.stat().st_mtime_ns} {interval:g} {spacing:g}".encode())
+    made = hashlib.sha1(f"{METHOD} {cloud.stat().st_mtime_ns} {interval:g} {spacing:g}".encode())
     for name, run in breaklines:
         made.update(name.encode())
         made.update(np.round(run, 4).tobytes())

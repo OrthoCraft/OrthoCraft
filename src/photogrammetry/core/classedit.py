@@ -23,6 +23,7 @@ from .project import UNITS
 
 CELL = 0.3  # metres: the ground grid under the contours
 SMOOTH = 2.0  # cells: how far heights are evened out before contouring
+KEPT = 0.03  # metres: the most that may move the ground, so ditches keep their depth
 CHUNK = 4_000_000
 PIECE = 200.0  # square metres: a separate patch of surface smaller than this is left out
 EDGE = 3.0  # metres: notches in the surface's outline narrower than twice this are closed
@@ -242,7 +243,12 @@ class Ground:
                                         iterations=steps, border_value=1)
         nearest = ndimage.distance_transform_edt(~have, return_distances=False,
                                                  return_indices=True)
-        smooth = ndimage.gaussian_filter(z[tuple(nearest)], SMOOTH)
+        filled = z[tuple(nearest)]
+        # Evened out widely where the ground is even, but never pulled far from what was
+        # measured: a wide average fills in a narrow ditch and takes its contours away.
+        close = ndimage.gaussian_filter(filled, 1.0)
+        limit = KEPT / UNITS[self.unit]
+        smooth = close + np.clip(ndimage.gaussian_filter(filled, SMOOTH) - close, -limit, limit)
         return np.where(have | closed, smooth, np.nan)
 
     def _continuous(self) -> np.ndarray:
