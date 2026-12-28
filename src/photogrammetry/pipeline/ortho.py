@@ -22,12 +22,13 @@ from functools import partial
 
 import numpy as np
 from osgeo import gdal, ogr
-from PIL import Image
+from PIL import Image, ImageDraw
 from scipy import ndimage
 from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
 
 from ..core.preview import calibration_key
 from ..core import classes, adjust as ba, georef
+from ..core.area import Area, outlines
 from ..core.changes import DENSE_STALE
 from ..core.options import OrthoOptions
 from ..core.project import ROLE_CONTROL, UNITS, Products, Project, Results
@@ -213,18 +214,20 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
         progress(0.85, "Saving the orthomosaic")
         corner = origin[:2] + np.array([west, north]) / unit
         wkt = georef.wkt(project.crs)
+        drawn = outlines(project)  # an outline on the AREA layer trims the map to itself
         if coarse > 1:
             made = out / f"preview_{calibration_key(results)}.tif"
             for old in out.glob("preview_*"):
                 _discard(old)
-            _save_mosaic(made, mosaic, total > 0, corner, pixel / unit, wkt, lambda f: None)
+            _save_mosaic(made, mosaic, total > 0, corner, pixel / unit, wkt, lambda f: None,
+                         inside=drawn)
             products = Products(**vars(project.products))
             products.preview = str(made)
             return products, results
         ortho, unfinished = out / "orthomosaic.tif", out / "orthomosaic.new.tif"
         _save_mosaic(unfinished, mosaic, total > 0, corner, pixel / unit, wkt,
                      lambda f: progress(0.85 + 0.12 * f, "Saving the orthomosaic"),
-                     () if options.fill_hidden else filled)
+                     () if options.fill_hidden else filled, drawn)
         _replace(unfinished, ortho)
         mosaic_edit.forget(out)
         _save_filled(out / mosaic_edit.FILLED, filled, corner, pixel / unit, project.crs.epsg,
@@ -243,13 +246,22 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
     node_corner = corner + np.array([-cell / 2, cell / 2])  # nodes are cell centres
     dsm = out / ("dsm.tif" if dense else "sparse_dsm.tif")
     every = slice(None, None, DSM_EVERY), slice(None, None, DSM_EVERY)
-    heights = np.where(trusted, heights / unit + origin[2], _EMPTY)
+    area = Area.of(project, origin, margin=0.0)  # the surface model is trimmed alike
+    within = True
+    if area:
+        within = area.contains(np.column_stack(
+            [np.tile(ex, len(ny)), np.repeat(ny, len(ex))])).reshape(trusted.shape)
+    heights = np.where(trusted & within, heights / unit + origin[2], _EMPTY)
     _save_grid(dsm, heights[every], node_corner, cell, wkt, _EMPTY)
     counts = out / "overlap.tif"
     _save_grid(counts, np.where(trusted, overlap, 0)[every], node_corner, cell, georef.flat(wkt), 0)
 
     def sample(east, north_):  # project coordinates in, heights in the project's unit out
         z, ok = surface.at((east - origin[0]) * unit, (north_ - origin[1]) * unit)
+        if area:
+            at = np.stack(np.meshgrid((east - origin[0]) * unit, (north_ - origin[1]) * unit),
+                          axis=-1)
+            ok = ok & area.contains(at.reshape(-1, 2)).reshape(ok.shape)
         return z / unit + origin[2], ok
 
     low = origin[:2] + surface.low / unit
@@ -656,8 +668,10 @@ def _save_filled(path: Path, filled, corner, cell: float, epsg: int | None, show
 
 
 def _save_mosaic(path: Path, mosaic, covered, corner, cell: float, wkt: str, progress,
-                 clear=()) -> None:
-    """clear: places left transparent, as _fill_hidden gives them."""
+                 clear=(), inside=()) -> None:
+    """clear: places left transparent, as _fill_hidden gives them. inside: outlines, (n, 2)
+    in project coordinates; when there are any, only what is within them is drawn."""
+    shapes = [(p - corner) * (1, -1) / cell for p in inside]
     height, width = mosaic.shape[:2]
     gdal.SetConfigOption("GDAL_NUM_THREADS", "ALL_CPUS")
     ds = gdal.GetDriverByName("GTiff").Create(
@@ -675,6 +689,11 @@ def _save_mosaic(path: Path, mosaic, covered, corner, cell: float, wkt: str, pro
             a, b = max(first, top), min(first + len(fill), top + len(alpha))
             if a < b:
                 alpha[a - top:b - top, left:left + fill.shape[1]][fill[a - first:b - first]] = 0
+        if shapes:
+            within = Image.new("1", (alpha.shape[1], len(alpha)))
+            for shape in shapes:
+                ImageDraw.Draw(within).polygon([tuple(xy) for xy in shape - (0, top)], fill=1)
+            alpha = alpha * np.asarray(within, np.uint8)
         for band in range(3):
             ds.GetRasterBand(band + 1).WriteArray(
                 np.where(alpha, mosaic[top:top + len(alpha), :, band], 0).astype(np.uint8), 0, top)

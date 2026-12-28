@@ -15,6 +15,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
 CUBE = 0.21  # metres
+CHUNK = 2_000_000  # points read at a time
 # level: (how empty counts as loose, as a share of the usual surroundings;
 #         the smallest cluster kept, in square metres of surface)
 LEVELS = {"light": (0.04, 4.0), "medium": (0.08, 10.0), "strong": (0.14, 40.0)}
@@ -22,13 +23,21 @@ LEVELS = {"light": (0.04, 4.0), "medium": (0.08, 10.0), "strong": (0.14, 40.0)}
 
 def keep_mask(xyz: np.ndarray, level: str, spacing: float = 0.0) -> np.ndarray:
     """Which points to keep. xyz and spacing (between points) are in metres."""
-    share, least = LEVELS[level]
     cube = max(CUBE, 3 * spacing)
-    cells = np.floor((xyz - xyz.min(axis=0)) / cube).astype(np.int64) + 2
-    key = (cells[:, 0] << 42) | (cells[:, 1] << 21) | cells[:, 2]
-    del cells
-    keys, back, count = np.unique(key, return_inverse=True, return_counts=True)
-    del key
+    keys, back, count = np.unique(_keys(xyz - xyz.min(axis=0), cube), return_inverse=True,
+                                  return_counts=True)
+    return _solid(keys, count, level, cube)[back]
+
+
+def _keys(xyz: np.ndarray, cube: float) -> np.ndarray:
+    """The cube of each point, as one number. xyz starts at zero."""
+    cells = np.floor(xyz / cube).astype(np.int64) + 2
+    return (cells[:, 0] << 42) | (cells[:, 1] << 21) | cells[:, 2]
+
+
+def _solid(keys: np.ndarray, count: np.ndarray, level: str, cube: float) -> np.ndarray:
+    """Which occupied cubes to keep. keys is sorted; count is the points in each."""
+    share, least = LEVELS[level]
     # Which cubes touch, and how many points surround each.
     first, second = [], []
     near = count.copy()
@@ -51,7 +60,7 @@ def keep_mask(xyz: np.ndarray, level: str, spacing: float = 0.0) -> np.ndarray:
                        shape=(len(keys), len(keys)))
     _, cluster = connected_components(graph, directed=False)
     cubes = np.bincount(cluster, weights=solid)
-    return (solid & (cubes[cluster] >= least / cube ** 2))[back]
+    return solid & (cubes[cluster] >= least / cube ** 2)
 
 
 def raw_path(cloud: str | Path) -> Path:
@@ -68,24 +77,57 @@ def removed_path(cloud: str | Path) -> Path:
 def clean_las(source: str | Path, target: str | Path, level: str, metres: float,
               spacing: float = 0.0, progress=lambda f, message: None) -> tuple[int, int]:
     """Write source without its noise to target. metres: size of the file's unit.
-    Returns (points kept, points removed)."""
+    Returns (points kept, points removed).
+
+    The cloud is read a piece at a time, twice: only the count of points in each cube is
+    held, so memory does not grow with the number of points."""
     import laspy
 
-    progress(0.05, "Reading the point cloud")
-    las = laspy.read(source)
-    xyz = np.column_stack([las.x, las.y, las.z])
-    xyz = ((xyz - xyz.min(axis=0)) * metres).astype(np.float32)
-    progress(0.3, "Finding the noise")
-    keep = keep_mask(xyz, level, spacing) if level in LEVELS else np.ones(len(xyz), bool)
-    del xyz
-    progress(0.8, "Saving the point cloud")
-    total = len(keep)
-    las.points = las.points[keep]
+    cube = max(CUBE, 3 * spacing)
     target = Path(target)
     part = target.with_name(target.stem + ".part.las")  # never leave a half-written cloud
-    las.write(part)
+    with laspy.open(source) as reader:
+        total, low = reader.header.point_count, np.array(reader.header.mins)
+
+    def keys_of(points) -> np.ndarray:
+        xyz = np.column_stack([points.x, points.y, points.z])
+        return _keys(((xyz - low) * metres).astype(np.float32), cube)
+
+    keys, count = np.empty(0, np.int64), np.empty(0, np.int64)
+    if level in LEVELS and total:
+        pieces: list = []
+        done = held = 0
+        with laspy.open(source) as reader:
+            for points in reader.chunk_iterator(CHUNK):
+                pieces.append(np.unique(keys_of(points), return_counts=True))
+                held += len(pieces[-1][0])
+                done += len(points)
+                progress(0.4 * done / total, "Finding the noise")
+                if held > max(4 * CHUNK, 2 * len(keys)) or done >= total:
+                    keys, count = _added([(keys, count), *pieces])
+                    pieces, held = [], 0
+        progress(0.45, "Finding the noise")
+        solid = _solid(keys, count, level, cube)
+
+    kept = done = 0
+    with laspy.open(source) as reader, laspy.open(part, mode="w", header=reader.header) as writer:
+        for points in reader.chunk_iterator(CHUNK):
+            done += len(points)
+            if level in LEVELS:
+                points = points[solid[np.searchsorted(keys, keys_of(points))]]
+            writer.write_points(points)
+            kept += len(points)
+            progress(0.6 + 0.4 * done / total, "Saving the point cloud")
     part.replace(target)
-    return int(keep.sum()), total - int(keep.sum())
+    return kept, total - kept
+
+
+def _added(pieces: list) -> tuple[np.ndarray, np.ndarray]:
+    """One (keys, counts) out of several."""
+    keys = np.concatenate([k for k, _ in pieces])
+    count = np.concatenate([c for _, c in pieces])
+    keys, back = np.unique(keys, return_inverse=True)
+    return keys, np.bincount(back, weights=count, minlength=len(keys)).astype(np.int64)
 
 
 def refilter(cloud: str | Path, level: str, metres: float, spacing: float = 0.0,

@@ -34,6 +34,7 @@ GPU_JOIN = True  # join OpenMVS's depth maps with our own GPU code: see fusion.p
 REPEATED = 1.2  # blocks sharing this many times the photos get each depth map measured once
 SOURCES = 5  # neighbouring photos each depth map is matched against
 _POINT = np.dtype([("xyz", "<f4", 3), ("normal", "<f4", 3), ("rgb", "u1", 3)])
+SHARE_POINTS = 40_000_000  # points whose cubes are settled together in memory
 
 
 def run(project: Project, folder: Path, progress, longest: int = 0,
@@ -511,17 +512,47 @@ def _write_model(sparse: Path, folder: Path, cameras: list, root: Path, size: di
                     f"{shade[0]} {shade[1]} {shade[2]} 0.5 {' '.join(tracks[k])}\n")
 
 
-def _one_per_cell(points: np.ndarray, size: float) -> np.ndarray:
-    """Which points to keep so that there is one in each cube of the given size."""
-    keys, rows = [], []
-    for at in range(0, len(points), 2_000_000):
+def _one_per_cell(points: np.ndarray, size: float, work: Path | None = None) -> np.ndarray:
+    """Which points to keep so that there is one in each cube of the given size: the first.
+
+    A large cloud is sorted into shares on disk (in work) by cube, and each share is settled
+    on its own, so memory does not grow with the number of points."""
+    shares = 1 if work is None else -(-len(points) // SHARE_POINTS) or 1
+    pair = np.dtype([("key", np.int64), ("row", np.int64)])
+
+    def found(at: int) -> np.ndarray:
         cell = np.floor(points["xyz"][at:at + 2_000_000] / size).astype(np.int64) + (1 << 20)
         key = (cell[:, 0] << 42) | (cell[:, 1] << 21) | cell[:, 2]
         key, first = np.unique(key, return_index=True)
-        keys.append(key)
-        rows.append(first + at)
-    _, first = np.unique(np.concatenate(keys), return_index=True)
-    return np.sort(np.concatenate(rows)[first])
+        out = np.empty(len(key), pair)
+        out["key"], out["row"] = key, first + at
+        return out
+
+    def settled(pairs: np.ndarray) -> np.ndarray:
+        _, first = np.unique(pairs["key"], return_index=True)  # rows come in order
+        return pairs["row"][first]
+
+    starts = range(0, len(points), 2_000_000)
+    if shares == 1:
+        return np.sort(settled(np.concatenate([found(at) for at in starts])))
+    files = [work / f"cells{i}.bin" for i in range(shares)]
+    handles = [open(f, "wb") for f in files]
+    try:
+        for at in starts:
+            pairs = found(at)
+            # Mix the key first: its low bits are the height alone.
+            share = ((pairs["key"].astype(np.uint64) * np.uint64(0x9E3779B97F4A7C15))
+                     >> np.uint64(32)) % np.uint64(shares)
+            for i, handle in enumerate(handles):
+                pairs[share == i].tofile(handle)
+    finally:
+        for handle in handles:
+            handle.close()
+    keep = np.zeros(len(points), bool)
+    for file in files:
+        keep[settled(np.fromfile(file, pair))] = True
+        file.unlink()
+    return np.flatnonzero(keep)
 
 
 def _to_las(ply, cloud: Path, origin: np.ndarray, unit: float, apart: float = 0.0,
@@ -576,7 +607,7 @@ def _read_ply(ply: Path, apart: float, area: Area | None, ramp: Area | None, det
     if not count:
         return None, None
     points = np.memmap(ply, _POINT, "r", start, shape=(count,))
-    keep = _one_per_cell(points, apart) if apart else None
+    keep = _one_per_cell(points, apart, ply.parent) if apart else None
     if area or ramp:
         rows = np.arange(count) if keep is None else keep
         luck = np.random.default_rng(int(detail))
