@@ -28,6 +28,7 @@ MARGIN = 5.0  # metres of surroundings whose photos a block also gets
 SMALLEST = 20.0  # metres: a block is not cut narrower than this
 FINE_SMALLEST = 8.0  # the same for full size patches
 NEIGHBOURS = 5  # photos each depth map is matched against
+DEPTH_THREADS = 4  # while depth maps are checked against each other
 
 # OpenMVS sends no progress through a pipe, only to the log file in its working folder.
 # Shares of one block, measured on a 124 photo site. Joining the depth maps is the longest
@@ -103,7 +104,10 @@ def _densify(programs: Path, stereo: Path, options, longest: int, progress, star
           "--resolution-level", 0, "--max-resolution", longest,
           "--number-views", sources, "--number-views-fuse", options.min_matches,
           "--geometric-iters", geometric, "--fusion-mode", int(depth_only),
-          "--estimate-roi", 0, "--estimate-normals", 0, "--estimate-colors", 1, *only],
+          "--estimate-roi", 0, "--estimate-normals", 0, "--estimate-colors", 1,
+          # Each thread of the depth check holds its own photos and maps: 16 filled 31 GB
+          # of RAM, 4 peak at 20 GB and take about as long.
+          *(["--max-threads", DEPTH_THREADS] if geometric else []), *only],
          stereo, progress, start, end, title, passes)
 
 
