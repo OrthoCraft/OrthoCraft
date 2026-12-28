@@ -17,6 +17,7 @@ MOST = 0.6  # metres: a corner never moves further than this
 GROW = 0.15  # metres the drawing surface reaches past the cloud's edge, to carry the gutter
 NICK = 1.5  # metres: a shorter side that only cuts a corner off is left out
 RIM = 0.5  # metres in from the eave: the cloud is unsure here, so the roof's face carries on
+PITCH = 1.5  # rise over run: steeper than this is a step, not the slope of a roof
 
 
 def roofs(grid, cell):
@@ -171,18 +172,21 @@ def _inside(corners, shape):
     return source.ReadAsArray().astype(bool)
 
 
-def _face(z, known):
+def _face(z, known, cell):
     """The roof's height and slope at its known cells, none of it taken from beyond them."""
     smooth = ndimage.median_filter(z, 5)
+    # A step to another roof or to the ground is no slope: carried outwards it dives.
+    dr, dc = np.gradient(smooth)
+    known = known & (np.hypot(dr, dc) <= PITCH * cell)
     weight = ndimage.gaussian_filter(known.astype(np.float32), 3)
     slopes = [ndimage.gaussian_filter(np.where(known, d, 0).astype(np.float32), 3)
               / np.maximum(weight, 1e-6) for d in np.gradient(smooth)]
     return smooth, slopes
 
 
-def _carried(z, known, where):
+def _carried(z, known, where, cell):
     """Heights for the cells picked by where, on the face of the nearest known cell."""
-    smooth, (dr, dc) = _face(z, known)
+    smooth, (dr, dc) = _face(z, known, cell)
     _, (r, c) = ndimage.distance_transform_edt(~known, return_indices=True)
     rows, cols = np.nonzero(where)
     rr, cc = r[rows, cols], c[rows, cols]
@@ -218,7 +222,7 @@ def straighten(grid, cell):
         core = ndimage.binary_erosion(mine, iterations=4)
         add &= z < np.median(z[mine]) + 1.0  # never cut down what stands higher
         if add.any() and core.any():
-            z[add] = _carried(grid[box], core, add)
+            z[add] = _carried(grid[box], core, add, cell)
         if take.any():
             outside = ~ndimage.binary_dilation(mine | wanted, iterations=2)
             if outside.any():
@@ -231,13 +235,13 @@ def straighten(grid, cell):
         inner = wanted & (depth > RIM) & (depth < 2 * RIM)
         rim = wanted & (depth <= RIM) & near
         if inner.any() and rim.any():
-            z[rim] = _carried(grid[box], inner, rim)
+            z[rim] = _carried(grid[box], inner, rim, cell)
             changed[box] |= rim
         gutter = _inside(_widen(corners, GROW / cell), mine.shape) & ~wanted
         gutter &= z < np.median(z[mine]) + 1.0
         known = inner if inner.any() else core
         if gutter.any() and known.any():
-            past.append((box, gutter, _carried(grid[box], known, gutter)))
+            past.append((box, gutter, _carried(grid[box], known, gutter, cell)))
     drawn = out.copy()
     for box, gutter, heights in past:
         drawn[box][gutter] = np.maximum(drawn[box][gutter], heights)

@@ -16,6 +16,8 @@ from . import roofedges
 CELL = 0.04  # metres
 MOST = 80_000_000  # cells; larger sites get larger cells
 TOP = 0.08  # metres below a cell's highest point that still count as its surface
+ROOFED = 0.2  # metres: a cell with points this much higher close on two opposite sides
+BELOW = 0.4  # is under them, if it lies this far below (metres)
 MEDIAN = {"off": 1, "sharp": 3, "medium": 5, "smooth": 7}  # cells
 
 
@@ -73,6 +75,7 @@ def build(path: Path, origin: np.ndarray, unit: float, extra: np.ndarray, reach:
     grid = (top - total).reshape(rows, columns)
     del top, total, number
 
+    _cover(grid, have, cell)  # first: a sparse roof over seen ground looks like spikes
     if noise_filter:
         _drop_spikes(grid, have, cell)
     _fill(grid, have, cell)
@@ -90,6 +93,35 @@ def build(path: Path, origin: np.ndarray, unit: float, extra: np.ndarray, reach:
 def _nearest(grid: np.ndarray, have: np.ndarray) -> np.ndarray:
     where = ndimage.distance_transform_edt(~have, return_distances=False, return_indices=True)
     return grid[tuple(where)]
+
+
+def _cover(grid: np.ndarray, have: np.ndarray, cell: float) -> None:
+    """A thinned roof has cells with no point of its own, and cells that only hold the ground
+    seen under its eave. Both take the roof's height, in place. A cell beside an edge has the
+    roof on one side only, and stays as it is."""
+    high = np.where(have, grid, -np.inf).astype(np.float32)
+    reach = max(int(round(ROOFED / cell)), 1)
+    rows, columns = high.shape
+    around = np.full(high.shape, -np.inf, np.float32)
+
+    def beside(down: int, across: int) -> np.ndarray:
+        """The highest point within reach going one way."""
+        out = np.full(high.shape, -np.inf, np.float32)
+        for k in range(1, reach + 1):
+            r, c = k * down, k * across
+            into = out[max(-r, 0):rows - max(r, 0), max(-c, 0):columns - max(c, 0)]
+            np.maximum(into, high[max(r, 0):rows + min(r, 0), max(c, 0):columns + min(c, 0)],
+                       out=into)
+        return out
+
+    for down, across in ((0, 1), (1, 0), (1, 1), (1, -1)):
+        both = beside(down, across)
+        np.minimum(both, beside(-down, -across), out=both)
+        np.maximum(around, both, out=around)
+    empty = ~have & np.isfinite(around)
+    under = have & (around > high + BELOW)
+    grid[empty | under] = around[empty | under]
+    have |= empty
 
 
 def _fill(grid: np.ndarray, have: np.ndarray, cell: float) -> None:
