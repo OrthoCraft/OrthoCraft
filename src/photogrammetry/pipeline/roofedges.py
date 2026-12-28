@@ -14,6 +14,8 @@ LEAST = 12.0  # square metres
 FLAT = 0.75  # share of a roof's cells that lie on an even face
 OFF = 0.4  # metres: how ragged an edge may be and still be one straight side
 MOST = 0.6  # metres: a corner never moves further than this
+GROW = 0.15  # metres the drawing surface reaches past the cloud's edge, to carry the gutter
+NICK = 1.5  # metres: a shorter side that only cuts a corner off is left out
 RIM = 0.5  # metres in from the eave: the cloud is unsure here, so the roof's face carries on
 
 
@@ -81,6 +83,50 @@ def _simplify(ring, off):
     return sorted(keep)
 
 
+def _meet(p, u, q, v):
+    """Where the line through p along u crosses the one through q along v, or None."""
+    det = u[0] * -v[1] + v[0] * u[1]
+    if abs(det) <= 0.25 * np.hypot(*u) * np.hypot(*v):
+        return None
+    return p + u * (((q - p)[0] * -v[1] + v[0] * (q - p)[1]) / det)
+
+
+def _sharpen(corners, short, most):
+    """Corners without the short sides that only cut a corner off: its neighbours run on."""
+    corners = list(corners)
+    while len(corners) > 4:
+        n = len(corners)
+        for i in sorted(range(n), key=lambda i: np.hypot(*(corners[(i + 1) % n] - corners[i]))):
+            a, b, c, d = (corners[(i + k) % n] for k in (-1, 0, 1, 2))
+            if np.hypot(*(c - b)) >= short:
+                return np.array(corners)
+            new = _meet(a, b - a, d, c - d)
+            if new is not None and max(np.hypot(*(new - b)), np.hypot(*(new - c))) <= most:
+                corners[i] = new
+                del corners[(i + 1) % n]
+                break
+        else:
+            break
+    return np.array(corners)
+
+
+def _widen(corners, by):
+    """The polygon with every side moved out this far, its corners staying sharp."""
+    x, y = corners.T
+    turn = np.sign((x * np.roll(y, -1) - np.roll(x, -1) * y).sum())
+    along = np.roll(corners, -1, 0) - corners
+    along /= np.maximum(np.hypot(*along.T), 1e-9)[:, None]
+    out = turn * np.column_stack([along[:, 1], -along[:, 0]])
+    moved = corners + out * by
+    wide = []
+    for i, corner in enumerate(corners):
+        new = _meet(moved[i - 1], along[i - 1], moved[i], along[i])
+        if new is None or np.hypot(*(new - corner)) > 3 * by:
+            new = corner + (out[i - 1] + out[i]) / 2 * by
+        wide.append(new)
+    return np.array(wide)
+
+
 def straight(ring, off, most):
     """The ring as straight sides fitted through its ragged points."""
     at = _simplify(ring, off)
@@ -144,10 +190,12 @@ def _carried(z, known, where):
 
 
 def straighten(grid, cell):
-    """The grid with the edges of its roofs made straight; also which cells changed."""
+    """The grid with the edges of its roofs made straight; which cells changed; and the grid to
+    lay photos on, whose roofs also reach over the gutter. Heights are measured from the first."""
     out = grid.copy()
     labels = roofs(grid, cell)
     changed = np.zeros(grid.shape, bool)
+    past = []  # (where, mask, heights) of each gutter
     band = int(round(MOST / cell))
     boxes = ndimage.find_objects(labels)
     present = [i for i, box in enumerate(boxes, 1) if box is not None]
@@ -160,6 +208,7 @@ def straighten(grid, cell):
         if not mine.any():
             continue
         corners = straight(_ring(mine), OFF / cell, MOST / cell)
+        corners = _sharpen(corners, NICK / cell, NICK / cell)
         wanted = _inside(corners, mine.shape)
         near = ndimage.binary_dilation(mine, iterations=band) & ~ndimage.binary_erosion(
             mine, iterations=band)
@@ -184,4 +233,12 @@ def straighten(grid, cell):
         if inner.any() and rim.any():
             z[rim] = _carried(grid[box], inner, rim)
             changed[box] |= rim
-    return out, changed
+        gutter = _inside(_widen(corners, GROW / cell), mine.shape) & ~wanted
+        gutter &= z < np.median(z[mine]) + 1.0
+        known = inner if inner.any() else core
+        if gutter.any() and known.any():
+            past.append((box, gutter, _carried(grid[box], known, gutter)))
+    drawn = out.copy()
+    for box, gutter, heights in past:
+        drawn[box][gutter] = np.maximum(drawn[box][gutter], heights)
+    return out, changed, drawn

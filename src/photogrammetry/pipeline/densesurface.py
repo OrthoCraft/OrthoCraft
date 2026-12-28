@@ -37,10 +37,11 @@ def _chunks(path: Path, origin: np.ndarray, unit: float, extra: np.ndarray):
 
 
 def build(path: Path, origin: np.ndarray, unit: float, extra: np.ndarray, reach: float,
-          noise_filter: bool = False, smoothing: str = "medium"):
+          noise_filter: bool = False, smoothing: str = "medium", gutters: bool = False):
     """Returns (grid, trusted, cell, low, high). extra points (the control) are added.
 
-    The grid runs south to north; low is the outer corner of its first cell."""
+    The grid runs south to north; low is the outer corner of its first cell.
+    gutters adds a sixth grid, to lay photos on: its roofs reach over their gutters."""
     # The extent, ignoring the few points that strayed far away.
     some = np.concatenate([points[::50, :2] for points in _chunks(path, origin, unit, extra)])
     low, high = np.percentile(some, [0.05, 99.95], axis=0)
@@ -80,9 +81,10 @@ def build(path: Path, origin: np.ndarray, unit: float, extra: np.ndarray, reach:
         grid = ndimage.median_filter(grid, size)
     if smoothing == "smooth":
         grid = ndimage.gaussian_filter(grid, 1.5)
-    grid = roofedges.straighten(grid, cell)[0]  # after smoothing, which would round them
+    grid, _, drawn = roofedges.straighten(grid, cell)  # after smoothing, which would round them
     near = ndimage.distance_transform_edt(~have) * cell <= reach
-    return grid, ndimage.binary_fill_holes(near), cell, low, low + np.array([columns, rows]) * cell
+    made = grid, ndimage.binary_fill_holes(near), cell, low, low + np.array([columns, rows]) * cell
+    return (*made, drawn) if gutters else made
 
 
 def _nearest(grid: np.ndarray, have: np.ndarray) -> np.ndarray:

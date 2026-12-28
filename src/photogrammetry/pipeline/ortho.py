@@ -112,7 +112,7 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
                                  ).reshape(trusted.shape)
     heights = ground  # as measured, for the saved surface model
     if dense:
-        ground = fill_pits(ground, STEP * pixel)
+        ground = fill_pits(surface.at(ex, ny, drawing=True)[0], STEP * pixel)
     above_ground = float(np.median(ground))
 
     progress(0.05, "Choosing which photo shows each place")
@@ -396,16 +396,20 @@ class _Surface:
     def from_cloud(cls, path: Path, origin: np.ndarray, unit: float, control: np.ndarray,
                    noise_filter: bool = False, smoothing: str = "medium") -> "_Surface":
         surface = cls.__new__(cls)
-        surface.grid, surface.trusted, surface.cell, surface.low, surface.high = densesurface.build(
-            path, origin, unit, control, REACH, noise_filter, smoothing)
+        (surface.grid, surface.trusted, surface.cell, surface.low, surface.high,
+         surface.drawn) = densesurface.build(path, origin, unit, control, REACH, noise_filter,
+                                             smoothing, gutters=True)
         return surface
 
-    def at(self, east: np.ndarray, north: np.ndarray):
+    drawn = None  # the grid photos are laid on, where it differs from the measured one
+
+    def at(self, east: np.ndarray, north: np.ndarray, drawing: bool = False):
         """Heights, and whether they can be trusted, at every (north, east)."""
+        grid = self.drawn if drawing and self.drawn is not None else self.grid
         column = (east - self.low[0]) / self.cell - 0.5
         row = (north - self.low[1]) / self.cell - 0.5
         rows, columns = np.meshgrid(row, column, indexing="ij")
-        ground = ndimage.map_coordinates(self.grid, [rows, columns], order=1, mode="nearest")
+        ground = ndimage.map_coordinates(grid, [rows, columns], order=1, mode="nearest")
         trusted = ndimage.map_coordinates(self.trusted.astype(np.uint8), [rows, columns], order=0,
                                           mode="constant")
         return ground.astype(np.float32), trusted.astype(bool)
