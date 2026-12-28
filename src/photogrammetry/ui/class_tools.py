@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pyvista as pv
 from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
                                QLabel, QLineEdit, QMessageBox, QVBoxLayout, QWidget)
 
@@ -53,8 +54,11 @@ class ClassTools(QObject):
         self.lines: list = []  # the contours made, shown when On
         self.out: set = set()  # numbers of the lines that exports skip
         self._made = ""  # contours.signature() of what they were made from
+        self.chosen: set = set()  # contour lines selected
+        self._undo_out: list = []  # (left out before, where linework's undo stood)
         self._pressed = None
-        self.choosing = False  # Edit Lines is on
+        self._band: tuple | None = None  # corners of a Shift+drag box
+        self._band_actors: list = []
         self._line_actors: list = []
         self._picked_actor = None
         self._outline_actors: list = []
@@ -102,15 +106,13 @@ class ClassTools(QObject):
         self.unit = QLabel("ft")
         box.addLayout(_row("Interval", None, self.interval, self.unit))
         box.addLayout(_row("Major Every", None, self.every, "lines"))
-        self.edit_button = chip("Edit Lines")
-        self.edit_button.setAutoExclusive(False)
-        self.edit_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.edit_button.setToolTip("Click a contour line to leave it out of exports (it turns "
-                                    "red).\nClick it again to put it back.")
-        self.edit_button.toggled.connect(self.set_choosing)
         self.all_button = button("Include All", self.include_all)
         self.all_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        box.addLayout(_row(self.edit_button, self.all_button))
+        self.all_button.setToolTip(
+            "Click a contour to select it; Shift+click or Shift+drag a box for more.\n"
+            "Delete leaves them out of exports (they turn red) and Ctrl+Z undoes it.\n"
+            "Include All puts every line back.")
+        box.addWidget(self.all_button)
         self.export_button = button("Export Contours…", self.export)
         self.export_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         box.addWidget(self.export_button)
@@ -205,6 +207,7 @@ class ClassTools(QObject):
         self.picked, self.outline, self.drawing = np.empty(0, np.int64), [], False
         self._line_actors, self._picked_actor, self._outline_actors = [], None, []
         self.lines, self.out, self._made = [], set(), ""
+        self.chosen, self._undo_out, self._band, self._band_actors = set(), [], None, []
         ready = usable and model.cls is not None
         self.contour_box.setVisible(ready)
         self.panel.setVisible(usable)
@@ -267,16 +270,8 @@ class ClassTools(QObject):
             return False
         if kind == QEvent.Type.Resize and self.panel.isVisible():
             self.place()
-        if self.choosing and not self.drawing and self.model is not None:
-            # A click without a drag picks a line; the camera still gets every event.
-            if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
-                self._pressed = (event.position().x(), event.position().y())
-            elif kind == QEvent.Type.MouseButtonRelease and self._pressed is not None \
-                    and event.button() == Qt.MouseButton.LeftButton:
-                at = (event.position().x(), event.position().y())
-                if self._apart(at, self._pressed) <= 4:
-                    self.toggle_at(at)
-                self._pressed = None
+        if not self.drawing and self.model is not None and self._choose(event):
+            return True
         if not self.drawing:
             return False
         if kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
@@ -431,7 +426,7 @@ class ClassTools(QObject):
     def set_contours(self, on: bool) -> None:
         (self.on if on else self.off).setChecked(True)
         if not on:
-            self.edit_button.setChecked(False)
+            self.chosen = set()
         self.redraw_contours()
 
     def _settings(self) -> tuple[float, int]:
@@ -471,7 +466,7 @@ class ClassTools(QObject):
         """Say whether the lines still match, and enable what needs lines."""
         if self.model is None or self.model.cls is None:
             return
-        for b in (self.edit_button, self.all_button, self.export_button):
+        for b in (self.all_button, self.export_button):
             b.setEnabled(bool(self.lines))
         if not self.lines:
             self.status.setText("None yet.")
@@ -505,6 +500,7 @@ class ClassTools(QObject):
             near = 1.0 if self.state.project.crs.unit != "m" else 0.3
             self.out = contours.left_out_again(self.lines, self.out, lines, near)
             self.lines, self._made = lines, made
+            self.chosen, self._undo_out = set(), []
             contours.save(self._store(), self.lines, self.out, self._made)
         except (OSError, ValueError) as exc:
             QMessageBox.warning(self.view, "Contours", str(exc))
@@ -523,43 +519,162 @@ class ClassTools(QObject):
         self.redraw_contours()
         self._status()
 
-    def set_choosing(self, on: bool) -> None:
-        self.choosing = on
-        if on:
-            self.set_contours(True)
+    # Selecting lines: they never move, they are only left in or out of exports.
 
-    def toggle(self, number: int) -> None:
-        self.out ^= {number}
-        self._keep_out()
+    def _choose(self, event) -> bool:
+        """Watch the view's events for picking contours; True for those used up here."""
+        kind = event.type()
+        if kind not in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress,
+                        QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove,
+                        QEvent.Type.MouseButtonRelease):
+            return False  # others arrive while the window is being torn down
+        if not (self.lines and self.on.isChecked()) or self.state.drawing or self.state.tracing:
+            return False
+        if kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress):
+            undo = event.matches(QKeySequence.StandardKey.Undo) and self._can_undo()
+            drop = event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.chosen
+            clear = event.key() == Qt.Key.Key_Escape and self.chosen
+            if not (undo or drop or clear):
+                return False
+            event.accept()
+            if kind == QEvent.Type.KeyPress:
+                if undo:
+                    self.undo_left_out()
+                elif drop:
+                    self.leave_out()
+                else:
+                    self.choose(set())
+            return True
+        if kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = (event.position().x(), event.position().y())
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                self.view.plotter.interactor.setFocus()
+                self._band = (self._pressed, self._pressed)
+                return True
+        elif kind == QEvent.Type.MouseMove and self._band is not None:
+            self._band = (self._band[0], (event.position().x(), event.position().y()))
+            self._draw_band()
+            return True
+        elif (kind == QEvent.Type.MouseButtonRelease
+              and event.button() == Qt.MouseButton.LeftButton and self._pressed is not None):
+            at, start = (event.position().x(), event.position().y()), self._pressed
+            boxed, self._band, self._pressed = self._band, None, None
+            clicked = self._apart(at, start) <= 4
+            if boxed is not None:
+                self._draw_band()
+                if clicked:
+                    found = self.nearest(at)
+                    self.choose(self.chosen ^ ({found} if found is not None else set()))
+                else:
+                    self.choose(self.chosen | self.inside(start, at))
+                return True
+            if clicked and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+                # A drawn line under the cursor wins; the camera still gets the event.
+                taken = self.view._feature_at(event.position()) is not None
+                found = None if taken else self.nearest(at)
+                self.choose({found} if found is not None else set())
+        return False
 
-    def include_all(self) -> None:
-        self.out.clear()
-        self._keep_out()
+    def _draw_band(self) -> None:
+        renderer, widget = self.view.plotter.renderer, self.view.plotter.interactor
+        for actor in self._band_actors:
+            renderer.RemoveViewProp(actor)
+        self._band_actors = []
+        if self._band is not None:
+            ratio, high = widget.devicePixelRatioF(), widget.height()
+            (x0, y0), (x1, y1) = self._band
+            corners = [(x * ratio, (high - y) * ratio)
+                       for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0))]
+            cells = [[corners[i], corners[i + 1]] for i in range(4)]
+            for color, width in (("#000000", 4), (PICKED, 2)):
+                actor = screen_lines(cells, color, width * ratio)
+                renderer.AddViewProp(actor)
+                self._band_actors.append(actor)
+        self.view.plotter.render()
 
-    def toggle_at(self, at, reach: float = 8.0) -> int | None:
-        """Leave out, or put back, the line nearest a place on the view."""
-        widget, matrix = self.view.plotter.interactor, self.matrix()
+    def _screen(self, number: int) -> tuple[np.ndarray, np.ndarray]:
+        """A line's vertices on the view, and which are in front of the camera."""
+        widget = self.view.plotter.interactor
         size = np.array([widget.width(), widget.height()], float)
+        height, xy = self.lines[number]
+        p = np.column_stack([xy, np.full(len(xy), height)]) - self.model.origin
+        clip = np.column_stack([p, np.ones(len(p))]) @ self.matrix().T
+        ahead = clip[:, 3] > 1e-9
+        screen = (clip[:, :2] / np.where(ahead, clip[:, 3], 1)[:, None] + 1) / 2 * size
+        screen[:, 1] = size[1] - screen[:, 1]
+        return screen, ahead
+
+    def nearest(self, at, reach: float = 8.0) -> int | None:
+        """The contour line nearest a place on the view."""
         best, found = reach, None
-        for number, (height, xy) in enumerate(self.lines):
-            p = np.column_stack([xy, np.full(len(xy), height)]) - self.model.origin
-            clip = np.column_stack([p, np.ones(len(p))]) @ matrix.T
-            ahead = clip[:, 3] > 1e-9
-            screen = (clip[:, :2] / np.where(ahead, clip[:, 3], 1)[:, None] + 1) / 2 * size
-            screen[:, 1] = size[1] - screen[:, 1]
-            a, b = screen[:-1], screen[1:]
+        for number in range(len(self.lines)):
+            screen, ahead = self._screen(number)
             keep = ahead[:-1] & ahead[1:]
             if not keep.any():
                 continue
-            a, b = a[keep], b[keep]
+            a, b = screen[:-1][keep], screen[1:][keep]
             along = b - a
             t = np.clip(((at - a) * along).sum(1) / np.maximum((along ** 2).sum(1), 1e-12), 0, 1)
             distance = float(np.hypot(*(a + along * t[:, None] - at).T).min())
             if distance < best:
                 best, found = distance, number
-        if found is not None:
-            self.toggle(found)
         return found
+
+    def inside(self, one, other) -> set:
+        """The contour lines with any part in a box on the view."""
+        low, high = np.minimum(one, other), np.maximum(one, other)
+        found = set()
+        for number in range(len(self.lines)):
+            screen, ahead = self._screen(number)
+            # Points along each piece too, so a long piece crossing a corner counts.
+            steps = np.linspace(0, 1, 5)[:, None, None]
+            along = (screen[:-1] + steps * (screen[1:] - screen[:-1]))[:, ahead[:-1] & ahead[1:]]
+            if ((along >= low) & (along <= high)).all(axis=-1).any():
+                found.add(number)
+        return found
+
+    def choose(self, numbers: set) -> None:
+        if numbers == self.chosen:
+            return
+        self.chosen = set(numbers)
+        if numbers:
+            self.state.message.emit(f"{len(numbers):,} contour line{'s' if len(numbers) > 1 else ''}"
+                                    " selected. Delete leaves them out of exports.")
+        self.redraw_contours()
+
+    def _stood(self):
+        return self.state._undo[-1] if self.state._undo else None
+
+    def _can_undo(self) -> bool:
+        """Whether the last change was to what is left out, not to the linework."""
+        return bool(self._undo_out) and self._undo_out[-1][1] is self._stood()
+
+    def leave_out(self) -> None:
+        """Leave the selected lines out; if they all are already, put them back."""
+        if not self.chosen:
+            return
+        self._undo_out.append((set(self.out), self._stood()))
+        self.out = self.out - self.chosen if self.chosen <= self.out else self.out | self.chosen
+        self.chosen = set()
+        self._keep_out()
+
+    def undo_left_out(self) -> None:
+        if self._undo_out:
+            self.out = self._undo_out.pop()[0]
+            self._keep_out()
+
+    def _keep_out(self) -> None:
+        try:
+            contours.save(self._store(), self.lines, self.out, self._made)
+        except OSError as exc:
+            QMessageBox.warning(self.view, "Contours", str(exc))
+        self.redraw_contours()
+        self._status()
+
+    def include_all(self) -> None:
+        self._undo_out.append((set(self.out), self._stood()))
+        self.out, self.chosen = set(), set()
+        self._keep_out()
 
     def redraw_contours(self) -> None:
         if self.model is None or self.model.cls is None:
@@ -575,9 +690,10 @@ class ClassTools(QObject):
                 QMessageBox.warning(self.view, "Contours", str(exc))
                 return
             lift = 0.1 / (1.0 if self.unit.text() == "m" else 0.3048)
-            kinds = [(MINOR, 1.2, []), (MAJOR, 2.6, []), (LEFT_OUT, 1.6, [])]
+            kinds = [(MINOR, 1.2, []), (MAJOR, 2.6, []), (LEFT_OUT, 1.6, []), (PICKED, 4.0, [])]
             for number, (height, xy) in enumerate(self.lines):
-                kind = 2 if number in self.out else int(outputs._major(height, 0.0, interval, every))
+                kind = (3 if number in self.chosen else 2 if number in self.out
+                        else int(outputs._major(height, 0.0, interval, every)))
                 kinds[kind][2].append((height, xy))
             for color, width, some in kinds:
                 if not some:

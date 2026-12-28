@@ -49,7 +49,14 @@ def _load(path: str, progress) -> model3d.Model:
     if _loaded_model[0] != stamp:
         _loaded_model[:] = None, None  # let the old one go before reading the new
         _loaded_model[:] = stamp, model3d.load(path, progress)
-    return _loaded_model[1]
+    model = _loaded_model[1]
+    if model.tiles is not None and model.widths is None:
+        model.widths = pointlod.widths(np.asarray(model.data.points), model.tiles,
+                                       lambda done: progress(done, "Sizing points"))
+    return model
+
+
+BACKGROUND = ("#171a1d", "#3d444c")  # bottom and top: soft and dark, so colours stand out
 
 
 def _budget(detail: int, moving: bool) -> tuple[float, float]:
@@ -71,7 +78,8 @@ class View3D(QWidget):
         self._actors: list = []  # per tile, one actor for each level; or the mesh
         self._shown = None  # levels drawn of each tile
         self._drawn = None  # the file the camera was last set up on
-        self._spacing = self._sizes = None  # of each tile: point spacing and drawn size
+        self._spacing = None  # between each tile's points
+        self._shaders: list = []  # one for each tile, holding its point width
         self._drawn = 0
         self._view_stamp = None
         self._sample = None
@@ -85,6 +93,7 @@ class View3D(QWidget):
         self._hover: QPointF | None = None
         self._snap: tuple | None = None
         self._snap_actors: list = []
+        self._grab: dict | None = None  # the vertex being dragged
         self._info_at: np.ndarray | None = None  # the clicked point, in world coordinates
         self._info_actors: list = []
         self.card: PointCard | None = None  # made when a point is first clicked
@@ -124,20 +133,23 @@ class View3D(QWidget):
         bar.addWidget(self.detail)
         self.edl = chip("EDL")
         self.edl.setAutoExclusive(False)
-        self.edl.setChecked(True)
+        self.edl.setChecked(False)  # it rings every pinhole in black
         self.edl.setToolTip("Eye-Dome Lighting: shades edges and steps so shapes stand out.")
         self.edl.toggled.connect(lambda _: self._shade())
         bar.addWidget(self.edl)
         self.smooth = chip("Smooth Color")
         self.smooth.setAutoExclusive(False)
-        self.smooth.setChecked(True)
+        self.smooth.setChecked(False)
         self.smooth.setToolTip("Evens out speckle so manholes, valve boxes and paint stand out.\n"
                                "Off: each point's own colour.")
         self.smooth.toggled.connect(lambda _: self._recolor())
         bar.addWidget(self.smooth)
         bar.addWidget(QLabel("Point Size"))
-        self.size = QSpinBox(minimum=1, maximum=10, value=3)
-        self.size.setToolTip("Smallest size. Points grow as you zoom in, to close the gaps.")
+        self.size = QSlider(Qt.Orientation.Horizontal)
+        self.size.setRange(40, 250)
+        self.size.setValue(100)
+        self.size.setFixedWidth(90)
+        self.size.setToolTip("Left: smaller, crisper points. Right: bigger, with fewer gaps.")
         self.size.valueChanged.connect(self._resize_points)
         bar.addWidget(self.size)
         self.exaggerate = chip("Errors \u00d750")
@@ -168,7 +180,7 @@ class View3D(QWidget):
         self._wrapped = False
 
         self.plotter = QtInteractor(self)
-        self.plotter.set_background(theme.VIEWPORT)
+        self.plotter.set_background(BACKGROUND[0], top=BACKGROUND[1])
         self.controls = Controls(
             self.plotter, points=self._grabbable, surface=self._under_cursor,
             clicked=self._clicked,
@@ -185,10 +197,6 @@ class View3D(QWidget):
         self.cloud_panel = cloud_view.CloudPanel(self.plotter.interactor)
         self.cloud_panel.changed.connect(self._recolor)
         self.cloud_panel.switched.connect(self._hide_classes)
-        self._shader = vtk.vtkOpenGLShaderProperty()  # one for all the cloud's actors
-        self._shader.AddFragmentShaderReplacement(cloud_view.SHADER_AT, True, cloud_view.SHADER,
-                                                  False)
-        self._shader.GetFragmentCustomUniforms().SetUniformi("hiddenClasses", 0)
         self.markers = PointMarkers(self.plotter, every_line=False)
         if not self._fixed:
             self.tools_3d = ClassTools(self)
@@ -375,7 +383,7 @@ class View3D(QWidget):
 
     def retheme(self) -> None:
         if getattr(self, "plotter", None) is not None:
-            self.plotter.set_background(theme.VIEWPORT)
+            self.plotter.set_background(BACKGROUND[0], top=BACKGROUND[1])
 
     def refresh_points(self, index: np.ndarray) -> None:
         """Draw again the tiles holding points whose class changed."""
@@ -455,7 +463,7 @@ class View3D(QWidget):
             for actor in levels:
                 self.plotter.renderer.RemoveActor(actor)
         self.model, self._actors, self._shown, self._sample = None, [], None, None
-        self._spacing = self._sizes = None
+        self._spacing, self._shaders = None, []
         self._view_stamp = None
 
     def _add_tiles(self) -> None:
@@ -463,10 +471,18 @@ class View3D(QWidget):
         model = self.model
         xyz = np.asarray(model.data.points)
         self._sample = xyz[:: max(1, len(xyz) // 200_000)].copy()
-        self._shader.GetFragmentCustomUniforms().SetUniformi(
-            "hiddenClasses", cloud_view.hidden_mask(self.cloud_panel.hidden_classes))
         for i in range(len(model.tiles)):
             levels = []
+            shader = vtk.vtkOpenGLShaderProperty()  # the code is shared, the values are not
+            shader.AddVertexShaderReplacement(cloud_view.SIZE_AT, True, cloud_view.SIZE_SHADER,
+                                              False)
+            shader.AddFragmentShaderReplacement(cloud_view.SHADER_AT, True, cloud_view.SHADER,
+                                                False)
+            shader.GetFragmentCustomUniforms().SetUniformi(
+                "hiddenClasses", cloud_view.hidden_mask(self.cloud_panel.hidden_classes))
+            for name in ("pointScale", "pointLeast", "pointMost"):
+                shader.GetVertexCustomUniforms().SetUniformf(name, 2.0)
+            self._shaders.append(shader)
             for k in range(len(pointlod.LEVELS)):
                 # With no splat size, this mapper draws plain points and needs no cells.
                 mapper = vtk.vtkPointGaussianMapper()
@@ -475,17 +491,19 @@ class View3D(QWidget):
                 mapper.StaticOn()
                 actor = vtk.vtkActor()
                 actor.SetMapper(mapper)
-                actor.GetProperty().SetPointSize(self.size.value())
+                actor.GetProperty().SetPointSize(2)
                 actor.GetProperty().SetLighting(False)
-                actor.SetShaderProperty(self._shader)
+                actor.SetShaderProperty(shader)
                 actor.ForceOpaqueOn()  # the fourth colour byte is a class, not a transparency
                 actor.SetVisibility(not k)
                 self.plotter.renderer.AddActor(actor)
                 levels.append(actor)
             self._actors.append(levels)
         self._shown = np.ones(len(model.tiles), int)
-        self._spacing = pointlod.spacings(xyz, model.tiles)
-        self._sizes = np.full(len(model.tiles), self.size.value())
+        if model.widths is None:
+            model.widths = pointlod.widths(xyz, model.tiles)
+        self._spacing = model.widths[1]
+        self._view_stamp = None
         self._new_colors()
 
     def _new_colors(self) -> None:
@@ -511,15 +529,18 @@ class View3D(QWidget):
                                     self._heights)
             rgba = np.empty((keep.stop - keep.start, 4), np.uint8)
             rgba[:, :3] = 184 if rgb is None else rgb  # grey where there is no colour
-            rgba[:, 3] = 255 if model.cls is None else model.cls[keep]
+            code = model.widths[0][keep]
+            cls = 31 if model.cls is None else np.minimum(model.cls[keep], 31)
+            rgba[:, 3] = cls | (code << 5)
             data.GetPointData().SetScalars(numpy_to_vtk(rgba, deep=True))
             mapper.SetColorModeToDirectScalars()
             mapper.SetInputData(data)
         self._filled[i] = max(self._filled[i], levels)
 
     def _hide_classes(self) -> None:
-        self._shader.GetFragmentCustomUniforms().SetUniformi(
-            "hiddenClasses", cloud_view.hidden_mask(self.cloud_panel.hidden_classes))
+        for shader in self._shaders:
+            shader.GetFragmentCustomUniforms().SetUniformi(
+                "hiddenClasses", cloud_view.hidden_mask(self.cloud_panel.hidden_classes))
         self._depths = (None, None)  # what is in front has changed
         self.plotter.render()
 
@@ -546,8 +567,11 @@ class View3D(QWidget):
         camera = renderer.GetActiveCamera()
         width, height = renderer.GetSize()
         moving = self.controls.busy
+        # Points are sized by the vertex shader.
+        self.plotter.render_window.GetState().vtkglEnable(0x8642)  # GL_PROGRAM_POINT_SIZE
         stamp = (camera.GetPosition(), camera.GetFocalPoint(), camera.GetViewUp(),
-                 camera.GetViewAngle(), width, height, self.state.detail, moving)
+                 camera.GetViewAngle(), width, height, self.state.detail, moving,
+                 self.size.value())
         if stamp == self._view_stamp or not height:
             return
         self._view_stamp = stamp
@@ -567,12 +591,14 @@ class View3D(QWidget):
             for k, actor in enumerate(self._actors[i]):
                 actor.SetVisibility(bool(k < levels[i]))
         self._shown = levels
-        sizes = pointlod.point_sizes(tiles, self._spacing, camera.GetPosition(), focal,
-                                     self.size.value())
-        for i in np.flatnonzero(sizes != self._sizes):
-            for actor in self._actors[i]:
-                actor.GetProperty().SetPointSize(int(sizes[i]))
-        self._sizes = sizes
+        ratio = self.plotter.interactor.devicePixelRatioF()
+        times = self.size.value() / 100
+        for shader, wide in zip(self._shaders,
+                                pointlod.diameters(tiles, self._spacing, levels) * times * focal):
+            uniforms = shader.GetVertexCustomUniforms()
+            uniforms.SetUniformf("pointScale", float(wide))
+            uniforms.SetUniformf("pointLeast", cloud_view.LEAST * ratio * max(times, 0.75))
+            uniforms.SetUniformf("pointMost", cloud_view.MOST * ratio * times)
         self._drawn = sum(tiles.ends(i)[n - 1] - int(tiles.start[i]) for i, n in enumerate(levels))
         total = self.model.total_points
         self.info.setText(f"{total:,} points" if self._drawn == total
@@ -612,13 +638,7 @@ class View3D(QWidget):
 
     def _resize_points(self, value):
         if self.model is not None and not self.model.is_mesh:
-            for levels in self._actors:
-                for actor in levels:
-                    actor.GetProperty().SetPointSize(value)
-            if self._sizes is not None:
-                self._sizes[:] = value
-                self._view_stamp = None  # work out the sizes again
-            self.plotter.render()
+            self.plotter.render()  # _update_detail reads the slider
 
     # Linework ------------------------------------------------------------
 
@@ -756,8 +776,125 @@ class View3D(QWidget):
 
     # Snapping --------------------------------------------------------------
 
+    # Dragging vertices -----------------------------------------------------
+
+    def _vertices(self) -> tuple[str, list]:
+        """The vertices that can be dragged: the line being drawn, or the one selected."""
+        state = self.state
+        if state.drawing and state.draft:
+            return "draft", state.draft
+        if (state.tool == TOOL_SELECT and len(state.selection) == 1
+                and state.selected is not None and state.selected < len(state.project.features)):
+            f = state.project.features[state.selected]
+            layer = state.project.layer(f.layer)
+            if layer and layer.visible and not layer.locked:
+                return "line", f.vertices
+        return "", []
+
+    def _on_plane(self, pos: QPointF, z: float) -> list | None:
+        """Where the ray under the cursor meets the height z, in world coordinates."""
+        renderer, widget = self.plotter.renderer, self.plotter.interactor
+        ratio = widget.devicePixelRatioF()
+        ends = []
+        for depth in (0.0, 1.0):
+            renderer.SetDisplayPoint(pos.x() * ratio, (widget.height() - pos.y()) * ratio, depth)
+            renderer.DisplayToWorld()
+            at = np.array(renderer.GetWorldPoint())
+            ends.append(at[:3] / at[3] + self.model.origin)
+        step = ends[1] - ends[0]
+        if abs(step[2]) < 1e-9:
+            return None
+        t = (z - ends[0][2]) / step[2]
+        return [float(v) for v in ends[0] + step * t] if t > 0 else None
+
+    def _drag_vertex(self, event) -> bool:
+        """Press on a vertex and move to drag it; a press without a move is still a click."""
+        kind, grab = event.type(), self._grab
+        if (kind == QEvent.Type.MouseButtonPress and event.button() == Qt.MouseButton.LeftButton
+                and not event.modifiers() and self.model is not None):
+            what, vertices = self._vertices()
+            if not vertices:
+                return False
+            pos = event.position()
+            at = self._screen(vertices)
+            apart = np.hypot(at[:, 0] - pos.x(), at[:, 1] - pos.y())
+            if apart.min() > 10:
+                return False
+            k = int(apart.argmin())
+            z = vertices[k][2]
+            z = float(self.model.origin[2] + self.model.data.center[2]) if z is None else z
+            self.plotter.interactor.setFocus()
+            self._grab = {"what": what, "k": k, "z": z, "press": pos, "moved": False,
+                          "before": list(vertices[k]), "feature": self.state.selected}
+            return True
+        if grab is None:
+            return False
+        if kind == QEvent.Type.MouseMove:
+            pos = event.position()
+            if not grab["moved"] and (pos - grab["press"]).manhattanLength() <= 4:
+                return True
+            what, vertices = self._vertices()
+            if what != grab["what"] or grab["k"] >= len(vertices):
+                self._grab = None
+                return True
+            if not grab["moved"] and what == "line":
+                self.state.remember()
+            grab["moved"] = True
+            at = self._on_plane(pos, grab["z"])
+            if at is not None:
+                vertices[grab["k"]] = [at[0], at[1], grab["before"][2]]
+                self._draw_linework()
+                self.plotter.render()
+            return True
+        if kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            self._grab = None
+            if grab["moved"]:
+                self._drop_vertex(grab, event.position())
+            else:
+                self._clicked(event.position(), Qt.MouseButton.LeftButton)
+            return True
+        return kind == QEvent.Type.MouseButtonDblClick
+
+    def _drop_vertex(self, grab: dict, pos: QPointF) -> None:
+        """Give the dragged vertex the height of what it was dropped on, or put it back."""
+        what, vertices = self._vertices()
+        k = grab["k"]
+        if what != grab["what"] or k >= len(vertices):
+            return
+        skip = grab["feature"] if what == "line" else None
+        snap = self._line_snap(pos, skip=skip)
+        if snap and snap[0] == "start":  # its own first point
+            snap = None
+        if snap and snap[1][2] is not None:
+            world, source = [float(v) for v in snap[1]], "line"
+        else:
+            found, source = self._surface_point(pos), self._height_source()
+            world = None if found is None else [float(v) for v in found]
+            if world is not None and snap:
+                world = [*snap[1][:2], world[2]]
+        if world is None:
+            vertices[k] = grab["before"]
+            self.state.message.emit("Nothing there, so the point wasn't moved.")
+            if what == "line":
+                self.state.undo()
+            else:
+                self.state.features_changed.emit()
+            return
+        if what == "line":
+            geometry.set_vertex(self.state.project.features[grab["feature"]], k, world, source)
+            self.state.vertex = k
+            self.state.touch(self.state.features_changed)
+            self._show_info(world)
+        else:
+            vertices[k] = world
+            self.state.draft_sources[k] = source
+            self.state.features_changed.emit()
+        self.state.warn_step(world[0], world[1], source)
+
     def eventFilter(self, obj, event):
         kind = event.type()
+        if self._drag_vertex(event):
+            return True
         if (kind in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
                 and event.key() == Qt.Key.Key_Escape and self._info_at is not None):
             self._show_info(None)

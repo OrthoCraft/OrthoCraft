@@ -711,15 +711,16 @@ def test_blank_points_take_their_neighbours_colour():
     assert (white == 255).all()
 
 
-def test_points_grow_when_near():
+def test_points_drawn_in_part_are_drawn_wider():
     xyz = np.random.default_rng(1).uniform(0, 50, (20000, 3)).astype(np.float32)
     xyz[:, 2] = 0
     order, tiles = pointlod.build(xyz, tile=30000)
     spacing = pointlod.spacings(xyz[order], tiles)
     assert 0.25 < spacing[0] < 0.45
-    assert pointlod.point_sizes(tiles, spacing, (25, 25, 5000), 1000, 3)[0] == 3
-    assert pointlod.point_sizes(tiles, spacing, (25, 25, 80), 1000, 3)[0] > 5
-    assert pointlod.point_sizes(tiles, spacing, (25, 25, 1), 1000, 3)[0] == 10
+    every = pointlod.diameters(tiles, spacing, np.array([len(pointlod.LEVELS)]))
+    some = pointlod.diameters(tiles, spacing, np.array([1]))
+    assert np.isclose(every[0], pointlod.SPREAD * spacing[0])
+    assert np.isclose(some[0] / every[0], np.sqrt(32), rtol=0.05)
 
 
 def test_a_bad_click_and_a_bad_survey_value_are_named():

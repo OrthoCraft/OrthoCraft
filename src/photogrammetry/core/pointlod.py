@@ -24,7 +24,7 @@ GROW = (1, 2, 4, 8)  # cell sizes tried, in multiples of the smallest
 FAR_LEVEL = 1  # the first levels, all that is drawn from far off, skip the smallest
 # Cells searched, ever wider, for a colour to give a point that has none.
 FILL_CELLS = (3.0, 8.0, 25.0)
-SPREAD = 2.5  # point size over the gap between points, on screen
+SPREAD = 1.9  # a point's width over the gap between points
 _PLACE = 19  # bits for a point's place in its tile, so TILE must stay under 2 ** 19
 
 
@@ -110,17 +110,52 @@ def spacings(xyz: np.ndarray, tiles: Tiles) -> np.ndarray:
     return np.array([_spacing(xyz[tiles.start[i]:tiles.start[i + 1]]) for i in range(len(tiles))])
 
 
-def point_sizes(tiles: Tiles, spacing: np.ndarray, eye, focal_px: float,
-                least: int, most: int = 10) -> np.ndarray:
-    """Pixels across to draw each tile's points, so that they still close up when near.
+STEPS = 5  # widest code: 2 ** (STEPS / 2) times the narrowest
 
-    Points smaller than the gaps between them leave pinholes, which eye-dome
-    lighting rings in black and which line up into stripes over the ground.
+
+def local_widths(pts: np.ndarray, spacing: float) -> tuple[np.ndarray, float]:
+    """For each point of a tile, how far apart the points are just around it: a code from 0
+    to STEPS, and the spacing code 0 stands for (code k is 2 ** (k / 2) times that).
+
+    Flat ground is thinned far more than edges, so one width for a whole tile leaves holes.
     """
-    eye = np.asarray(eye, float)
-    near = np.linalg.norm(np.maximum(np.maximum(tiles.low - eye, eye - tiles.high), 0), axis=1)
-    size = np.rint(SPREAD * spacing * focal_px / np.maximum(near, 1e-6))
-    return np.clip(size, least, max(least, most)).astype(int)
+    cell = 6 * spacing
+    low = pts.min(axis=0)
+    counts = []
+    for shift in (0.0, 0.33, 0.67):  # a cell edge through a surface would halve its count
+        at = np.floor((pts - low) / cell + shift).astype(np.int64)
+        span = at.max(axis=0) + 1
+        key = (at[:, 0] * span[1] + at[:, 1]) * span[2] + at[:, 2]
+        _, where, count = np.unique(key, return_inverse=True, return_counts=True)
+        counts.append(count[where.ravel()])
+    # The middle of three: the most would give thin points the width of dense neighbours.
+    apart = cell / np.sqrt(np.median(counts, axis=0))  # points in a cell lie on a surface
+    least = float(np.median(apart)) / 1.5
+    code = np.clip(np.rint(2 * np.log2(apart / least)), 0, STEPS)
+    return code.astype(np.uint8), least
+
+
+def widths(xyz: np.ndarray, tiles: Tiles, progress=lambda done: None) -> tuple[np.ndarray, np.ndarray]:
+    """local_widths for every tile: a code for each point, and the spacing of code 0 per tile."""
+    codes, least = np.zeros(len(xyz), np.uint8), np.ones(len(tiles))
+
+    def one(i: int) -> None:
+        a, b = tiles.start[i], tiles.start[i + 1]
+        codes[a:b], least[i] = local_widths(xyz[a:b], _spacing(xyz[a:b]))
+
+    _each(tiles, one, progress)
+    return codes, least
+
+
+def diameters(tiles: Tiles, spacing: np.ndarray, levels: np.ndarray) -> np.ndarray:
+    """How wide, on the ground, to draw each tile's points so that those drawn close up.
+
+    A tile drawn in part has its points farther apart, so they are drawn wider. The
+    graphics card turns this into pixels point by point, by its distance from the eye.
+    """
+    count = np.diff(tiles.start).astype(float)
+    drawn = np.array([tiles.ends(i)[n - 1] - tiles.start[i] for i, n in enumerate(levels)], float)
+    return SPREAD * spacing * np.sqrt(count / np.maximum(drawn, 1))
 
 
 def _each(tiles: Tiles, one, progress) -> None:

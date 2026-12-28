@@ -78,10 +78,20 @@ def hidden_mask(hidden: set[int]) -> int:
 # the cloud. Each point's class travels in the fourth byte of its colour.
 SHADER_AT = "//VTK::Color::Impl"
 SHADER = SHADER_AT + """
-  int cls = int(vertexColorVSOutput.a * 255.0 + 0.5);
+  vec2 across = gl_PointCoord - vec2(0.5);  // round points, not squares
+  if (dot(across, across) > 0.25) discard;
+  int cls = int(vertexColorVSOutput.a * 255.0 + 0.5) & 31;  // the rest is the width
   if (cls < 31 && ((hiddenClasses >> cls) & 1) != 0) discard;
   opacity = 1.0;
 """
+
+# Each point is as wide on screen as its own distance calls for, so size changes smoothly.
+SIZE_AT = "//VTK::PositionVC::Impl"
+SIZE_SHADER = SIZE_AT + """
+  float wider = exp2(0.5 * float(int(scalarColor.a * 255.0 + 0.5) >> 5));
+  gl_PointSize = clamp(pointScale * wider / gl_Position.w, pointLeast, pointMost);
+"""
+LEAST, MOST = 1.3, 18.0  # pixels, before Windows display scaling
 
 
 class CloudPanel(QFrame):

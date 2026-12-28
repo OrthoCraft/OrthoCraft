@@ -708,6 +708,9 @@ class MapView(QWidget):
         if (self.linework and self.state.tool == TOOL_SELECT
                 and event.button() == Qt.MouseButton.LeftButton):
             self._handle = self._handle_at(event.position())
+        if (self.linework and self.state.drawing and not self.locating
+                and event.button() == Qt.MouseButton.LeftButton):
+            self._handle = self._draft_at(event.position())
         if (self.show_photos and self.cameras_visible and event.button() == Qt.MouseButton.LeftButton
                 and event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
             self._box = QRectF(event.position(), event.position())
@@ -727,7 +730,9 @@ class MapView(QWidget):
         if self._press is not None:
             if (pos - self._press).manhattanLength() > CLICK_SLOP:
                 self._dragging = True
-            if self._dragging and self._handle and self.state.current() is not None:
+            if self._dragging and self._handle and self._handle[0] == "draft":
+                self._drag_draft(pos)
+            elif self._dragging and self._handle and self.state.current() is not None:
                 self._drag_handle(pos)
             elif self._dragging:
                 d = pos - self._last
@@ -771,7 +776,10 @@ class MapView(QWidget):
                 self._close_outline()
             return
         if self._moved:
-            self._drop_handle(event.position())
+            if self._handle[0] == "draft":
+                self._drop_draft_point(event.position())
+            else:
+                self._drop_handle(event.position())
             return
         if self._doubled:  # the second half of a double-click
             self._doubled = False
@@ -792,6 +800,51 @@ class MapView(QWidget):
         elif click and event.button() == Qt.MouseButton.LeftButton:
             self._click(event.position(),
                         bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier))
+
+    def _draft_at(self, pos: QPointF) -> tuple | None:
+        """The vertex of the line being drawn under the cursor, to drag."""
+        for k, v in enumerate(self.state.draft):
+            at = self.to_screen(*v[:2])
+            if math.hypot(at.x() - pos.x(), at.y() - pos.y()) <= HIT_RADIUS:
+                return "draft", k
+        return None
+
+    def _draft_place(self, pos: QPointF):
+        """Where a dragged vertex goes: onto another line's point, or under the cursor."""
+        snap = self._line_snap(pos)
+        if snap and snap[0] == "start":
+            snap = None
+        return snap, (snap[1][:2] if snap else self.to_world(pos))
+
+    def _drag_draft(self, pos: QPointF) -> None:
+        k = self._handle[1]
+        if k >= len(self.state.draft):
+            return
+        if not self._moved:
+            self._before = list(self.state.draft[k])
+            self._moved = True
+        self._snap, (e, n) = self._draft_place(pos)
+        self.state.draft[k] = [e, n, self.state.draft[k][2]]
+        self.update()
+
+    def _drop_draft_point(self, pos: QPointF) -> None:
+        k, self._moved = self._handle[1], False
+        if k >= len(self.state.draft):
+            return
+        snap, (e, n) = self._draft_place(pos)
+        if snap and snap[1][2] is not None:
+            z, ok, source = snap[1][2], True, "line"
+        else:
+            z, ok = self.state.height_at(e, n)
+            source = self.state.height_source()
+        if ok:
+            self.state.draft[k] = [e, n, z]
+            self.state.draft_sources[k] = source if z is not None else ""
+            self.state.warn_step(e, n, source)
+        else:
+            self.state.draft[k] = self._before
+            self.state.message.emit("No measured points there, so it wasn't moved.")
+        self.state.features_changed.emit()
 
     def _drag_handle(self, pos: QPointF) -> None:
         kind, k = self._handle
