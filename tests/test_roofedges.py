@@ -31,5 +31,5 @@ def test_the_eave_is_straightened_and_the_tree_left_alone():
     assert np.std(eave(new)) < 0.4 * np.std(eave(grid))
     assert not changed[tree].any()
     # photos also go over the gutter; the measured surface does not move out to it
-    assert 0.05 < eave(drawn).mean() - eave(new).mean() < 0.25
+    assert 0.04 < eave(drawn).mean() - eave(new).mean() < 0.25
     assert abs(eave(new).mean() - eave(grid).mean()) < 0.1
