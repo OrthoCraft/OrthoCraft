@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QWidget
 
 from photogrammetry.core import crs as crs_mod, linework as geometry
 from photogrammetry.core import tiffexport
-from photogrammetry.core.project import Feature, KIND_LINE, KIND_POINT, ROLE_CHECK, ROLE_CONTROL, UNITS
+from photogrammetry.core.project import Feature, KIND_LINE, KIND_POINT, KIND_POLYGON, ROLE_CHECK, ROLE_CONTROL, UNITS
 from photogrammetry.core.raster import Raster
 
 from . import theme
@@ -164,10 +164,16 @@ class MapView(QWidget):
         self.update()
 
     def outline_key(self, event) -> bool:
-        """Esc and Ctrl+Z while editing the mosaic; True for those used up here.
+        """Esc while drawing export bounds, Esc and Ctrl+Z while editing the mosaic;
+        True for those used up here.
 
         Also takes the ShortcutOverride, so the linework's own Esc and Ctrl+Z don't run."""
         undo = event.matches(QKeySequence.StandardKey.Undo)
+        if self.cropping and event.key() == Qt.Key.Key_Escape:
+            event.accept()
+            if event.type() == QEvent.Type.KeyPress:
+                self.cropped.emit(None)
+            return True
         if not self.outlining or not (undo or event.key() == Qt.Key.Key_Escape):
             return False
         event.accept()
@@ -209,12 +215,25 @@ class MapView(QWidget):
     def _outline_click(self, pos: QPointF) -> None:
         if self._closed:  # a new area
             self.clear_outline()
-        if len(self._outline) >= 3 and (self.to_screen(*self._outline[0])
-                                        - pos).manhattanLength() <= HIT_RADIUS * 1.5:
+        if self._closes(self._outline, pos):
             self._close_outline()
             return
         self._outline.append(self.to_world(pos))
         self.update()
+
+    def _closes(self, points: list, pos: QPointF | None) -> bool:
+        """Whether a click here closes the outline on its first corner."""
+        if pos is None or len(points) < 3:
+            return False
+        first = self.to_screen(*points[0])
+        return math.hypot(first.x() - pos.x(), first.y() - pos.y()) <= geometry.SNAP_END
+
+    def _paint_close(self, qp, points: list) -> None:
+        """A ring on the first corner while the cursor is snapped to it."""
+        qp.setBrush(Qt.BrushStyle.NoBrush)
+        for color, width in ((QColor(0, 0, 0, 190), 4.5), (QColor("white"), 2.2)):
+            qp.setPen(QPen(color, width))
+            qp.drawEllipse(self.to_screen(*points[0]), 9, 9)
 
     def _close_outline(self) -> None:
         if not self._closed and len(self._outline) >= 3:
@@ -233,8 +252,9 @@ class MapView(QWidget):
         points = [self.to_screen(*p) for p in self._outline]
         if not points:
             return
+        snapped = not self._closed and self._closes(self._outline, self._hover)
         if not self._closed and self._hover is not None:
-            points.append(self._hover)
+            points.append(points[0] if snapped else self._hover)
         shape = QPolygonF(points)
         qp.setBrush(Qt.BrushStyle.NoBrush)
         for color, width, style in ((QColor(0, 0, 0, 190), 3.5, Qt.PenStyle.SolidLine),
@@ -248,6 +268,8 @@ class MapView(QWidget):
         qp.setBrush(QColor("#ffd23f"))
         for p in points[:len(self._outline)]:
             qp.drawEllipse(p, 4, 4)
+        if snapped:
+            self._paint_close(qp, self._outline)
 
     def _toned(self, key: str):
         got = self._plain.get(key)
@@ -522,8 +544,9 @@ class MapView(QWidget):
         if not points:
             return
         path = QPolygonF([self.to_screen(e, n) for e, n in points])
+        snapped = drawing and self._closes(points, self._hover)
         if drawing and self._hover is not None:
-            path.append(self._hover)
+            path.append(path[0] if snapped else self._hover)
         qp.setBrush(Qt.BrushStyle.NoBrush)
         for width, color, style in ((3.5, QColor(0, 0, 0, 150), Qt.PenStyle.SolidLine),
                                     (1.8, EXPORT_COLOR, Qt.PenStyle.DashLine)):
@@ -535,6 +558,8 @@ class MapView(QWidget):
             for i, (e, n) in enumerate(points):
                 r = 6 if i == 0 and len(points) > 2 else 3.5  # click the first to close
                 qp.drawEllipse(self.to_screen(e, n), r, r)
+        if snapped:
+            self._paint_close(qp, points)
 
     def _crop_release(self, event) -> None:
         box, pressed, dragged = self._box, self._press, self._dragging
@@ -549,8 +574,7 @@ class MapView(QWidget):
                 self.cropped.emit(tiffexport.outline((west, south, east, north)))
         elif not dragged:  # (a drag after the first point only pans)
             at = event.position()
-            if (len(self.crop_points) > 2 and (self.to_screen(*self.crop_points[0]) - at)
-                    .manhattanLength() <= HIT_RADIUS):
+            if self._closes(self.crop_points, at):
                 self._finish_crop()
             elif not (self.crop_points and (self.to_screen(*self.crop_points[-1]) - at)
                       .manhattanLength() <= CLICK_SLOP):
@@ -633,7 +657,7 @@ class MapView(QWidget):
         project = self.state.project
         for i, f in enumerate(project.features):
             layer = project.layer(f.layer)
-            if not layer or not layer.visible:
+            if not project.shown(f):
                 continue
             selected = i in self.state.selection
             color = QColor(layer.color)
@@ -643,6 +667,9 @@ class MapView(QWidget):
                     qp.setPen(pen)
                     qp.drawLine(c + QPointF(-7, 0), c + QPointF(7, 0))
                     qp.drawLine(c + QPointF(0, -7), c + QPointF(0, 7))
+                if f.vertices[0][2] is not None:
+                    _label(qp, c + QPointF(9, -5),
+                           geometry.spot_label(f.vertices[0][2], project.crs.unit))
                 continue
             self._stroke(qp, self._path(f), color, 3.5 if selected else 2)
         for kind, k, at in self.handles():
@@ -847,6 +874,8 @@ class MapView(QWidget):
         else:
             z, ok = self.state.height_at(e, n)
             source = self.state.height_source()
+        if self.state.tool == KIND_POLYGON:  # an outline goes anywhere
+            ok, source = True, ""
         if ok:
             self.state.draft[k] = [e, n, z]
             self.state.draft_sources[k] = source if z is not None else ""
@@ -962,6 +991,8 @@ class MapView(QWidget):
             else:
                 z, ok = self.state.height_at(e, n)
                 source = self.state.height_source()
+            if self.state.tool == KIND_POLYGON:  # an outline goes anywhere
+                ok, source = True, ""
             if ok:
                 self.state.add_vertex(e, n, z, source)
             else:
@@ -990,8 +1021,7 @@ class MapView(QWidget):
     def _feature_at(self, pos: QPointF) -> int | None:
         best, found = HIT_RADIUS, None
         for i, f in enumerate(self.state.project.features):
-            layer = self.state.project.layer(f.layer)
-            if not layer or not layer.visible:
+            if not self.state.project.shown(f):
                 continue
             pts = [self.to_screen(*v[:2])
                    for v in geometry.tessellate(f, 0.6 / self._scale)[0]]

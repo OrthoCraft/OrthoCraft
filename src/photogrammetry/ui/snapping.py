@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 
 from photogrammetry.core import linework as geometry
-from photogrammetry.core.project import KIND_POINT
+from photogrammetry.core.project import KIND_POINT, KIND_POLYGON
 
 from .state import AppState
 
@@ -16,7 +16,8 @@ def line_snap(state: AppState, cursor, project_points, skip: int | None = None):
     project_points turns world rows (e, n, z, nan if unknown) into screen rows
     (x, y, divisor). "start" means the first point of the line being drawn.
     """
-    if not state.snap_lines:
+    outline = state.tool == KIND_POLYGON  # area outlines snap only to their first corner
+    if not (state.snap_lines or outline):
         return None
     tol = geometry.TOLERANCE[state.project.crs.unit]
 
@@ -24,10 +25,16 @@ def line_snap(state: AppState, cursor, project_points, skip: int | None = None):
         world = np.array([[e, n, np.nan if z is None else z] for e, n, z in rows], float)
         return project_points(world), world
 
+    if outline:
+        if len(state.draft) < 3:
+            return None
+        start = pair(state.draft[:1])
+        found = geometry.snap_to([(start, start)], cursor)
+        return ("start", found[1]) if found else None
+
     lines = []
     for i, f in enumerate(state.project.features):
-        layer = state.project.layer(f.layer)
-        if i == skip or not layer or not layer.visible:
+        if i == skip or not state.project.shown(f):
             continue
         vertices = pair(f.vertices)
         if f.kind == KIND_POINT:

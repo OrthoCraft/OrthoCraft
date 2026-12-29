@@ -21,6 +21,7 @@ CHUNK = 2_000_000
 GROUND = 0.1  # metres: the square checked for lost ground
 STEP = 0.03  # metres: a square's top falling or bottom rising this far is counted
 NEAR = 0.15  # metres around a surveyed point
+FULL = 0.3048  # metres around a surveyed point in which every measured point is kept
 _HALF = 1 << 19  # cube numbers are kept positive; 20 bits each way
 
 
@@ -140,7 +141,8 @@ def thin_las(cloud: str | Path, metres: float, spacing: float,
              progress=lambda f, message: None, marks=(), record: dict | None = None,
              keep_all=None, origin=None) -> tuple[int, int]:
     """Thin a LAS file in place. metres: size of the file's unit; spacing: between points,
-    in metres, where all are kept. Returns (points before, points after)."""
+    in metres, where all are kept. marks: (name, e, n) of surveyed points; nothing is
+    thinned within FULL of one. Returns (points before, points after)."""
     import laspy
 
     cloud = Path(cloud)
@@ -167,8 +169,12 @@ def thin_las(cloud: str | Path, metres: float, spacing: float,
     keep = np.zeros(total, bool)
     found: list[tuple] = []
     done = 0
-    for _, xyz in chunks():
+    for c, xyz in chunks():
         place, away = cubes.choose(xyz, spacing)
+        if marks:  # a 2 ft circle on each surveyed point stays as measured
+            x, y = np.asarray(c.x), np.asarray(c.y)
+            for _, e, n in marks:
+                place[np.hypot(x - e, y - n) <= FULL / metres] = -1
         if keep_all is not None:  # an Area in metres from origin: nothing is thinned inside it
             with laspy.open(cloud) as reader:
                 base = np.floor(reader.header.mins)

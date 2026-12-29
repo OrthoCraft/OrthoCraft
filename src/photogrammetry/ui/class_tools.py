@@ -349,12 +349,9 @@ class ClassTools(QObject):
         if self._snaps(at):
             self.finish()
             return
-        found = self.view._surface_point(pos)
-        if found is None:  # empty space: level with the last corner
-            origin = self.model.origin
-            height = (self.corners[-1][2] + origin[2] if self.corners
-                      else self.view.plotter.camera.focal_point[2] + origin[2])
-            found = self.view._on_plane(pos, height)
+        # Exactly under the cursor; in a gap, level with the last corner.
+        last = self.corners[-1][2] + self.model.origin[2] if self.corners else None
+        found = self.view.place_at(pos, last)
         if found is None:
             self.state.message.emit("Nothing to click there.")
             return

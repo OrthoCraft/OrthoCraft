@@ -156,6 +156,7 @@ class Feature:
     sources: list[str] = field(default_factory=list)  # where each elevation came from: see
     # core.linework.SOURCES. Empty in projects from before it was recorded.
     name: str = ""  # Fine Detail outlines only: stays with the outline when others are deleted
+    hidden: bool = False  # this one line isn't drawn, picked or exported
 
 
 @dataclass
@@ -242,6 +243,11 @@ class Project:
 
     def layer(self, name: str) -> Layer | None:
         return next((x for x in self.layers if x.name == name), None)
+
+    def shown(self, feature: Feature) -> bool:
+        """Whether a line is on screen: neither it nor its layer is hidden."""
+        layer = self.layer(feature.layer)
+        return layer is not None and layer.visible and not feature.hidden
 
     def save(self, path: str | Path) -> None:
         path = Path(path)

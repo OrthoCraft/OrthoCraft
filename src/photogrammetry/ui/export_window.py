@@ -317,6 +317,8 @@ class ExportWindow(QDialog):
     def _draw(self) -> None:
         self.hide()
         self.view.set_cropping(True)
+        self.view.window().activateWindow()
+        self.view.setFocus()  # so Esc reaches the map
         self.state.message.emit("Click points and double-click to close, or drag a box. "
                                 "Esc goes back.")
 

@@ -19,7 +19,7 @@ from PIL import Image
 from scipy import ndimage
 
 from ..core.project import UNITS, Project
-from . import genfill, ortho
+from . import genfill, ortho, splatfill
 
 gdal.UseExceptions()
 
@@ -280,6 +280,32 @@ class Mosaic:
         part = (slice(y, y + window[3]), slice(x, x + window[2]))
         return Patch(window, out[part], self.extent(window), made[part], "Generative fill",
                      _grown(outline, rim * self.cell))
+
+    def splat(self, outline, cloud: str | Path, work_folder: Path, progress,
+              scale: float = splatfill.SCALE, steps: int = splatfill.STEPS) -> Patch:
+        """What the area would look like drawn from a splat of it. Nothing is saved.
+
+        cloud: the dense cloud; work_folder: the calibration's; scale: the photo size the splat
+        learns from; steps: how long it trains."""
+        window = self.window(outline)
+        column, row = window[:2]
+        base = self.read(window)
+        inside = _fill(self._pixels(outline) - window[:2], base.shape[:2])
+        if not inside.any():
+            raise ValueError("The area is too small.")
+        # the outline and the margin the join may run in: nothing else is trained
+        near = ndimage.distance_transform_edt(~inside) <= self._margin()
+        rgb = splatfill.draw(
+            self.cameras, Path(cloud), work_folder, self.origin, self.unit,
+            (self.gt[0] + column * self.gt[1] - self.origin[0]) * self.unit,
+            (self.gt[3] + row * self.gt[5] - self.origin[1]) * self.unit,
+            self.cell * self.unit, near, progress, scale, steps)
+        # Colours are right however see-through the splat is: only black holds nothing.
+        seen = rgb.max(axis=2) > 12
+        if seen[inside].mean() < 0.9:
+            raise ValueError("The dense cloud doesn't cover that area well enough.")
+        result, used = blend(base, rgb, seen, inside, self._margin())
+        return Patch(window, result, self.extent(window), used, "Splat fill")
 
     def _rim(self, size: float) -> float:
         """Pixels repainted beyond an outline `size` pixels across."""

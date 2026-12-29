@@ -21,7 +21,7 @@ def _chosen(project: Project):
     layers = {x.name: x for x in project.layers if x.visible and x.export}
     for f in project.features:
         layer = layers.get(f.layer)
-        if layer:
+        if layer and not f.hidden:
             tol = linework.TOLERANCE[project.crs.unit]
             known = all(v[2] is not None for v in f.vertices) and all(
                 not isinstance(k, list) or k[2] is not None for k in linework.pieces(f))

@@ -22,7 +22,7 @@ def test_thinning_keeps_the_kerb_and_thins_the_road(tmp_path):
     assert record["before"] == before and record["after"] == after
     assert record["lost_squares"] == 0 and record["changed_squares"] == 0
     name, old, new, was, now = record["marks"][0]
-    assert 0 < new < old and was == now == 0.0
+    assert 0 < new == old and was == now == 0.0  # nothing is thinned at a surveyed point
     kept = laspy.read(tmp_path / "cloud.las")
     assert before == len(x) and after == len(kept.x) and after < 0.4 * before
     # Every point by the kerb is still there, and none has moved.

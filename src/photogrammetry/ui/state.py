@@ -268,7 +268,12 @@ class AppState(QObject):
         self.features_changed.emit()
 
     def cancel(self) -> None:
-        """Drop the line being drawn; with none, clear the selection."""
+        """Drop the line being drawn; with none, clear the selection.
+
+        An area outline is left altogether, like the other outlines."""
+        if self.tool == KIND_POLYGON:
+            self.set_tool(TOOL_PAN)
+            return
         if self.draft or self.pending_mid is not None:
             self._drop_draft()
         else:

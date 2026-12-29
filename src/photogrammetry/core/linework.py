@@ -438,6 +438,11 @@ def bulges(f: Feature, tol: float) -> list[tuple[float, float, float]]:
 SNAP_END, SNAP_NEAR = 14, 10  # reach on screen, in pixels
 
 
+def spot_label(z: float, unit: str) -> str:
+    """A spot elevation as written beside it: to one decimal, 12.3' in feet."""
+    return f"{z:.1f}" + (" m" if unit == "m" else "'")
+
+
 def snap_to(lines, cursor):
     """The end point or corner of a line near the cursor, else the nearest spot on one.
 

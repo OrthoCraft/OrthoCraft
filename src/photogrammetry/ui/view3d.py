@@ -16,7 +16,7 @@ from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
 from photogrammetry.core.options import DenseOptions
 from photogrammetry.core import classes, linework as geometry, model3d, pointlod
-from photogrammetry.core.project import Feature, KIND_LINE, KIND_POINT, ROLE_OFF
+from photogrammetry.core.project import Feature, KIND_LINE, KIND_POINT, KIND_POLYGON, ROLE_OFF
 from photogrammetry.pipeline import automark
 
 from .fine_panel import FinePanel
@@ -147,7 +147,7 @@ class View3D(QWidget):
         bar.addWidget(QLabel("Point Size"))
         self.size = QSlider(Qt.Orientation.Horizontal)
         self.size.setRange(40, 250)
-        self.size.setValue(100)
+        self.size.setValue(self.size.minimum())
         self.size.setFixedWidth(90)
         self.size.setToolTip("Left: smaller, crisper points. Right: bigger, with fewer gaps.")
         self.size.valueChanged.connect(self._resize_points)
@@ -234,6 +234,7 @@ class View3D(QWidget):
             if self.fine_panel is None:
                 self.fine_panel = FinePanel(self.state)
                 self.fine_panel.zoom_requested.connect(self.zoom_to)
+                self.fine_panel.drawing.connect(self.plotter.interactor.setFocus)  # for Esc
             if self.dock is not None:
                 self.dock.apply()  # the Linework panel makes way
             self.row.addWidget(self.fine_panel)
@@ -680,13 +681,31 @@ class View3D(QWidget):
                 add(pv.lines_from_points(pts), color, line_width=width,
                     render_lines_as_tubes=True)
 
+        def text(at, words):
+            label = vtk.vtkBillboardTextActor3D()
+            label.SetInput(words)
+            label.SetPosition(*(float(v) for v in at))
+            label.SetDisplayOffset(9, 5)
+            label.SetPickable(False)
+            style = label.GetTextProperty()
+            style.SetFontSize(round(14 * self.plotter.interactor.devicePixelRatioF()))
+            style.SetBold(True)
+            style.SetColor(1, 1, 1)
+            style.SetBackgroundColor(0.05, 0.11, 0.08)
+            style.SetBackgroundOpacity(0.75)
+            top.AddActor(label)
+            self._overlays.append(label)
+
         for i, f in enumerate(project.features):
             layer = project.layer(f.layer)
-            if not layer or not layer.visible:
+            if not project.shown(f):
                 continue
             selected = i in self.state.selection
             if f.kind == KIND_POINT:
                 dots(self._local(f.vertices), layer.color, 16 if selected else 11)
+                if f.vertices[0][2] is not None:
+                    text(self._local(f.vertices)[0],
+                         geometry.spot_label(f.vertices[0][2], project.crs.unit))
                 continue
             line(self._flat_nan(geometry.tessellate(f, tol)[0]), layer.color, 6 if selected else 3)
             if selected and len(self.state.selection) == 1:
@@ -788,7 +807,7 @@ class View3D(QWidget):
                 and state.selected is not None and state.selected < len(state.project.features)):
             f = state.project.features[state.selected]
             layer = state.project.layer(f.layer)
-            if layer and layer.visible and not layer.locked:
+            if state.project.shown(f) and not layer.locked:
                 return "line", f.vertices
         return "", []
 
@@ -867,7 +886,9 @@ class View3D(QWidget):
         snap = self._line_snap(pos, skip=skip)
         if snap and snap[0] == "start":  # its own first point
             snap = None
-        if snap and snap[1][2] is not None:
+        if what == "draft" and self.state.tool == KIND_POLYGON:
+            world, source = self.place_at(pos, grab["before"][2]), ""
+        elif snap and snap[1][2] is not None:
             world, source = [float(v) for v in snap[1]], "line"
         else:
             found, source = self._surface_point(pos), self._height_source()
@@ -985,7 +1006,7 @@ class View3D(QWidget):
             found = self._line_snap(self._hover)
             if found:
                 self._snap = ("end" if found[0] == "start" else found[0]), found[1]
-            else:
+            elif self.state.tool != KIND_POLYGON:  # an outline has no cloud snap
                 world = self._hover_point(self._hover)
                 if world is not None:
                     self._snap = "cloud", [float(v) for v in world]
@@ -1078,6 +1099,21 @@ class View3D(QWidget):
             local = self._nearest(local)
         return local + self.model.origin
 
+    def place_at(self, pos: QPointF, level: float | None = None) -> list | None:
+        """A corner of an outline exactly under the cursor, never moved onto a point.
+
+        Its height is that of what is drawn there, or in a gap level (world), or the
+        middle of the model."""
+        found = self._surface_point(pos)
+        if found is not None:
+            level = float(found[2])
+        elif level is None:
+            level = float(self.model.origin[2] + self.model.data.center[2])
+        at = self._on_plane(pos, level)
+        if at is None and found is not None:  # looking level: the ray never meets the plane
+            at = [float(v) for v in found]
+        return at
+
     def _height_source(self) -> str:
         """What a click here reads its elevation from: a key of core.linework.SOURCES."""
         if self.model is None:
@@ -1132,8 +1168,7 @@ class View3D(QWidget):
         best, found = 9.0, None
         target = np.array([pos.x(), pos.y()])
         for i, f in enumerate(self.state.project.features):
-            layer = self.state.project.layer(f.layer)
-            if not layer or not layer.visible:
+            if not self.state.project.shown(f):
                 continue
             tol = geometry.TOLERANCE[self.state.project.crs.unit] * 10
             pts = self._screen(self._flat_nan(geometry.tessellate(f, tol)[0]))
@@ -1186,7 +1221,12 @@ class View3D(QWidget):
         if snap and snap[0] == "start":
             self.state.close_draft()
             return None
-        if snap and snap[1][2] is not None:  # the line's own place, so they meet
+        if self.state.tool == KIND_POLYGON:
+            last = self.state.draft[-1][2] if self.state.draft else None
+            at, source = self.place_at(pos, last), ""
+            if at is None:
+                return None
+        elif snap and snap[1][2] is not None:  # the line's own place, so they meet
             at, source = snap[1], "line"
         else:
             source = self._height_source()

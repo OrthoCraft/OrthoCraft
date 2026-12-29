@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
@@ -24,6 +25,7 @@ from .workers import run_task
 
 TOOLS = ((TOOL_SELECT, "Select"), (KIND_LINE, "Line"), (TOOL_CURVE, "Fit Curve"),
          (TOOL_ARC, "Arc"), (KIND_POINT, "Spot Elevation"))
+TOOL_KEYS = {TOOL_SELECT: "S", KIND_LINE: "L", TOOL_ARC: "A", TOOL_CURVE: "F", KIND_POINT: "E"}
 HINTS = {
     TOOL_SELECT: "Click a line, then one of its points. On the orthomosaic, drag a point to move "
                  "it and right-click a handle for more. In the point cloud, Ctrl+click moves the "
@@ -136,6 +138,7 @@ class LineworkPanel(QWidget):
         for key, title in TOOLS:
             b = chip(title)
             b.setAutoExclusive(False)
+            b.setToolTip(f"Key: {TOOL_KEYS[key]}")
             b.clicked.connect(lambda _=False, k=key: self._tool(k))
             self.tools[key] = b
         column.addLayout(_row(self.tools[TOOL_SELECT], self.tools[KIND_LINE],
@@ -217,6 +220,13 @@ class LineworkPanel(QWidget):
         self.lines.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.lines.customContextMenuRequested.connect(self._list_menu)
         column.addWidget(self.lines, 1)
+        self.hide_layer = button("Hide Layer", self._hide_layer)
+        self.hide_layer.setToolTip("Turns off the whole layer of the selected lines. Click any "
+                                   "of its lines in the list to turn it back on.")
+        self.hide_item = button("Hide Item", self._hide_item)
+        self.hide_item.setToolTip("Turns off just the selected lines. Click one in the list to "
+                                  "bring it back.")
+        column.addLayout(_row(self.hide_layer, self.hide_item))
 
         area = QScrollArea()
         area.setWidgetResizable(True)
@@ -350,6 +360,9 @@ class LineworkPanel(QWidget):
             item = QListWidgetItem(swatch(layer.color if layer else "#888888"),
                                    f"{feature.layer} {numbers[feature.layer]}    {size}")
             item.setToolTip(f"Elevations: {geometry.source_summary(feature)}")
+            if not project.shown(feature):
+                item.setText(item.text() + "  (hidden)")
+                item.setForeground(QColor("#8a9a90"))
             self.lines.addItem(item)
         if chosen:
             self.lines.setCurrentRow(state.selected)
@@ -385,14 +398,43 @@ class LineworkPanel(QWidget):
             "offset": line,
             "undo": bool(state._undo or state.draft),
             "redo": bool(state._redo),
+            "hide_layer": bool(chosen),
+            "hide_item": bool(chosen),
         }
 
     def _pick_lines(self) -> None:
         rows = sorted(self.lines.row(item) for item in self.lines.selectedItems())
+        self._unhide(rows)
         if rows:
             self.state.set_tool(TOOL_SELECT)
         current = self.lines.currentRow()
         self.state.select_many(rows, current if current in rows else None)
+
+    def _unhide(self, rows: list) -> None:
+        """Clicking a hidden line in the list brings it back, its layer with it."""
+        project, changed = self.state.project, False
+        for f in (project.features[i] for i in rows):
+            layer = project.layer(f.layer)
+            if layer and not project.shown(f):
+                layer.visible, f.hidden, changed = True, False, True
+        if changed:
+            self.state.set_modified()
+
+    def _hide_layer(self) -> None:
+        project = self.state.project
+        names = dict.fromkeys(project.features[i].layer for i in self.state.selection)
+        layers = [x for x in (project.layer(n) for n in names) if x]
+        if layers:
+            self._set_layers(layers, "visible", False)
+
+    def _hide_item(self) -> None:
+        chosen = [self.state.project.features[i] for i in self.state.selection]
+        if chosen:
+            def change():
+                for f in chosen:
+                    f.hidden = True
+                self.state.selected = self.state.vertex = None
+            self.state.edit(change)
 
     def _chosen_lines(self) -> list:
         """The selected lines that may be changed, spot elevations left out."""
@@ -451,7 +493,7 @@ class LineworkPanel(QWidget):
 
         def usable(i):
             layer = state.project.layer(features[i].layer)
-            return not (layer and (layer.locked or not layer.visible))
+            return not (layer and layer.locked) and state.project.shown(features[i])
 
         several = len(state.selection) > 1
         pool = [features[i] for i in (state.editable() if several else range(len(features)))
@@ -834,7 +876,9 @@ class LineworkDock(QObject):
                           (QKeySequence("Ctrl+Y"), state.redo),
                           (QKeySequence.StandardKey.Delete, panel._delete),
                           (QKeySequence(Qt.Key.Key_Escape), state.cancel),
-                          (QKeySequence(Qt.Key.Key_F3), panel.snap_to_lines.click)):
+                          (QKeySequence(Qt.Key.Key_F3), panel.snap_to_lines.click),
+                          *((QKeySequence(letter), partial(panel._tool, tool))
+                            for tool, letter in TOOL_KEYS.items())):
             shortcut = QShortcut(QKeySequence(keys), page, run)
             shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
             self.keys.append(shortcut)

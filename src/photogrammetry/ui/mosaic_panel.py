@@ -7,20 +7,60 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QEvent, QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QImage, QPixmap
-from PySide6.QtWidgets import (QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox,
+from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
+                               QLabel, QListWidget, QListWidgetItem, QMessageBox, QSpinBox,
                                QVBoxLayout)
 
 from photogrammetry.core.raster import Raster
-from photogrammetry.pipeline import mosaic_edit
+from photogrammetry.pipeline import mosaic_edit, splatfill
+from photogrammetry.pipeline.align import work_folder
 
 from .map_view import MapView
 from .state import AppState
+from .theme import settings
 from .widgets import Card, ChipRow, button, heading, muted
 from .workers import run_task
 
 THUMB = 200  # pixels
 SHOWN = 16  # photos offered
 STYLES = (("Surface", "surface"), ("Flat", "flat"))
+
+
+class SplatDialog(QDialog):
+    """What to train a Splat Fill with. The last choice is offered again."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Splat Fill")
+        form = QFormLayout(self)
+        self.size_box = QComboBox()
+        for name, scale in splatfill.SIZES:
+            self.size_box.addItem(name, scale)
+        kept = settings().value("splat/scale", splatfill.SCALE, float)
+        self.size_box.setCurrentIndex(max(self.size_box.findData(kept), 0))
+        self.size_box.setToolTip("The photo size the splat learns from. Larger is sharper and "
+                                 "slower.")
+        form.addRow("Photo size", self.size_box)
+        self.steps_box = QSpinBox()
+        self.steps_box.setRange(1000, 100_000)
+        self.steps_box.setSingleStep(1000)
+        self.steps_box.setValue(settings().value("splat/steps", splatfill.STEPS, int))
+        self.steps_box.setToolTip("How long the splat trains. Type a number, or step it by 1000.")
+        form.addRow("Training steps", self.steps_box)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                                   | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Run")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def choice(self) -> tuple[float, int]:
+        """(photo size, steps), which are remembered."""
+        self.steps_box.interpretText()
+        scale, steps = self.size_box.currentData(), self.steps_box.value()
+        settings().setValue("splat/scale", scale)
+        settings().setValue("splat/steps", steps)
+        return scale, steps
 
 
 class MosaicPanel(Card):
@@ -50,6 +90,11 @@ class MosaicPanel(Card):
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.list.currentRowChanged.connect(self._pick)
         column.addWidget(self.list, 1)
+        self.splat_button = button("Splat Fill", self._splat)
+        self.splat_button.setToolTip(
+            "Redraws the area from a Gaussian splat trained on the photos of it, for torn or "
+            "stepped roof edges and gutters.<br>Takes a few minutes.")
+        column.addWidget(self.splat_button)
         self.fill_button = button("Generative Fill", self._fill)
         self.fill_button.setToolTip(
             "Paints over the area from what surrounds it, for ghosts and clutter no photo "
@@ -103,6 +148,7 @@ class MosaicPanel(Card):
     def _enable(self) -> None:
         self.apply_button.setEnabled(self.patch is not None)
         self.fill_button.setEnabled(self.view.closed_outline() is not None)
+        self.splat_button.setEnabled(self.view.closed_outline() is not None)
         self.view.set_filled(self.mosaic.filled() if self.mosaic else [])
         self.undo_button.setEnabled(bool(self.mosaic and self.mosaic.edits()))
 
@@ -177,6 +223,44 @@ class MosaicPanel(Card):
             return self.mosaic.preview(outline, choice, flat)
         except ValueError as exc:
             return str(exc)
+
+    def _splat(self) -> None:
+        outline = self.view.closed_outline()
+        if self.mosaic is None or outline is None:
+            return
+        cloud = self.state.project.products.dense
+        if not cloud or not Path(cloud).exists():
+            self.note.setText("Splat Fill needs the Dense Point Cloud. Run it first.")
+            return
+        if self.state.processing:
+            QMessageBox.information(self, "Edit Mosaic", "Wait for processing to finish first.")
+            return
+        dialog = SplatDialog(self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        scale, steps = dialog.choice()
+        self.list.blockSignals(True)
+        self.list.setCurrentRow(-1)
+        self.list.clearSelection()
+        self.list.blockSignals(False)
+        self.patch = None
+        self.view.set_overlay(None)
+        folder = work_folder(self.state.path)
+
+        def work(progress):
+            try:
+                return self.mosaic.splat(outline, cloud, folder, progress, scale, steps)
+            except ValueError as exc:
+                return str(exc)
+
+        patch = run_task(self, "Splat Fill", work, cancellable=True)
+        if isinstance(patch, str):
+            self.note.setText(patch)
+        elif patch is not None:
+            self.patch = patch
+            self.note.setText("Splat preview, redrawn from the photos. Apply keeps it.")
+            self.view.set_overlay((patch.rgba, patch.extent))
+        self._enable()
 
     def _fill(self) -> None:
         outline = self.view.closed_outline()

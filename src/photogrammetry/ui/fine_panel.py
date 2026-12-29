@@ -27,6 +27,7 @@ CLICK = "Click around the curb. Space, Enter or a double-click closes the outlin
 
 class FinePanel(Card):
     zoom_requested = Signal(int)  # number in project.features
+    drawing = Signal()  # Draw Outline was pressed
 
     def __init__(self, state: AppState):
         super().__init__("Fine Detail")
@@ -134,6 +135,7 @@ class FinePanel(Card):
         self.state.active_layer = area.FINE
         self.state.set_tool(KIND_POLYGON)
         self.state.features_changed.emit()
+        self.drawing.emit()
 
     def _finished(self, index: int) -> None:
         if self.isVisible() and self.state.project.features[index].layer == area.FINE:

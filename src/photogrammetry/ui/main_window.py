@@ -225,6 +225,7 @@ class MainWindow(QMainWindow):
         self.map_page.start_area()
         self.state.set_tool(KIND_POLYGON)
         self.state.features_changed.emit()
+        self.map_page.map.setFocus()  # for Esc
 
     def _line_saved(self, index: int) -> None:
         """A finished line is written at once, and says so."""

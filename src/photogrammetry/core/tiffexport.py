@@ -148,7 +148,7 @@ def _burn(data, project: Project) -> None:
     west, dx, _, north, _, _ = data.GetGeoTransform()
     east, south = west + data.RasterXSize * dx, north - data.RasterYSize * dx
     for layer in project.layers:
-        lines = [f for f in project.features if f.layer == layer.name]
+        lines = [f for f in project.features if f.layer == layer.name and not f.hidden]
         if not layer.visible or not lines:
             continue
         store = ogr.GetDriverByName("MEM").CreateDataSource("lines")

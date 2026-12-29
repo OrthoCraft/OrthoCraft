@@ -135,7 +135,8 @@ def run(project: Project, folder: Path, progress, longest: int = 0,
                    origin, unit, _fine_spacing(options, results.gsd, unit, longest, full),
                    options.noise, progress,
                    near if options.thin and options.fine_points != "all" else 0.0,
-                   georef.wkt(project.crs), cut)
+                   georef.wkt(project.crs), cut,
+                   [(p.name, p.e, p.n) for p in densereport.surveyed(project)])
         if not keep_work:
             shutil.rmtree(work, ignore_errors=True)
         finedetail.record(project.products.dense, project)
@@ -320,7 +321,7 @@ def _measure_once(programs: Path, straighten, cameras: list, options, longest: i
 
 def _add_patch(cloud: Path, detail: Path, ramp: Area, blend: float, origin: np.ndarray, unit: float,
                closer: float, noise: str, progress, thinned: float = 0.0,
-               wkt: str = "", cut: Area | None = None) -> None:
+               wkt: str = "", cut: Area | None = None, marks=()) -> None:
     """Swap the fine points into a finished cloud, and into its unfiltered copy if it has one."""
     import laspy
 
@@ -332,7 +333,7 @@ def _add_patch(cloud: Path, detail: Path, ramp: Area, blend: float, origin: np.n
         cleaned = detail.with_name("fine_clean.las")
         denoise.clean_las(fine, cleaned, noise, unit, closer)
     if thinned:  # the point spacing of the rest of the cloud, in its units
-        thin.thin_las(cleaned, unit, thinned)
+        thin.thin_las(cleaned, unit, thinned, marks=marks)
     raw = denoise.raw_path(cloud)
     targets = [(cloud, cleaned)] + ([(raw, fine)] if raw.exists() else [])
     written = []
