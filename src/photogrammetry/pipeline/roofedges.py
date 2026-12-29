@@ -14,7 +14,7 @@ LEAST = 12.0  # square metres
 FLAT = 0.75  # share of a roof's cells that lie on an even face
 OFF = 0.4  # metres: how ragged an edge may be and still be one straight side
 MOST = 0.6  # metres: a corner never moves further than this
-GROW = 0.15  # metres the drawing surface reaches past the cloud's edge, to carry the gutter
+GROW = 0.07  # metres the drawing surface reaches past the cloud's edge, to carry the gutter
 NICK = 1.5  # metres: a shorter side that only cuts a corner off is left out
 RIM = 0.5  # metres in from the eave: the cloud is unsure here, so the roof's face carries on
 PITCH = 1.5  # rise over run: steeper than this is a step, not the slope of a roof
@@ -212,7 +212,7 @@ def straighten(grid, cell):
         if not mine.any():
             continue
         corners = straight(_ring(mine), OFF / cell, MOST / cell)
-        corners = _sharpen(corners, NICK / cell, NICK / cell)
+        corners = _sharpen(corners, NICK / cell, MOST / cell)
         wanted = _inside(corners, mine.shape)
         near = ndimage.binary_dilation(mine, iterations=band) & ~ndimage.binary_erosion(
             mine, iterations=band)

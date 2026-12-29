@@ -38,11 +38,9 @@ from .objects import Objects
 
 STEP = 8  # output pixels between the nodes of the coarse grid
 DROP = 1.0  # metres: nodes this far apart in height have an edge between them, an eave say
-PAST = 0.08  # metres past a roof's surface that its gutter still gets in the way
+PAST = 0.08  # metres: what is in a photo's way is looked for from twice this far out
 FADE = 0.3  # metres over which the redrawing of a roof's edge hands back to the rest
 NEAR = 1.5  # metres around a place searched for what may hide it
-NICK = 0.2  # metres: half the width of the notches filled in a roof's edge
-JAG = 0.12  # metres: half the width of the jags evened out of an outline
 FAT = 0.6  # metres a roof in the cloud may reach past the real one
 UNSEEN = 100.0  # how much a photo is marked down on a pixel it cannot see, past an edge
 DSM_EVERY = 2  # nodes between the cells of the saved surface model
@@ -470,12 +468,7 @@ class _Edges:
         spacing = STEP * pixel
         self.surface = surface
         grid = surface.grid if surface.drawn is None else surface.drawn
-        # Nicks narrower than this in a roof's edge are filled, so the ground does not cut into it.
-        size = 2 * int(round(NICK / surface.cell)) + 1
-        grid = ndimage.minimum_filter(ndimage.maximum_filter(grid, size), size)
-        # A median evens out a jagged outline and leaves a straight one where it is.
-        self.grid = ndimage.median_filter(grid, 2 * int(round(JAG / surface.cell)) + 1)
-        self.solid = ndimage.maximum_filter(self.grid, 2 * int(round(PAST / surface.cell)) + 1)
+        self.grid = self.solid = grid
         corner = lambda a: np.stack([a[:-1, :-1], a[:-1, 1:], a[1:, :-1], a[1:, 1:]])
         heights = corner(ground)
         # Trees keep their smoothed surface.
