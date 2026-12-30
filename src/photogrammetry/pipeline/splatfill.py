@@ -38,6 +38,7 @@ def python() -> Path | None:
     named = os.environ.get("PHOTOGRAMMETRY_SPLAT")
     root = Path(__file__).resolve().parents[3]
     places = [Path(named)] if named is not None else [root / "tools" / "splat",
+                                                     root / "compare" / "splat" / "env50",  # runs on RTX 50 too
                                                      root / "compare" / "splat" / "env"]
     return next((p / "python.exe" for p in places if (p / "python.exe").exists()), None)
 

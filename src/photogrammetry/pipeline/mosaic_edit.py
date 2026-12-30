@@ -18,6 +18,7 @@ from osgeo import gdal, ogr
 from PIL import Image
 from scipy import ndimage
 
+from ..core.crs import definition
 from ..core.project import UNITS, Project
 from . import genfill, ortho, splatfill
 
@@ -67,7 +68,7 @@ class Mosaic:
             raise ValueError("The calibrated photos can't be found. Use Relink Photos on the "
                              "Photos page.")
         self.unit = UNITS[project.crs.unit]
-        self.epsg = project.crs.epsg
+        self.epsg = definition(project.crs)
         self.origin = np.array(project.results.model["origin"])
         ds = gdal.Open(str(self.path))
         self.gt = ds.GetGeoTransform()

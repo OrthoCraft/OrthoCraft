@@ -11,6 +11,7 @@ import json
 import math
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -28,6 +29,8 @@ from ..core import crs as crs_mod
 from ..core.options import CalibrationOptions
 from ..core import lenses as lenses_mod
 from ..core import preflight
+from ..core import detail
+from ..core.log import duration
 from ..core import photos as photos_mod
 from ..core.changes import snapshot
 from ..core.predict import Predictor
@@ -184,7 +187,12 @@ def _pairs(project: Project, photos, names, options: CalibrationOptions) -> list
                 add(i, j)
 
     custom = options.template == "custom"
-    if options.template == "grid":
+    if options.neighbours_mode == "custom":  # the user's own count, for any template
+        nearest(options.neighbours)
+        if not custom:
+            in_sequence({"grid": 2, "oblique": 4, "corridor": 8, "free": 10}[options.template],
+                        taken)
+    elif options.template == "grid":
         nearest(NEIGHBOURS)
         in_sequence(2, taken)
     elif options.template == "oblique":
@@ -237,6 +245,40 @@ def _pairs(project: Project, photos, names, options: CalibrationOptions) -> list
     return [(names[a], names[b]) for a, b in sorted(pairs)]
 
 
+class _Reporter:
+    """Copies what the matching program prints into the detailed log, and says
+    every half minute of silence that it is still working."""
+
+    QUIET = 30.0
+
+    def __init__(self, folder: Path, process):
+        self.process = process
+        self.path = folder.parent / detail.NAME
+        self.tail = detail.Tail(folder / "log.txt")
+        self.step, self.since = "", time.monotonic()
+        self.said = self.since
+        self.spent = 0.0, self.since  # processor seconds, when read
+
+    def pass_on(self, message: str) -> None:
+        now = time.monotonic()
+        step = re.sub(r"[\d,]+( of [\d,]+)?", "#", message)
+        if step != self.step:
+            self.step, self.since = step, now
+        lines = self.tail.lines()
+        if lines:
+            detail.write(self.path, [detail.parse(x) for x in lines])
+            self.said = now
+        elif now - self.said >= self.QUIET:
+            text = f"Still working: {message}. {duration(now - self.since)} in this step"
+            taken = detail.cores_used(getattr(self.process, "_handle", 0))
+            if taken:
+                cores = (taken[0] - self.spent[0]) / max(now - self.spent[1], 1e-3)
+                text += f", using {cores:.1f} processor cores and {taken[1]:.1f} GB"
+                self.spent = taken[0], now
+            detail.write(self.path, [("Info", text + ".")])
+            self.said = now
+
+
 def _engine(folder: Path, progress, job: str = "job.json") -> None:
     """Run the matching program, passing its progress on. Stops it if cancelled."""
     log = folder / "log.txt"
@@ -255,8 +297,10 @@ def _engine(folder: Path, progress, job: str = "job.json") -> None:
                                   daemon=True)
         reader.start()
         latest = 0.0, "Starting"
+        report = _Reporter(folder, process)
         try:
             while True:
+                report.pass_on(latest[1])
                 try:
                     line = lines.get(timeout=1)
                 except queue.Empty:
@@ -269,6 +313,7 @@ def _engine(folder: Path, progress, job: str = "job.json") -> None:
                     latest = float(fraction), message
                     progress(*latest)
             process.wait()
+            report.pass_on(latest[1])
         finally:
             if process.poll() is None:
                 if os.name == "nt":  # also stop the GPU program it started

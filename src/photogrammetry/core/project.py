@@ -40,7 +40,9 @@ class CoordinateSystem:
     name: str = "Local (arbitrary)"
     unit: str = "us-ft"
     vertical: str = "Local / arbitrary"
-    geoid: str = ""  # "GEOID12B": photo heights are converted from ellipsoid to geoid heights
+    # "GEOID12B" or an imported grid's path: photo heights are converted from ellipsoid to geoid
+    geoid: str = ""
+    wkt: str = ""  # the system itself, for one loaded from a .prj that has no EPSG code
 
     @property
     def is_local(self) -> bool:
@@ -253,7 +255,8 @@ class Project:
         path = Path(path)
         data = asdict(self)
         data["format_version"] = FORMAT_VERSION
-        _map_paths(data, lambda p: _relative(p, path.parent))
+        base, folders = path.parent.resolve(), {}
+        _map_paths(data, lambda p: _relative(p, base, folders))
         # Write beside the target, then swap, so a crash can't truncate a project.
         tmp = path.with_name(path.name + ".tmp")
         tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
@@ -294,12 +297,20 @@ def _map_paths(data: dict, fn) -> None:
     data["products"] = {k: fn(v) for k, v in data["products"].items()}
 
 
-def _relative(p: str, base: Path) -> str:
-    """Relative when inside the project folder, so the folder can be moved."""
+def _relative(p: str, base: Path, folders: dict[Path, Path]) -> str:
+    """Relative when inside the project folder, so the folder can be moved.
+
+    Looking a path up on disk is slow, and every photo and mark has one, so
+    each folder is looked up once and kept in `folders`.
+    """
     if not p:
         return p
+    path = Path(p)
+    folder = folders.get(path.parent)
+    if folder is None:
+        folder = folders[path.parent] = path.parent.resolve()
     try:
-        return Path(p).resolve().relative_to(base.resolve()).as_posix()
+        return (folder / path.name).relative_to(base).as_posix()
     except ValueError:
         return str(p)
 

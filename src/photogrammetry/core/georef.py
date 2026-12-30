@@ -9,7 +9,7 @@ import struct
 
 from osgeo import gdal, osr
 
-from .crs import ORTHOMETRIC, find, native_unit
+from .crs import ORTHOMETRIC, find, native_unit, definition
 from .project import UNITS, CoordinateSystem
 
 osr.UseExceptions()
@@ -21,6 +21,17 @@ HAWAII = "Hawaii Local Orthometric height (OPUS)"
 _REGISTERED = {"NAVD88": {"m": 5703, "us-ft": 6360, "ft": 8228}, "EGM2008": {"m": 3855}}
 _KEYS = (34735, 34736, 34737)  # the GeoTIFF tags: directory, numbers, text
 _KEY_NAMES = ("GeoKeyDirectoryTag", "GeoDoubleParamsTag", "GeoAsciiParamsTag")
+
+
+def reference(code: int | str) -> osr.SpatialReference:
+    """GDAL's form of an EPSG code or a WKT, taking eastings before northings."""
+    srs = osr.SpatialReference()
+    if isinstance(code, int):
+        srs.ImportFromEPSG(code)
+    else:
+        srs.SetFromUserInput(code)
+        srs.SetAxisMappingStrategy(osr.OAMS_TRADITIONAL_GIS_ORDER)
+    return srs
 
 
 def in_hawaii(cs: CoordinateSystem) -> bool:
@@ -58,11 +69,10 @@ def _vertical(cs: CoordinateSystem) -> osr.SpatialReference:
 
 def wkt(cs: CoordinateSystem, vertical: bool = True) -> str:
     """The project's coordinate system, in the project's unit; "" for a local one."""
-    if not cs.epsg:
+    if not definition(cs):
         return ""
-    srs = osr.SpatialReference()
-    srs.ImportFromEPSG(cs.epsg)
-    if native_unit(cs.epsg) != cs.unit:
+    srs = reference(definition(cs))
+    if native_unit(definition(cs)) != cs.unit:
         name = NAMES[cs.unit]
         srs.SetLinearUnitsAndUpdateParameters(name, UNITS[cs.unit])
         label = f"{srs.GetName()} ({name})"

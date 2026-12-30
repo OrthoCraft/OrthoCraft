@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QGridLayout
                                QVBoxLayout, QWidget)
 
 from photogrammetry.core.options import SCALES, TEMPLATES, CalibrationOptions
+from photogrammetry.pipeline.sfm import placing_colmap
 
 from .new_project_dialog import settings as app_settings
 from .state import AppState
@@ -44,7 +45,8 @@ EXTERNALS = (("low", "Low", "Lets camera positions move well away from their GPS
              ("standard", "Standard", "Keeps cameras within about half a metre of their GPS, "
                                       "after a common shift."),
              ("high", "High", "Holds cameras to the accuracy recorded in the photos."))
-SCALE_HELP = {2.0: "Double size. Very slow.", 1.0: "Original size.", 0.5: "Half size.",
+SCALE_HELP = {2.0: "Double size. Very slow.", 1.0: "Original size.",
+              0.75: "Three quarter size. Faster.", 0.5: "Half size.",
               0.25: "Quarter size.", 0.125: "Eighth size. Fast, less accurate."}
 
 
@@ -120,6 +122,16 @@ class CalibrationPanel(QWidget):
                                                  "Auto is 10,000.")
         self.keypoints = self._number("keypoints", 1000, 100000)
         self.keypoints_label = self._line(grid, "", self.keypoints)
+        counts = self._segment("neighbours_mode", (("auto", "Auto"), ("custom", "Custom")))
+        self._line(grid, "Nearest Neighbours", counts,
+                   "How many of the closest photos each one is compared with. Auto follows "
+                   "the template. Fewer is faster.")
+        self.neighbours = self._number("neighbours", 4, 200)
+        self.neighbours_label = self._line(grid, "", self.neighbours)
+        self.gpu_placing = self._segment("gpu_placing", ON_OFF)
+        self.gpu_label = self._line(grid, "GPU Placing", self.gpu_placing,
+                                    "Places the photos on the graphics card, which is faster "
+                                    "on large flights. Uses a community build of COLMAP.")
         self._line(grid, "Internals Confidence", self._choice("internal", INTERNALS),
                    "Focal length and lens distortion.")
         self.fixed_warning = QLabel("Fixed can put heights off by a foot or more. Use Low "
@@ -329,6 +341,10 @@ class CalibrationPanel(QWidget):
             self.more.setChecked(True)
         for widget in (self.keypoints_label, self.keypoints):
             widget.setVisible(o.keypoints_mode == "custom")
+        for widget in (self.neighbours_label, self.neighbours):
+            widget.setVisible(o.neighbours_mode == "custom")
+        for widget in (self.gpu_label, self.gpu_placing):  # only with the build present
+            widget.setVisible(placing_colmap() is not None)
         for widget in (self.rematch_label, self.rematch):
             widget.setVisible(o.rematch_mode == "custom")
         self.fixed_warning.setVisible(o.internal == "none")

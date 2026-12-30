@@ -10,6 +10,7 @@ that a picture draped on it curls, so they get a smoother one.
 from __future__ import annotations
 
 import os
+import sys
 import tempfile
 import zlib
 from concurrent.futures import ThreadPoolExecutor
@@ -116,6 +117,76 @@ def _greenness(colour: np.ndarray) -> np.ndarray:
     return (2 * colour[..., 1] - colour[..., 0] - colour[..., 2]) / (colour.sum(-1) + 1)
 
 
+class _Stack:
+    """The photos of one tile, one layer each, and the arithmetic over all of them. The graphics
+    card has the same three steps (native.Stack)."""
+
+    def __init__(self, colour, burnt, sees, behind, close):
+        self.colour, self.burnt, self.sees = colour, burnt, sees
+        self.behind, self.close = behind, close
+
+    def first(self, sigma: float):
+        """(the usual colour at each node, how many photos see it clearly, whether too few do,
+        whether most agree with the usual colour, whether another shows it less burnt)."""
+        colour, burnt, sees = self.colour, self.burnt, self.sees
+        clear = sees & ~self.close & np.isfinite(colour[..., 0])
+        few = clear.sum(0) < 3
+        good = np.where(few, sees, clear)
+        usual = _middle(np.where(good[..., None], colour, np.nan))
+        # A white roof is better judged by the photos in which it is not burnt out. A white car
+        # that moved is burnt out in some photos too, but what the others show there is dark.
+        fair = clear & (burnt < 0.5)
+        fine = _middle(np.where(fair[..., None], colour, np.nan))
+        pale = (fair.sum(0) >= 3) & (fine.min(-1) > PALE)
+        usual = np.where(pale[..., None], fine, usual)
+        good = np.where(pale, fair, good)
+        with np.errstate(invalid="ignore"):
+            self.differ = np.abs(np.log(colour + 12) - np.log(usual + 12)).max(-1)
+            agree = (np.where(good, self.differ < 0.18, False).sum(0)
+                     >= np.maximum(0.5 * good.sum(0), 2))
+        self.spared = ndimage.gaussian_filter(burnt, (0, sigma, sigma))
+        unburnt = pale & (np.where(clear, self.spared, 1).min(0) < 0.1)
+        self.few, self.agree, self.unburnt = few, agree, unburnt
+        return usual, clear.sum(0).astype(np.float32), few, agree, unburnt
+
+    def second(self, size: int, near_tree, level):
+        """(where each photo shows leaves near a tree, where it looks wrong)."""
+        leaves, odd = [], []
+        for k in range(len(self.colour)):
+            # A frond past the surface's edge lands elsewhere in each photo; it did not move.
+            leaf = np.nan_to_num(_greenness(self.colour[k])) > 0.05
+            leaf = ndimage.uniform_filter(leaf.astype(np.float32), size) > 0.3
+            leaf &= near_tree
+            away = np.nan_to_num(self.differ[k], nan=0.0)
+            leaves.append(leaf)
+            odd.append((away > 0.3) & self.agree & level & self.sees[k])
+        self.leaf = leaves
+        return leaves, odd
+
+    def third(self, sigma: float, wide: float, odd, calm, level, tree, cars, rise):
+        """How much less each photo counts at each node, in hundredths."""
+        against = []
+        for k in range(len(self.colour)):
+            leaf, behind = self.leaf[k], self.behind[k]
+            away = np.nan_to_num(self.differ[k], nan=0.0)
+            doubt = ndimage.gaussian_filter(np.where(calm & ~leaf, np.minimum(away, 1), 0), sigma)
+            # A passing car leaves lumps in the surface. A photo that matches the others at
+            # such a spot does see it.
+            same = self.agree & ~self.few & ~tree & (rise < 0.5) & (ndimage.uniform_filter(
+                np.nan_to_num(self.differ[k], nan=1.0), 5) < 0.12)
+            shut = ((1 - NEAR_ROOF) * behind + NEAR_ROOF * self.close[k]) * ~same
+            if tree.any():
+                shut = np.where(tree, 0.6 * ndimage.gaussian_filter(shut, wide), shut)
+            total = shut + 0.9 * odd[k] + 0.5 * np.maximum(doubt - 0.06, 0)
+            total += np.where(level & self.unburnt, 0.4 * np.maximum(self.spared[k] - 0.2, 0), 0)
+            # A whole car is drawn from one photo: the one most nearly above it that sees it. A
+            # reflection in its windows is no reason to take another, but a lump left in the
+            # surface by a passing car must not bring that car back.
+            total = np.where(cars, behind + 0.9 * (odd[k] & (rise < 0.6)), total)
+            against.append(np.clip(total * _LEVELS + 0.5, 0, 255).astype(np.uint8))
+        return against
+
+
 class Choice:
     """After look(): ground (smoother under trees), tree (0 to 1), and against(photo, window)."""
 
@@ -138,12 +209,19 @@ class Choice:
         roofs = roofedges.roofs(ground, s) > 0
         self._beside = _spread(roofs, BESIDE / s)
 
-    def look(self, cameras, photos: SmallPhotos, gains, falloff, view, hidden, progress) -> None:
+    def look(self, cameras, photos: SmallPhotos, gains, falloff, view, hidden, progress,
+             painter=None) -> None:
         """view(camera, rows, columns) and hidden(i, rows, columns) work on node slices."""
         height, width = self.rough.shape
         pad = int(np.ceil(_AROUND / self.spacing))
         tiles = [(r, c) for r in range(0, height, _TILE) for c in range(0, width, _TILE)
                  if self.trusted[r:r + _TILE, c:c + _TILE].any()]
+        if painter:
+            try:
+                painter.small(photos.data)
+            except RuntimeError as exc:
+                print(f"Comparing the photos on the processor: {exc}", file=sys.stderr)
+                painter = None
 
         def work(corner):
             r, c = corner
@@ -152,7 +230,7 @@ class Choice:
             core = (slice(r - rows.start, min(r + _TILE, height) - rows.start),
                     slice(c - columns.start, min(c + _TILE, width) - columns.start))
             return corner, self._tile(cameras, photos, gains, falloff, view, hidden, rows, columns,
-                                      core)
+                                      core, painter)
 
         pool = ThreadPoolExecutor(_WORKERS)
         try:
@@ -184,7 +262,8 @@ class Choice:
                     = values[top - r:bottom - r, left - c:right - c] / np.float32(_LEVELS)
         return out
 
-    def _tile(self, cameras, photos, gains, falloff, view, hidden, rows, columns, core):
+    def _tile(self, cameras, photos, gains, falloff, view, hidden, rows, columns, core,
+              painter=None):
         here = rows, columns
         found = []
         for i, camera in enumerate(cameras):
@@ -197,6 +276,26 @@ class Choice:
             return None
         found.sort(key=lambda f: -f[0])
         extra, found = found[MOST:], found[:MOST]
+        judged = None
+        if painter:
+            try:
+                with painter.stack() as stack:
+                    stack.load(found, photos, gains, falloff, hidden, rows, columns,
+                               self.rough[here].shape)
+                    judged = self._decide(stack, here)
+            except RuntimeError as exc:  # the card gave up: the processor does this tile
+                print(f"Comparing the photos on the processor: {exc}", file=sys.stderr)
+        if judged is None:
+            judged = self._judge(*self._sample(found, photos, gains, falloff, hidden, rows,
+                                               columns), here)
+        ground, tree, green, against = judged
+        kept = [(i, a[core]) for (_, i, _), a in zip(found, against)]
+        kept += [(i, np.full(tree[core].shape, 30, np.uint8)) for _, i, _ in extra]
+        return ground[core], tree[core], green[core], kept
+
+    def _sample(self, found, photos, gains, falloff, hidden, rows, columns):
+        """(colour, burnt, sees, behind, close) of every photo at every node of a tile."""
+        here = rows, columns
         shape = self.rough[here].shape
         count = len(found)
         colour = np.full((count, *shape, 3), np.nan, np.float32)
@@ -220,26 +319,15 @@ class Choice:
             burnt[k][window] = ok & (raw.max(-1) > 249)
             sees[k][window] = seen
             behind[k], close[k] = hidden(i, rows, columns)
-        ground, tree, green, against = self._judge(colour, burnt, sees, behind, close, here)
-        kept = [(i, a[core]) for (_, i, _), a in zip(found, against)]
-        kept += [(i, np.full(tree[core].shape, 30, np.uint8)) for _, i, _ in extra]
-        return ground[core], tree[core], green[core], kept
+        return colour, burnt, sees, behind, close
 
     def _judge(self, colour, burnt, sees, behind, close, here):
+        return self._decide(_Stack(colour, burnt, sees, behind, close), here)
+
+    def _decide(self, stack, here):
         s = self.spacing
         rough, rise, owner = self.rough[here], self._rise[here], self.owner[here]
-        clear = sees & ~close & np.isfinite(colour[..., 0])
-        few = clear.sum(0) < 3
-        good = np.where(few, sees, clear)
-        usual = _middle(np.where(good[..., None], colour, np.nan))
-        # A white roof is better judged by the photos in which it is not burnt out. A white car
-        # that moved is burnt out in some photos too, but what the others show there is dark.
-        fair = clear & (burnt < 0.5)
-        fine = _middle(np.where(fair[..., None], colour, np.nan))
-        pale = (fair.sum(0) >= 3) & (fine.min(-1) > PALE)
-        usual = np.where(pale[..., None], fine, usual)
-        good = np.where(pale, fair, good)
-
+        usual, views, few, agree, unburnt = stack.first(0.5 / s)
         # Trees: green and bumpy.
         broad = ndimage.gaussian_filter(usual, (0.25 / s, 0.25 / s, 0))
         green = _greenness(broad)
@@ -259,7 +347,7 @@ class Choice:
         alone = tree & ~wood[labels]
         tree = wood[labels] & (owner == 0)
         soft = np.clip(ndimage.gaussian_filter(tree.astype(np.float32), 0.15 / s) * 2 - 1, 0, 1)
-        views = ndimage.gaussian_filter(clear.sum(0).astype(np.float32), 0.5 / s)
+        views = ndimage.gaussian_filter(views, 0.5 / s)
         scarce = np.clip((8 - views) / 4, 0, 1)
         smooth = self._soft[here] * (1 - scarce) + self._softer[here] * scarce
         ground = rough * (1 - soft) + smooth * soft
@@ -267,40 +355,14 @@ class Choice:
         # Where the surface is level, photos of the same spot should agree.
         uneven = self._uneven[here]
         level = ((uneven < 0.03) | ((uneven < 0.08) & (rise < 0.5))) & ~tree
-        with np.errstate(invalid="ignore"):
-            differ = np.abs(np.log(colour + 12) - np.log(usual + 12)).max(-1)
-            agree = (np.where(good, differ < 0.18, False).sum(0)
-                     >= np.maximum(0.5 * good.sum(0), 2))
         leafy = _spread(alone | tree | ((green > 0.06) & (rise > 1)), 0.4 / s)
         near_tree = _spread(leafy | ((owner > 0) & (green > 0.03)), 1.5 / s)
         calm = level & agree & ~leafy
-        spared = ndimage.gaussian_filter(burnt, (0, 0.5 / s, 0.5 / s))
-        unburnt = pale & (np.where(clear, spared, 1).min(0) < 0.1)  # another shows it better
 
-        against = []
-        for k in range(len(colour)):
-            # A frond past the surface's edge lands elsewhere in each photo; it did not move.
-            leaf = np.nan_to_num(_greenness(colour[k])) > 0.05
-            leaf = ndimage.uniform_filter(leaf.astype(np.float32), max(int(0.5 / s), 1)) > 0.3
-            leaf &= near_tree
-            away = np.nan_to_num(differ[k], nan=0.0)
-            odd = self._moved((away > 0.3) & agree & level & sees[k], leafy | leaf)
-            doubt = ndimage.gaussian_filter(np.where(calm & ~leaf, np.minimum(away, 1), 0), 0.5 / s)
-            # A passing car leaves lumps in the surface. A photo that matches the others at
-            # such a spot does see it.
-            same = agree & ~few & ~tree & (rise < 0.5) & (ndimage.uniform_filter(
-                np.nan_to_num(differ[k], nan=1.0), 5) < 0.12)
-            shut = ((1 - NEAR_ROOF) * behind[k] + NEAR_ROOF * close[k]) * ~same
-            if tree.any():
-                shut = np.where(tree, 0.6 * ndimage.gaussian_filter(shut, 0.6 / s), shut)
-            total = shut + 0.9 * odd + 0.5 * np.maximum(doubt - 0.06, 0)
-            total += np.where(level & unburnt, 0.4 * np.maximum(spared[k] - 0.2, 0), 0)
-            # A whole car is drawn from one photo: the one most nearly above it that sees it. A
-            # reflection in its windows is no reason to take another, but a lump left in the
-            # surface by a passing car must not bring that car back.
-            total = np.where((owner > 0) & ((rise > 0.4) | (green > 0.03)), behind[k]
-                             + 0.9 * (odd & (rise < 0.6)), total)
-            against.append(np.clip(total * _LEVELS + 0.5, 0, 255).astype(np.uint8))
+        leaves, odd = stack.second(max(int(0.5 / s), 1), near_tree, level)
+        odd = [self._moved(o, leafy | leaf) for o, leaf in zip(odd, leaves)]
+        cars = (owner > 0) & ((rise > 0.4) | (green > 0.03))
+        against = stack.third(0.5 / s, 0.6 / s, odd, calm, level, tree, cars, rise)
         return ground.astype(np.float32), soft.astype(np.float32), green > 0.03, against
 
     def _moved(self, odd: np.ndarray, leaves: np.ndarray) -> np.ndarray:

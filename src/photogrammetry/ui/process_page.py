@@ -21,6 +21,7 @@ from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox, QScrollArea,
                                QStackedWidget, QVBoxLayout, QWidget)
 
+from photogrammetry.core import detail
 from photogrammetry.core import preflight, report
 from photogrammetry.core.log import DONE, ERROR, INFO, WARNING, explain, memory_use, duration
 from photogrammetry.core.options import (CalibrationOptions, DenseOptions, OrthoOptions,
@@ -651,6 +652,7 @@ class ProcessPage(QWidget):
         problems = preflight.warnings(source) if full else []
         if not self._confirm(problems):
             return False
+        self.state.save_now.emit()  # nothing is autosaved while the step runs
         used = sum(x.enabled for x in source.photos)
         detail = f" {used} photos."
         if full:
@@ -660,7 +662,7 @@ class ProcessPage(QWidget):
         self.state.add_log(INFO, f"{stage.title} started.{detail}", opens=stage.title)
         for problem in problems:
             self.state.add_log(WARNING, problem)
-        self._said, self._warned = "", False
+        self._said, self._warned, self._detail = "", False, ""
         folder = work_folder(self.state.path)
         self._expected = self._comparable_time() if full else None
         self._started, self._fraction = time.monotonic(), 0.0
@@ -751,6 +753,9 @@ class ProcessPage(QWidget):
         if step != self._said and message != "Starting":
             self._said = step
             self.state.add_log(INFO, message.rstrip(".") + ".")
+        elif message != self._detail:  # every count goes to the detailed log
+            detail.write(self.state.detail_log, [(INFO, message)])
+        self._detail = message
         self._show_progress(fraction, f"<b>{stage.title}</b><br>{message}")
         self.running_text.setText(f"{int(fraction * 100)}%  {message}")
         self._tick()

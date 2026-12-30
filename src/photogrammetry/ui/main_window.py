@@ -32,7 +32,7 @@ from .report_page import ReportWindow
 from .state import TOOL_PAN, AppState
 from .view3d import View3D
 from .widgets import SideNav, SubNav, button
-from .workers import run_task
+from .workers import _Progress, run_task
 
 PAGES = ("Photos", "Control Points", "Processing", "Orthomosaic", "3D View")
 DRAWING_PAGES = ("Orthomosaic", "3D View")
@@ -41,6 +41,7 @@ OPEN_FILTER = f"{APP_NAME} project (*{PROJECT_SUFFIX} *{OLD_SUFFIX})"
 
 
 CONTROL_DONE = "control_done"  # project setting: Next was pressed on Control Points
+AUTOSAVE_MINUTES = 5
 
 
 class MainWindow(QMainWindow):
@@ -117,14 +118,17 @@ class MainWindow(QMainWindow):
         self.gcp_page.report_requested.connect(self.report_window.open)
         self.process_page.report_requested.connect(lambda: self.report_window.open())
         self.process_page.dense_report_requested.connect(lambda: self.report_window.open("dense"))
+        # Saved as soon as processing ends. Connected ahead of the overnight queue, which
+        # starts its next step from the same signal.
+        self.process_page.step_ended.connect(lambda *_: self._autosave())
+        self.state.save_now.connect(self._autosave)
         self.queue_window = QueueWindow(self.state, self.process_page, lambda: self._autosave(), self)
         self.process_page.queue_active = lambda: self.queue_window.active
         self.process_page.queue_requested.connect(self.queue_window.open)
         self.queue_window.report_requested.connect(self.report_window.open)
-        # Autosave: a moment after the last change, so a burst of edits is one write.
-        self.autosave = QTimer(self, singleShot=True, interval=1500)
-        self.autosave.timeout.connect(self._autosave)
-        self.state.modified_changed.connect(self._schedule_autosave)
+        self.autosave = QTimer(self, interval=AUTOSAVE_MINUTES * 60_000)
+        self.autosave.timeout.connect(self._timed_save)
+        self.autosave.start()
         self.recent = RecentCard(central)
         self.recent.chosen.connect(self.open_project)
         self.stack.installEventFilter(self)
@@ -166,13 +170,13 @@ class MainWindow(QMainWindow):
             self._place_recent()
         return super().eventFilter(obj, event)
 
-    def _schedule_autosave(self) -> None:
-        if self.state.modified and self.state.path:
-            self.autosave.start()
+    def _timed_save(self) -> None:
+        """The regular autosave. It waits while something is processing."""
+        if not (self.state.processing or isinstance(QApplication.activeModalWidget(), _Progress)):
+            self._autosave()
 
     def _autosave(self) -> bool:
         """Save quietly; a failure is reported in the status bar, not a popup."""
-        self.autosave.stop()
         if not (self.state.modified and self.state.path):
             return not self.state.modified
         try:
@@ -228,15 +232,14 @@ class MainWindow(QMainWindow):
         self.map_page.map.setFocus()  # for Esc
 
     def _line_saved(self, index: int) -> None:
-        """A finished line is written at once, and says so."""
-        saved = self._autosave()
+        """Say a line was finished. The next autosave writes it."""
         project = self.state.project
         f = project.features[index]
         size = "" if f.kind == KIND_POINT else (
             f", {geometry.length(f, geometry.TOLERANCE[project.crs.unit] * 3):,.1f} "
             f"{project.crs.unit}")
         self.state.message.emit(
-            f"{self.state.name_of(index)} {'saved' if saved else 'added'}{size}")
+            f"{self.state.name_of(index)} added{size}")
 
     def _sidebar(self) -> QWidget:
         rail = QFrame()

@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -35,6 +36,26 @@ def gpu_colmap() -> Path | None:
     tools = Path(__file__).resolve().parents[3] / "tools"
     found = sorted(tools.glob("colmap-*/bin/colmap.exe"))
     return found[-1] if found else None
+
+
+def placing_colmap() -> Path | None:
+    """The COLMAP build that can place photos on the graphics card, if it is there.
+    Kept apart from the one that finds and matches features."""
+    named = os.environ.get("PHOTOGRAMMETRY_PLACING")
+    path = Path(named) if named is not None else (
+        Path(__file__).resolve().parents[3] / "tools/placing-gpu/bin/colmap.exe")
+    return path if path.is_file() else None
+
+
+def place_gpu(pycolmap, program: Path, database, root, sparse) -> dict:
+    """Place all the photos together on the graphics card."""
+    run_colmap(program, [
+        "global_mapper", "--log_target", "stderr", "--database_path", database,
+        "--image_path", root, "--output_path", sparse,
+        "--GlobalMapper.gp_use_gpu", 1, "--GlobalMapper.ba_ceres_use_gpu", 1],
+        lambda i, n: None)
+    return {int(p.parent.name): pycolmap.Reconstruction(str(p.parent))
+            for p in Path(sparse).glob("*/images.bin")}
 
 
 def run_colmap(program: Path, arguments: list, step) -> None:
@@ -134,9 +155,15 @@ def match_pairs(pycolmap, program, job, work, database, pairs, progress) -> None
         progress(min(start + size, len(pairs)))
 
 
+def note(message: str) -> None:
+    """A line for the detailed log: everything printed here is copied into it."""
+    print(message, file=sys.stderr, flush=True)
+
+
 def main(job_file: str) -> None:
     import pycolmap
 
+    pycolmap.logging.logtostderr = True  # COLMAP then says what it is doing
     job = json.loads(Path(job_file).read_text(encoding="utf-8"))
     work = Path(job_file).parent
     database, sparse = work / "database.db", work / "sparse"
@@ -150,6 +177,11 @@ def main(job_file: str) -> None:
     root, images, pairs = job["root"], job["images"], job["pairs"]
 
     program = gpu_colmap()
+    note(f"Photos: {len(images)}. Pairs to compare: {len(pairs)}. Lenses: {len(job['lenses'])}.")
+    for key in ("method", "feature_size", "upscale", "keypoints", "verified", "rematch"):
+        note(f"{key.replace('_', ' ').capitalize():14} = <{job.get(key)}>")
+    note(f"GPS positions  = <{len(job.get('positions') or ())}>")
+    note(f"Features and matching on = <{program if program else 'the processor'}>")
     if program:
         try:
             say(0.0, "Starting the GPU")
@@ -194,8 +226,20 @@ def place(pycolmap, job, database, root, sparse, say=say):
     images = job["images"]
     models = {}
     if job["method"] != "alternative":
-        say(0.70, "Placing the photos (this step has no counter)")
-        models = pycolmap.global_mapping(database, root, sparse)
+        started = time.monotonic()
+        program = placing_colmap() if job.get("options", {}).get("gpu_placing") else None
+        if program:
+            say(0.70, "Placing the photos on the graphics card (this step has no counter)")
+            try:
+                models = place_gpu(pycolmap, program, database, root, sparse)
+            except (OSError, RuntimeError) as error:
+                note(f"Placing on the graphics card failed, using the processor: {error}")
+                shutil.rmtree(sparse, ignore_errors=True)
+                Path(sparse).mkdir(parents=True)
+        if not models:
+            say(0.70, "Placing the photos (this step has no counter)")
+            models = pycolmap.global_mapping(database, root, sparse)
+        note(f"Placing all at once took {time.monotonic() - started:.1f} seconds.")
     best = max(models.values(), key=lambda m: m.num_reg_images(), default=None)
     if best is None or best.num_reg_images() < 0.8 * len(images):
         say(0.72, "Placing the photos one at a time")
@@ -217,6 +261,8 @@ def place(pycolmap, job, database, root, sparse, say=say):
             best = other
     if best is None or best.num_reg_images() < 3:
         raise RuntimeError("The photos could not be tied together. Check that they overlap.")
+    note(f"Placed {best.num_reg_images()} of {len(images)} photos, "
+         f"{best.num_points3D()} tie points.")
     return best
 
 

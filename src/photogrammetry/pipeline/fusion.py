@@ -22,7 +22,10 @@ AROUND = 16  # the most photos each one is compared with
 ENOUGH = 0.03  # of the photo's tie points a photo must share to be compared with it
 AHEAD = 3  # depth maps read from the disk in advance
 SPARE = 900 << 20  # bytes of the card left for the screen and other programs
-ANGLED = 20.0  # degrees from straight down: a photo tilted more than this is an angled one
+ANGLED = 10.0  # degrees from straight down: a photo tilted more than this is an angled one
+# Straight-down photos are the survey when they are at least this share of the set. An oblique
+# flight that takes one straight down with every four angled has 20%.
+STRAIGHT_SHARE = 0.15
 # An angled photo's point is left out if straight-down photos have surface this close to it:
 NEAR_FLAT = 0.25  # metres, the side of the squares of ground looked in (and the ones around)
 NEAR_HIGH = 0.3  # metres above or below
@@ -209,8 +212,8 @@ def join(maps: Path, photos: np.ndarray, centres: np.ndarray, shared: np.ndarray
     photos = np.array([k for k in photos if (maps / f"{int(k)}.dmap").exists()], int)
     around = neighbours(photos, shared, ties)
     angled = {int(k) for k in photos if tilt(maps / f"{int(k)}.dmap") > ANGLED}
-    if len(angled) * 2 >= len(photos):
-        angled = set()  # mostly angled, so they are the survey
+    if len(photos) - len(angled) < STRAIGHT_SHARE * len(photos):
+        angled = set()  # too few look straight down to cover the site, so all are the survey
     todo = [k for k in order(photos, centres) if only is None or k in only]
     todo.sort(key=lambda k: k in angled)  # straight-down first: angled ones fill in
     covered = Covered() if angled else None

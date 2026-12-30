@@ -9,7 +9,7 @@ import numpy as np
 from ezdxf import colors
 from osgeo import ogr, osr
 
-from . import linework
+from . import crs, georef, linework
 from .project import KIND_POINT, KIND_POLYGON, Project
 
 # $INSUNITS codes: 6 metre, 2 international foot, 21 US survey foot.
@@ -69,9 +69,8 @@ def export_shapefile(project: Project, path: str | Path) -> dict[str, int]:
     ogr.UseExceptions()
     path = Path(path)
     srs = None
-    if project.crs.epsg:
-        srs = osr.SpatialReference()
-        srs.ImportFromEPSG(project.crs.epsg)
+    if crs.definition(project.crs):
+        srs = georef.reference(crs.definition(project.crs))
         # The project's unit may not be the zone's own, so describe the unit actually used.
         metres = {"m": 1.0, "ft": 0.3048, "us-ft": 1200 / 3937}[project.crs.unit]
         if srs.IsProjected() and abs(srs.GetLinearUnits() - metres) > 1e-12:

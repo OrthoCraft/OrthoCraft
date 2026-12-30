@@ -8,6 +8,8 @@ from pathlib import Path
 import numpy as np
 from osgeo import gdal, osr
 
+from . import georef
+
 gdal.UseExceptions()
 
 
@@ -129,7 +131,7 @@ class Raster:
 
 
 def write_geotiff(path, array: np.ndarray, west: float, north: float, cell: float,
-                  epsg: int | None, nodata: float | None = None) -> None:
+                  epsg: int | str | None, nodata: float | None = None) -> None:
     """Write (h, w) or (h, w, bands) as a tiled, compressed GeoTIFF with overviews."""
     bands = array[..., None] if array.ndim == 2 else array
     kind = gdal.GDT_Byte if array.dtype == np.uint8 else gdal.GDT_Float32
@@ -138,8 +140,7 @@ def write_geotiff(path, array: np.ndarray, west: float, north: float, cell: floa
         str(path), w, h, count, kind, ["TILED=YES", "COMPRESS=DEFLATE", "BIGTIFF=IF_SAFER"])
     ds.SetGeoTransform((west, cell, 0, north, 0, -cell))
     if epsg:
-        srs = osr.SpatialReference()
-        srs.ImportFromEPSG(epsg)
+        srs = georef.reference(epsg)  # a code, or a WKT
         ds.SetProjection(srs.ExportToWkt())
     for i in range(count):
         band = ds.GetRasterBand(i + 1)

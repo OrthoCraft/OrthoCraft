@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from statistics import median
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QButtonGroup, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+                               QListWidget, QListWidgetItem, QMessageBox, QVBoxLayout, QWidget)
 
 from photogrammetry.core import crs
 from photogrammetry.core.project import UNIT_LABELS, CoordinateSystem, Project
@@ -37,7 +38,11 @@ class CrsPicker(QWidget):
                       if fixes else None)
         self._auto = crs.utm_epsg(*self._near) if fixes else None
         self._unit_chosen = settled or not current.is_local
-        self._epsg = current.epsg
+        self._epsg = crs.definition(current)  # a code, or the WKT of a loaded .prj
+        # Systems outside the State Plane and UTM lists: (code or WKT, name, unit)
+        self._others: list = []
+        if current.wkt or (current.epsg and crs.find(current.epsg) is None):
+            self._others = [(self._epsg, current.name, crs.native_unit(self._epsg))]
 
         box = QVBoxLayout(self)
         box.setContentsMargins(0, 0, 0, 0)
@@ -69,8 +74,10 @@ class CrsPicker(QWidget):
         search = QHBoxLayout()
         self.kind = ChipRow(((SPCS, SPCS), (UTM, UTM)))
         search.addWidget(self.kind)
-        self.search = QLineEdit(placeholderText="Search by name or EPSG code")
+        self.search = QLineEdit(placeholderText="Search by name, or type any EPSG code")
         search.addWidget(self.search, 1)
+        self.load = button("Load .prj\u2026", self._load_prj)
+        search.addWidget(self.load)
         system.body.addLayout(search)
         self.hint = muted()
         system.body.addWidget(self.hint)
@@ -87,19 +94,24 @@ class CrsPicker(QWidget):
         self.vertical.setCurrentText(crs.ORTHOMETRIC if current.is_local else current.vertical)
         row.addWidget(self.vertical, 1)
         datum.body.addLayout(row)
-        self.geoid = QCheckBox("Convert photo heights with GEOID12B (Hawaii)")
-        self.geoid.setChecked(current.geoid == crs.GEOID)
-        self.geoid.setToolTip("GPS heights are above the ellipsoid. This takes off the geoid, so "
-                              "they're close to level heights and the model doesn't lean with "
-                              "the geoid. Held control still sets the final height.")
-        datum.body.addWidget(self.geoid)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Geoid"))
+        self.geoid = QComboBox()
+        self.geoid.setToolTip("GPS heights are above the ellipsoid. A geoid is taken off the photo "
+                              "heights, so they're close to level heights and the model doesn't "
+                              "lean with the geoid. Held control still sets the final height.")
+        row.addWidget(self.geoid, 1)
+        self.add_geoid = button("Import\u2026", self._import_geoid)
+        row.addWidget(self.add_geoid)
+        datum.body.addLayout(row)
+        self._list_geoids(current.geoid)
         box.addWidget(datum)
 
         if not current.is_local:
-            entry = crs.find(current.epsg)
+            entry = crs.find(current.epsg) if current.epsg else None
             if entry:
                 self.kind.setCurrentText(entry.group)
-            (self.known if entry else self.auto).setChecked(True)
+            (self.known if entry or self._others else self.auto).setChecked(True)
         elif settled:
             self.local.setChecked(True)
         else:
@@ -134,10 +146,11 @@ class CrsPicker(QWidget):
 
     def _mode_changed(self) -> None:
         known = self.mode() == KNOWN
-        for w in (self.kind, self.search, self.zones):
+        for w in (self.kind, self.search, self.load, self.zones):
             w.setEnabled(known)
         self.vertical.setEnabled(self.mode() != LOCAL)
         self.geoid.setEnabled(self.mode() != LOCAL)
+        self.add_geoid.setEnabled(self.mode() != LOCAL)
         self._fill()
 
     def _fill(self) -> None:
@@ -149,16 +162,70 @@ class CrsPicker(QWidget):
             words = self.search.text().lower().split()
             shown = list(near or entries)
             shown += [c for c in entries if c.epsg == self._epsg and c not in shown]
-            for c in shown:
-                text = f"{c.name}  (EPSG:{c.epsg}, {UNIT_LABELS[c.unit]})"
+            rows = [(c.epsg, c.name, c.unit) for c in shown]
+            typed = self.search.text().strip().lower().removeprefix("epsg:").strip()
+            if typed.isdigit() and 1024 <= int(typed) <= 999999:
+                # Any code at all, whether or not it is in a list.
+                if int(typed) not in (c.epsg for c in shown):
+                    try:
+                        rows.insert(0, crs.from_code(int(typed)))
+                    except ValueError:
+                        pass
+                words = [typed]
+            rows = self._others + [r for r in rows if r[0] not in (o[0] for o in self._others)]
+            for code, name, unit in rows:
+                where = f"EPSG:{code}" if isinstance(code, int) else "from .prj"
+                text = f"{name}  ({where}, {UNIT_LABELS[unit]})"
                 if all(w in text.lower() for w in words):
                     item = QListWidgetItem(text)
-                    item.setData(Qt.ItemDataRole.UserRole, (c.epsg, c.unit))
+                    item.setData(Qt.ItemDataRole.UserRole, (code, unit))
                     self.zones.addItem(item)
-                    if c.epsg == self._epsg:
+                    if code == self._epsg:
                         self.zones.setCurrentItem(item)
         self.zones.blockSignals(False)
         self._picked()
+
+    def _load_prj(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Load Coordinate System", "",
+                                              "Projection files (*.prj *.wkt);;All files (*)")
+        if path:
+            self.load_prj(path)
+
+    def load_prj(self, path) -> None:
+        try:
+            code, name, unit = crs.from_prj(path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Load .prj", str(exc))
+            return
+        self._others = [(code, name, unit)] + [o for o in self._others if o[0] != code]
+        self._epsg = code
+        self.search.clear()
+        self._fill()
+        if not self._unit_chosen:
+            self.unit.setCurrentIndex(self.unit.findData(unit))
+
+    def _list_geoids(self, chosen: str) -> None:
+        self.geoid.clear()
+        self.geoid.addItem("None", "")
+        for name, (covers, _) in crs.GEOIDS.items():
+            self.geoid.addItem(f"{name} ({covers})", name)
+        for path in crs.imported_geoids():
+            self.geoid.addItem(path.stem, str(path))
+        if chosen and self.geoid.findData(chosen) < 0:  # its file has gone: keep the choice
+            self.geoid.addItem(f"{Path(chosen).stem} (file missing)", chosen)
+        self.geoid.setCurrentIndex(self.geoid.findData(chosen))
+
+    def _import_geoid(self) -> None:
+        kinds = " ".join(f"*{t}" for t in crs.GEOID_TYPES)
+        path, _ = QFileDialog.getOpenFileName(self, "Import Geoid", "", f"Geoid grids ({kinds})")
+        if not path:
+            return
+        try:
+            kept = crs.import_geoid(path)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Import Geoid", str(exc))
+            return
+        self._list_geoids(kept)
 
     def _picked(self) -> None:
         item = self.zones.currentItem()
@@ -193,8 +260,8 @@ class CrsPicker(QWidget):
         if self.mode() == KNOWN:
             epsg = self.zones.currentItem().data(Qt.ItemDataRole.UserRole)[0]
         made = crs.projected(epsg, self.vertical.currentText(), unit)
-        if self.geoid.isChecked() and made.vertical != "Ellipsoid height":
-            made.geoid = crs.GEOID
+        if made.vertical != "Ellipsoid height":
+            made.geoid = self.geoid.currentData()
         return made
 
 

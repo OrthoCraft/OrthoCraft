@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields
 
 # Keypoints image scale: how large a photo is when features are found on it.
-SCALES = ((2.0, "2"), (1.0, "1"), (0.5, "1/2"), (0.25, "1/4"), (0.125, "1/8"))
+SCALES = ((2.0, "2"), (1.0, "1"), (0.75, "3/4"), (0.5, "1/2"), (0.25, "1/4"), (0.125, "1/8"))
 AUTO_KEYPOINTS = 10000
 TEMPLATES = (("grid", "Nadir Grid"), ("oblique", "Oblique Grid"),
              ("corridor", "Large Scale and Corridor"), ("free", "Free Flight or Terrestrial"),
@@ -19,6 +19,9 @@ class CalibrationOptions:
     image_scale: float = 1.0
     keypoints_mode: str = "auto"  # auto, custom
     keypoints: int = AUTO_KEYPOINTS
+    neighbours_mode: str = "auto"  # auto, custom
+    neighbours: int = 24  # nearest photos each one is compared with, when custom
+    gpu_placing: bool = False  # place the photos on the graphics card
     internal: str = "all"  # all, leading, prior, none
     joint_control: bool = True  # solve the lens and the control points together
     external: str = "standard"  # low, standard, high: trust in the GPS positions
@@ -204,7 +207,7 @@ _REFINE = ("internal", "joint_control", "external", "relative_confidence", "auto
            "vertex_conversion")
 _MATCHING = ("use_time", "time_neighbours", "use_triangulation", "use_distance",
              "relative_distance", "use_points", "pairs_per_point", "time_across_cameras")
-_OUTPUT_ONLY = ("export_cameras", "ortho_preview")
+_OUTPUT_ONLY = ("export_cameras", "ortho_preview", "gpu_placing")  # no new run needed
 
 
 def changed_since(project) -> str:
@@ -220,6 +223,8 @@ def changed_since(project) -> str:
         skip |= set(_MATCHING)
     if now.keypoints_mode != "custom":
         skip.add("keypoints")
+    if now.neighbours_mode != "custom":
+        skip.add("neighbours")
     if now.rematch_mode != "custom":
         skip.add("rematch")
     different = {f.name for f in fields(CalibrationOptions)

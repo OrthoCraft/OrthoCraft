@@ -7,6 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
+from photogrammetry.core import detail
 from photogrammetry.core.log import Log
 from photogrammetry.core.project import (KIND_LINE, KIND_POINT, KIND_POLYGON, Feature, Project)
 from photogrammetry.core.raster import Raster
@@ -32,6 +33,7 @@ class AppState(QObject):
     modified_changed = Signal()
     message = Signal(str)
     line_finished = Signal(int)  # its number in the project's lines
+    save_now = Signal()  # processing is about to start, or a job just ended
 
     def __init__(self):
         super().__init__()
@@ -127,7 +129,13 @@ class AppState(QObject):
         if self.path:
             self.log.move(self.path)  # after Save As
         self.log.add(kind, message, opens, closes)
+        detail.write(self.detail_log, [(kind, message)])
         self.log_added.emit()
+
+    @property
+    def detail_log(self) -> Path | None:
+        """Where every step of the processing is written."""
+        return self.log.path.with_name(detail.NAME) if self.log.path else None
 
     def set_modified(self, value: bool = True) -> None:
         self.modified = value

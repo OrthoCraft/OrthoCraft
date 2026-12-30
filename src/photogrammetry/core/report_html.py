@@ -80,7 +80,7 @@ th {{ color: #1f4a32; font-weight: 600; text-align: left; }}
     add(_tiles(project))
     epsg = f" (EPSG:{crs.epsg})" if crs.epsg else ""
     rows = [["Coordinate system", _system(crs, epsg)],
-            ["Vertical datum", escape(georef.vertical_name(crs)) + (f" ({crs.geoid} applied to photo heights)"
+            ["Vertical datum", escape(georef.vertical_name(crs)) + (f" ({escape(crs_mod.geoid_label(crs.geoid))} applied to photo heights)"
                                                         if crs.geoid else "")], ["Unit", u]]
     rows.append(["App version", __version__])
     rows += _dates(project)
@@ -315,6 +315,10 @@ def _settings(project: Project) -> str:
             ["Pipeline", {"standard": "Standard", "alternative": "Alternative",
                           "accurate": "Accurate Geolocation and Orientation"}[o.pipeline]],
             ["Image Scale", dict(SCALES)[o.image_scale]],
+            ["Keypoints", f"{o.max_keypoints:,}"],
+            ["Nearest Neighbours",
+             str(o.neighbours) if o.neighbours_mode == "custom" else "Auto"],
+            ["GPU Placing", "On" if o.gpu_placing else "Off"],
             ["Internals Confidence", {"all": "Low", "leading": "Medium", "prior": "High",
                                       "none": "Fixed"}[o.internal]],
             ["Externals Confidence", external],
@@ -435,19 +439,21 @@ def _shift(project: Project) -> str:
              "height means GPS is higher. Photo positions are recorded in WGS 84 with height above "
              f"the ellipsoid. The project is in {escape(cs.name)}, heights "
              f"{escape(georef.vertical_name(cs))}."]
+    used = project.results.geoid or cs.geoid
+    name = escape(crs_mod.geoid_label(used or crs_mod.GEOID))
     if s.applied:
-        words.append("GEOID12B was on, so the geoid was already taken off the photo heights and "
+        words.append(f"{name} was on, so the geoid was already taken off the photo heights and "
                      "none of the height shift is expected.")
     elif cs.vertical == "Ellipsoid height":
         words.append("Project heights are above the ellipsoid too, so no height shift is expected.")
     elif s.geoid is None:
-        words.append("GEOID12B was off. No geoid height is available here, so the height shift "
+        words.append("No geoid was applied. No geoid height is available here, so the height shift "
                      "isn't judged.")
     else:
-        words.append("GEOID12B was off, so the height shift includes the geoid.")
+        words.append("No geoid was applied, so the height shift includes the geoid.")
     if s.at and s.geoid is not None and cs.vertical != "Ellipsoid height":
         lon, lat = s.at
-        words.append(f"GEOID12B gives {show(s.geoid)} {u} at the middle of the photo positions, "
+        words.append(f"{name} gives {show(s.geoid)} {u} at the middle of the photo positions, "
                      f"{abs(lat):.5f}° {'N' if lat >= 0 else 'S'}, "
                      f"{abs(lon):.5f}° {'E' if lon >= 0 else 'W'}.")
     out.append(_note(" ".join(words)))

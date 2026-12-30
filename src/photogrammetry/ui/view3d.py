@@ -9,8 +9,8 @@ import pyvista as pv
 import vtk
 from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel, QSlider, QSpinBox,
-                               QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QSlider, QSpinBox,
+                               QSplitter, QVBoxLayout, QWidget)
 from pyvistaqt import QtInteractor
 from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
@@ -25,6 +25,7 @@ from .class_tools import ClassTools
 from .camera_controls import Controls, screen_lines
 from .point_card import PointCard
 from .point_markers import PointMarkers
+from .profile_view import Profile
 from .snapping import line_snap
 from .state import TOOL_SELECT, AppState
 from .widgets import Card, ChipRow, button, chip, muted
@@ -112,6 +113,9 @@ class View3D(QWidget):
         self.source.currentIndexChanged.connect(lambda _: self.reload())
         self.source.picked.connect(lambda _: setattr(self, "_picked_tab", True))
         bar.addWidget(self.source)
+        self.profile = Profile(self) if source is None else None
+        if self.profile:
+            bar.addWidget(self.profile.button)
         bar.addStretch(1)
         self.info = muted()
         self.info.setWordWrap(False)
@@ -159,17 +163,15 @@ class View3D(QWidget):
         self.exaggerate.toggled.connect(lambda _: self._draw_points())
         if source is None:
             bar.addWidget(self.exaggerate)
-        self.linework_slot = QHBoxLayout()
-        bar.addLayout(self.linework_slot)
         self.fine_button = chip("Fine Detail")
         self.fine_button.setAutoExclusive(False)
         self.fine_button.toggled.connect(self._show_fine)
         self.fine_panel: FinePanel | None = None
         if source is None:
             bar.addWidget(self.fine_button)
+        self.linework_slot = QHBoxLayout()
+        bar.addLayout(self.linework_slot)
         bar.addWidget(button("Open File…", self._open))
-        for title, name in (("Top", "top"), ("Front", "front"), ("Side", "side"), ("Fit", "fit")):
-            bar.addWidget(button(title, lambda _=False, n=name: self.controls.view(n)))
         for b in self.tools.findChildren(QWidget):
             if hasattr(b, "setCheckable"):
                 b.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # Space belongs to drawing
@@ -193,7 +195,13 @@ class View3D(QWidget):
         self._hover_timer.timeout.connect(self._show_snap)
         self.plotter.renderer.AddObserver("StartEvent", lambda *_: self._update_detail())
         self.plotter.renderer.AddObserver("StartEvent", lambda *_: self._place_info())
-        card.body.addWidget(self.plotter.interactor, 1)
+        self.split = QSplitter(Qt.Orientation.Vertical)  # the profile goes under the view
+        self.split.setChildrenCollapsible(False)
+        self.split.addWidget(self.plotter.interactor)
+        card.body.addWidget(self.split, 1)
+        if self.profile:
+            self.split.addWidget(self.profile.panel)
+        self._add_view_buttons()
         self.cloud_panel = cloud_view.CloudPanel(self.plotter.interactor)
         self.cloud_panel.changed.connect(self._recolor)
         self.cloud_panel.switched.connect(self._hide_classes)
@@ -268,6 +276,8 @@ class View3D(QWidget):
     def _new_project(self):
         self._picked_tab = False
         self.cloud_panel.reset()
+        if self.profile:
+            self.profile.clear()
         if self.card_open:
             self.card.pending = None
             self.close_card()
@@ -288,6 +298,22 @@ class View3D(QWidget):
         self.source.setCurrentIndex(self.source.findData(key))
         self.source.blockSignals(False)
 
+    def _add_view_buttons(self) -> None:
+        """Top, Front, Side and Fit, down the view's top left corner."""
+        self.view_buttons = QFrame(self.plotter.interactor, objectName="cloudview")
+        # The viewer paints straight to the screen: only a window of its own shows over it.
+        self.view_buttons.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        self.view_buttons.setCursor(Qt.CursorShape.ArrowCursor)
+        box = QVBoxLayout(self.view_buttons)
+        box.setContentsMargins(6, 6, 6, 6)
+        box.setSpacing(4)
+        for title, name in (("Top", "top"), ("Front", "front"), ("Side", "side"), ("Fit", "fit")):
+            b = button(title, lambda _=False, n=name: self.controls.view(n))
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # Space belongs to drawing
+            box.addWidget(b)
+        self.view_buttons.adjustSize()
+        self.view_buttons.move(10, 10)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
         QTimer.singleShot(0, self._wrap)
@@ -295,7 +321,10 @@ class View3D(QWidget):
     def _wrap(self) -> None:
         panel = self.row.itemAt(self.row.count() - 1).widget() if self.row.count() > 1 else None
         room = self.width() - (panel.width() if panel and panel.isVisible() else 0) - 60
-        wrap = (self.source.sizeHint().width() + self.tools.sizeHint().width() + 160) > room
+        left = self.source.sizeHint().width()
+        if self.profile:
+            left += self.profile.button.sizeHint().width() + 8
+        wrap = (left + self.tools.sizeHint().width() + 160) > room
         if wrap != self._wrapped:
             self._wrapped = wrap
             (self.second_row if wrap else self.first_row).addWidget(self.tools)
@@ -350,11 +379,13 @@ class View3D(QWidget):
                                   position="upper_left", font_size=10, color=theme.MUTED)
             self._shade()
             self._attach_tools()
+            self._profile_changed()
             return
         model = run_task(self, f"Loading {Path(path).name}", lambda p: _load(path, p))
         if model is None:
             self.cloud_panel.show_for(None)
             self._attach_tools()
+            self._profile_changed()
             return
         self.model = model
         if not self._fixed:
@@ -377,6 +408,11 @@ class View3D(QWidget):
         if stay is not None:
             self.plotter.camera_position = stay
         self._attach_tools()
+        self._profile_changed()
+
+    def _profile_changed(self, keep_view: bool = False) -> None:
+        if self.profile:
+            self.profile.refresh(keep_view)
 
     def _attach_tools(self) -> None:
         if self.tools_3d is not None:
@@ -395,6 +431,7 @@ class View3D(QWidget):
         self.model.version = self._version = getattr(self.model, "version", 0) + 1
         self._depths = (None, None)
         self.plotter.render()
+        self._profile_changed(keep_view=True)
 
     # Control and check points ------------------------------------------------
 
@@ -544,6 +581,7 @@ class View3D(QWidget):
                 "hiddenClasses", cloud_view.hidden_mask(self.cloud_panel.hidden()))
         self._depths = (None, None)  # what is in front has changed
         self.plotter.render()
+        self._profile_changed(keep_view=True)
 
     def _recolor(self) -> None:
         """New colours, keeping the view."""
@@ -925,6 +963,8 @@ class View3D(QWidget):
             self.cloud_panel.place()
         if kind == QEvent.Type.MouseMove and not event.buttons():
             self._hover = event.position()
+            if self.profile:
+                self.profile.hover(event.position())
             if self.state.drawing and not self._hover_timer.isActive():
                 self._hover_timer.start()
         elif kind in (QEvent.Type.Leave, QEvent.Type.Wheel, QEvent.Type.MouseButtonPress):
@@ -1189,6 +1229,8 @@ class View3D(QWidget):
         return self._depth_point(pos)
 
     def _key_press(self, event) -> bool:
+        if event.key() == Qt.Key.Key_Escape and self.profile and self.profile.cancel():
+            return True
         actions = {Qt.Key.Key_Return: self.state.finish, Qt.Key.Key_Enter: self.state.finish,
                    Qt.Key.Key_Space: self.state.finish,
                    Qt.Key.Key_Escape: self.state.cancel,
@@ -1205,6 +1247,13 @@ class View3D(QWidget):
             if button == Qt.MouseButton.LeftButton:
                 self.tools_3d.add_corner(pos)
             return
+        if self.profile and self.profile.open and not self.state.drawing:
+            if button == Qt.MouseButton.LeftButton:  # the two ends of a profile
+                self.profile.click(pos)
+                return
+            if self.profile.started:
+                self.profile.cancel()
+                return
         if button == Qt.MouseButton.RightButton:
             line = self._feature_at(pos) if self.state.tool == TOOL_SELECT else None
             if line is not None and line in self.state.selection:

@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -30,8 +32,10 @@ from ..core.preview import calibration_key
 from ..core import classes, adjust as ba, georef
 from ..core.area import Area, outlines
 from ..core.changes import DENSE_STALE
+from ..core.crs import definition
 from ..core.options import OrthoOptions
 from ..core.project import ROLE_CONTROL, UNITS, Products, Project, Results
+from .. import native
 from . import densesurface, mosaic_edit, outputs
 from .choose import Choice, SmallPhotos, fill_pits
 from .objects import Objects
@@ -126,17 +130,18 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
     overlap = np.zeros(ground.shape, np.float32)
     clear = np.zeros(ground.shape, bool)  # nodes that at least one photo can see
 
+    painter = native.painter()  # None: everything on the processor
     checked: dict[str, tuple] = {}  # what each camera cannot see, kept for later passes
 
     def hide(camera) -> None:
         """Work out what a camera cannot see: hidden itself, and just beside that."""
-        view = _view(camera, ex, ny, ground)
+        view = _view(camera, ex, ny, ground, painter=painter)
         if not view:
             return
         # Every second node is enough to tell, and takes a quarter of the time.
         rows, columns = (slice((part.start + 1) // 2, (part.stop + 1) // 2) for part in view[0])
         blocked = _blocked(camera[3], ex[::2][columns], ny[::2][rows], ground[::2, ::2],
-                           (rows, columns), 2 * STEP * pixel)
+                           (rows, columns), 2 * STEP * pixel, painter)
         # The surface's edge can sit just inside the real eave, so keep a little away.
         behind = ndimage.binary_dilation(blocked)
         close = ndimage.binary_dilation(blocked, iterations=3)
@@ -161,7 +166,7 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
     drawn_on = ground  # the surface, smoother under trees once the photos have been compared
 
     def look(i, camera):
-        view = _view(camera, ex, ny, drawn_on)
+        view = _view(camera, ex, ny, drawn_on, painter=painter)
         if view and dense:
             # A photo whose view of a spot is blocked by a roof or tree hands it to another.
             # It is only marked down, so a spot no photo can see is still filled.
@@ -184,9 +189,10 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
         photos = SmallPhotos(cameras, out, lambda f: progress(0.15 + 0.03 * f, "Comparing the photos"))
         try:
             choice.look(cameras, photos, gains, falloff,
-                        lambda camera, r, c: _view(camera, ex[c], ny[r], ground[r, c], above_ground),
+                        lambda camera, r, c: _view(camera, ex[c], ny[r], ground[r, c], above_ground,
+                                                   painter),
                         lambda i, r, c: hidden_from(cameras[i], (r, c)),
-                        lambda f: progress(0.18 + 0.22 * f, "Comparing the photos"))
+                        lambda f: progress(0.18 + 0.22 * f, "Comparing the photos"), painter)
         finally:
             photos.close()
         drawn_on, tree = choice.ground, choice.tree
@@ -210,11 +216,18 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
     filled = []
     try:
         with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as pool:
-            for i, camera in enumerate(cameras):
-                progress(begin + (0.82 - begin) * i / len(cameras), f"Drawing: photo {i + 1} of {len(cameras)}")
-                view = look(i, camera)
-                if not view:
-                    continue
+            def wanted():
+                # Weights depend on the photos before, so they are worked out in order; only
+                # reading the photos runs ahead.
+                for i, camera in enumerate(cameras):
+                    view = look(i, camera)
+                    if not view:
+                        continue
+                    weighed = weigh(i, view)
+                    if weighed is not None:
+                        yield camera[0], (i, *weighed)
+
+            def weigh(i, view):
                 window, uv, score, seen = view
                 feather = (FEATHER if tree is None
                            else FEATHER + (TREE_FEATHER - FEATHER) * tree[window])
@@ -223,15 +236,21 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
                 weight = np.where(weight > 0.05, weight, 0).astype(np.float32)
                 if things:
                     weight = things.weigh(i, window, weight, seen & trusted[window])
-                if weight.any():
-                    _draw(pool, mosaic, camera, gains[i], window, uv, weight, total[window],
-                          min(coarse, 8), falloff, lit[window])
-                    total[window] += weight
+                if not weight.any():
+                    return None
+                before = total[window].copy()  # what the photos ahead of this one add up to
+                total[window] += weight
+                return window, uv, weight, before
+
+            for (i, window, uv, weight, before), photo in _read_ahead(wanted(), min(coarse, 8)):
+                progress(begin + (0.82 - begin) * i / len(cameras), f"Drawing: photo {i + 1} of {len(cameras)}")
+                _draw(pool, mosaic, photo, gains[i], window, uv, weight, before, falloff,
+                      lit[window], painter)
         if dense and coarse == 1:
             edges = _Edges(surface, ground, tree, total > 0, west, north, pixel)
             edges.draw(cameras, gains, falloff, lit, mosaic,
-                       lambda camera: _view(camera, ex, ny, drawn_on),
-                       lambda f: progress(0.82 + 0.03 * f, "Drawing: roof edges"))
+                       lambda camera: _view(camera, ex, ny, drawn_on, painter=painter),
+                       lambda f: progress(0.82 + 0.03 * f, "Drawing: roof edges"), painter)
         if dense:
             woods = ndimage.binary_dilation(tree > 0, iterations=max(int(1 / (STEP * pixel)), 1))
             filled = _fill_hidden(mosaic, ground, trusted & (overlap > 0) & ~clear & ~woods,
@@ -255,7 +274,7 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
                      () if options.fill_hidden else filled, drawn)
         _replace(unfinished, ortho)
         mosaic_edit.forget(out)
-        _save_filled(out / mosaic_edit.FILLED, filled, corner, pixel / unit, project.crs.epsg,
+        _save_filled(out / mosaic_edit.FILLED, filled, corner, pixel / unit, definition(project.crs),
                      options.fill_hidden)
         wanted = max(results.gsd * options.resolution if options.resolution else options.custom,
                      results.gsd)
@@ -263,6 +282,8 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
             progress(0.97, "Resampling the orthomosaic")
             outputs.resample(ortho, wanted)
     finally:
+        if painter:
+            painter.release()
         del mosaic
         _discard(mosaic_file)
 
@@ -426,8 +447,13 @@ class _Surface:
         return ground.astype(np.float32), trusted.astype(bool)
 
 
-def _blocked(C, east, north, ground, window, spacing: float) -> np.ndarray:
+def _blocked(C, east, north, ground, window, spacing: float, painter=None) -> np.ndarray:
     """Which nodes of the window the surface hides from a camera at C."""
+    if painter:
+        try:
+            return painter.blocked(ground, window, east, north, C, spacing, SIGHT, CLEARANCE)
+        except RuntimeError as exc:  # the card gave up: the processor does this one
+            print(f"Drawing on the processor: {exc}", file=sys.stderr)
     E, N = np.meshgrid(east, north)
     base = ground[window]
     away = np.maximum(np.hypot(C[0] - E, C[1] - N), 1e-6)
@@ -506,10 +532,24 @@ class _Edges:
         self.north = north - (self.rows + 0.5) * pixel
         self.z = self._height(self.grid, self.east, self.north)
 
-    def draw(self, cameras, gains, falloff, lit, mosaic, view, progress) -> None:
+    def draw(self, cameras, gains, falloff, lit, mosaic, view, progress, painter=None) -> None:
         count = len(self.rows)
         if not count:
             return
+        if painter:
+            try:
+                painter.edges_open(self.east, self.north, self.z, self.top, self.out_e, self.out_n,
+                                   lit[self.rows // STEP, self.columns // STEP], self.solid,
+                                   self.surface.low, self.surface.cell)
+                self._each(cameras, view, progress,
+                           lambda camera, i, image, part: self._add_on_card(
+                               painter, camera, gains[i], falloff, image, part))
+                self._paint(mosaic, *painter.edges_read(count))
+                return
+            except RuntimeError as exc:  # out of memory, say: the processor does it all
+                print(f"Drawing roof edges on the processor: {exc}", file=sys.stderr)
+            finally:
+                painter.edges_close()
         colour = np.zeros((count, 3), np.float32)
         total = np.zeros(count, np.float32)
         best = np.full(count, -np.inf, np.float32)  # most straight-down photo that sees it
@@ -554,23 +594,40 @@ class _Edges:
             total[to] = total[to] * keep + share
 
         with ThreadPoolExecutor(min(8, os.cpu_count() or 4)) as pool:
+            def add_all(camera, i, image, part):
+                size = 200_000
+                list(pool.map(lambda s: add(camera, gains[i], image, part[s:s + size]),
+                              range(0, len(part), size)))
+
+            self._each(cameras, view, progress, add_all)
+        self._paint(mosaic, colour, total)
+
+    def _each(self, cameras, view, progress, add) -> None:
+        """add(camera, i, image, pixels) for every photo that sees some of them."""
+        def parts():
             for i, camera in enumerate(cameras):
                 progress(i / len(cameras))
                 found = view(camera)
                 if not found:
                     continue
-                (rows, columns), _, _, seen = found
+                (rows, columns), _, _, _ = found
                 inside = ((self.cell_row >= rows.start) & (self.cell_row < rows.stop - 1)
                           & (self.cell_column >= columns.start)
                           & (self.cell_column < columns.stop - 1))
                 part = np.flatnonzero(np.repeat(inside, STEP * STEP))
-                if not len(part):
-                    continue
-                with Image.open(camera[0]) as picture:
-                    image = np.asarray(picture.convert("RGB"))
-                size = 200_000
-                list(pool.map(lambda s: add(camera, gains[i], image, part[s:s + size]),
-                              range(0, len(part), size)))
+                if len(part):
+                    yield camera[0], (camera, i, part)
+
+        for (camera, i, part), (image, _) in _read_ahead(parts()):
+            add(camera, i, image, part)
+
+    def _add_on_card(self, painter, camera, gain, falloff, image, part) -> None:
+        _, _, R, C, lens = camera
+        painter.photo(image)
+        painter.edges_add(part, C, R, lens, gain, falloff, EDGE, SIGHT, PAST, DROP, FEATHER, UNSEEN,
+                          KNEE)
+
+    def _paint(self, mosaic, colour, total) -> None:
         some = np.flatnonzero(total > 0)
         share = np.clip((FAT - self.near[some]) / FADE, 0, 1)[:, None]
         at = self.rows[some], self.columns[some]
@@ -619,7 +676,7 @@ class _Edges:
         return np.where(top - foot > DROP, np.where(blend > (top + foot) / 2, top, foot), blend)
 
 
-def _view(camera, east, north, ground, level: float | None = None):
+def _view(camera, east, north, ground, level: float | None = None, painter=None):
     """Where one photo sees the coarse grid.
 
     Returns (window, pixel positions, how straight down, which nodes are seen).
@@ -636,6 +693,13 @@ def _view(camera, east, north, ground, level: float | None = None):
     if len(columns) < 2 or len(rows) < 2:
         return None
     window = slice(rows[0], rows[-1] + 1), slice(columns[0], columns[-1] + 1)
+    if painter:
+        try:
+            u, v, score, seen = painter.view(east[window[1]], north[window[0]], ground[window], C,
+                                             R, lens, EDGE, above)
+            return window, np.stack([u, v]), score, seen
+        except RuntimeError as exc:
+            print(f"Drawing on the processor: {exc}", file=sys.stderr)
     E, N = np.meshgrid(east[window[1]], north[window[0]])
     X = np.stack([E - C[0], N - C[1], ground[window] - C[2]], axis=-1)
     at = X @ R.T
@@ -756,20 +820,68 @@ def _stretch(nodes: np.ndarray) -> np.ndarray:
         (h - 1) * STEP, (w - 1) * STEP)
 
 
-def _draw(pool, mosaic, camera, gain, window, uv, weight, total, shrink: int = 1,
-          falloff=(0.0, 0.0), lit=None) -> None:
-    """Blend one photo into the mosaic over its window of nodes."""
-    with Image.open(camera[0]) as picture:
+def _read(path, shrink: int = 1) -> tuple[np.ndarray, int]:
+    """(a photo's pixels, its full width)."""
+    with Image.open(path) as picture:
         full = picture.width
         if shrink > 1:  # JPEGs can be read small, many times faster
             picture.draft("RGB", (picture.width // shrink, picture.height // shrink))
-        image = np.asarray(picture.convert("RGB"))
+        return np.asarray(picture.convert("RGB")), full
+
+
+def _read_ahead(wanted, shrink: int = 1, ahead: int = 3):
+    """For (path, item) pairs, yields (item, _read(path)) in order. The next few photos are
+    opened while this one is being drawn."""
+    with ThreadPoolExecutor(ahead) as readers:
+        waiting = deque()
+        for path, item in wanted:
+            waiting.append((item, readers.submit(_read, path, shrink)))
+            if len(waiting) > ahead:
+                item, photo = waiting.popleft()
+                yield item, photo.result()
+        while waiting:
+            item, photo = waiting.popleft()
+            yield item, photo.result()
+
+
+def _draw(pool, mosaic, photo, gain, window, uv, weight, total, falloff=(0.0, 0.0), lit=None,
+          painter=None) -> None:
+    """Blend one photo, as _read gave it, into the mosaic over its window of nodes."""
+    image, full = photo
     if image.shape[1] != full:
         uv = uv * np.float32(image.shape[1] / full)
     height, width = image.shape[:2]
     centre = np.array([width, height], np.float32) / 2
     size = _CHUNK // STEP
     top, left = window[0].start, window[1].start
+
+    corners = [(r, c) for r in range(0, weight.shape[0] - 1, size)
+               for c in range(0, weight.shape[1] - 1, size)]
+    if painter:
+        try:
+            painter.photo(image)
+        except RuntimeError as exc:
+            print(f"Drawing on the processor: {exc}", file=sys.stderr)
+            painter = None
+
+    def on_card(corner):
+        r, c = corner
+        part = slice(r, r + size + 1), slice(c, c + size + 1)
+        if not weight[part].any():
+            return
+        rows, columns = ((n - 1) * STEP for n in weight[part].shape)
+        at = (slice((top + r) * STEP, (top + r) * STEP + rows),
+              slice((left + c) * STEP, (left + c) * STEP + columns))
+        patch = np.array(mosaic[at])
+        try:
+            painter.blend(patch, weight[part], total[part], uv[0][part], uv[1][part],
+                          np.ones_like(weight[part]) if lit is None else lit[part], STEP, gain,
+                          falloff, KNEE)
+        except RuntimeError as exc:
+            print(f"Drawing on the processor: {exc}", file=sys.stderr)
+            draw(corner)
+        else:
+            mosaic[at] = patch
 
     def draw(corner):
         r, c = corner
@@ -796,9 +908,7 @@ def _draw(pool, mosaic, camera, gain, window, uv, weight, total, shrink: int = 1
         before = mosaic[at].astype(np.float32)
         mosaic[at] = (before + (colour - before) * share + 0.5).astype(np.uint8)
 
-    corners = [(r, c) for r in range(0, weight.shape[0] - 1, size)
-               for c in range(0, weight.shape[1] - 1, size)]
-    list(pool.map(draw, corners))
+    list(pool.map(on_card if painter else draw, corners))
 
 
 def _fill_hidden(mosaic, ground, unseen, around: int) -> list[tuple[int, int, np.ndarray]]:
@@ -838,7 +948,7 @@ def _fill_hidden(mosaic, ground, unseen, around: int) -> list[tuple[int, int, np
     return made
 
 
-def _save_filled(path: Path, filled, corner, cell: float, epsg: int | None, shown: bool) -> None:
+def _save_filled(path: Path, filled, corner, cell: float, epsg: int | str | None, shown: bool) -> None:
     """Keep the outlines of the filled ground, along the pixels' own edges."""
     features = []
     for top, left, fill in filled:

@@ -22,6 +22,7 @@ def reoptimize(state: AppState, parent: QWidget) -> bool:
     if state.processing:
         QMessageBox.information(parent, "Re-optimize", "Wait for processing to finish first.")
         return False
+    state.save_now.emit()
     folder = align.work_folder(state.path)
     state.add_log(INFO, "Re-optimize started.", opens="Re-optimize")
     failed, started = [], time.monotonic()
@@ -41,6 +42,7 @@ def reoptimize(state: AppState, parent: QWidget) -> bool:
         if preview_is_current(state.project):
             state.add_log(INFO, "Made the low resolution preview orthomosaic for the quality report.")
         state.touch(state.products_changed)
+        state.save_now.emit()
         return True
     if failed and not isinstance(failed[0], Cancelled):
         state.add_log(ERROR, explain("Re-optimize", failed[0]), closes="Re-optimize")

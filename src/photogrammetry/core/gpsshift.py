@@ -85,7 +85,7 @@ def assess(project: Project) -> Shift | None:
     if placed:
         at = crs.to_lonlat(cs, *np.mean(placed, axis=0)[:2])
         try:
-            geoid = crs.geoid_height(*at) / unit
+            geoid = crs.geoid_height(*at, r.geoid or cs.geoid or crs.GEOID) / unit
         except ValueError:  # outside the grid, or no grid
             pass
     if cs.vertical == "Ellipsoid height":

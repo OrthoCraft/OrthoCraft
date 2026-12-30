@@ -11,7 +11,7 @@ import numpy as np
 from osgeo import gdal, ogr, osr
 from scipy.interpolate import LinearNDInterpolator
 
-from . import georef
+from . import crs, georef
 from .densereport import sample_raster
 from .project import UNITS, Project
 
@@ -55,8 +55,7 @@ def _system(wkt: str | None, project: Project, vertical: bool = True) -> str:
         return "None in the file"
     found = osr.SpatialReference()
     found.ImportFromWkt(wkt)
-    wanted = osr.SpatialReference()
-    wanted.ImportFromEPSG(project.crs.epsg)
+    wanted = georef.reference(crs.definition(project.crs))
     unit = UNITS[project.crs.unit]
     if abs(wanted.GetLinearUnits() - unit) > 1e-9:  # the project works in another unit
         wanted.SetLinearUnitsAndUpdateParameters(project.crs.unit, unit)
