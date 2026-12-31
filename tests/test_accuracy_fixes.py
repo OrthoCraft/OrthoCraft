@@ -339,3 +339,27 @@ def test_auto_mark_compares_with_photos_facing_the_same_way_first():
 
     cams = {"new": facing(180), "out": facing(0), "back": facing(178), "back2": facing(-175)}
     assert automark._alike_first(cams, "new", ["out", "back", "back2"]) == ["back", "back2", "out"]
+
+
+def test_photo_marks_go_out_and_come_back(tmp_path):
+    from photogrammetry.core import gcp
+    from photogrammetry.core.project import GroundPoint, Photo, Project
+
+    project = Project()
+    project.photos = [Photo(path=str(tmp_path / "flight" / f"{n}.jpg"), width=100, height=80)
+                      for n in "ab"]
+    a, b = (p.path for p in project.photos)
+    point = GroundPoint("101", 0, 0, 0, marks={a: [10.5, 20.25], b: [30.0, 40.0]}, auto=[b])
+    project.points = [point]
+    out = tmp_path / "marks.csv"
+    assert gcp.export_marks(project, out) == 2
+    point.marks, point.auto = {}, []
+    out = out.rename(tmp_path / "marks.txt")
+    out.write_text(out.read_text() + "a.jpg,999,1,1,3.0,x\nz.jpg,101,1,1,3.0,x\n")
+    added, left_out = gcp.import_marks(project, out)
+    assert added == 2 and left_out == ["1 with no such point", "1 with no such photo"]
+    assert point.marks == {a: [10.5, 20.25], b: [30.0, 40.0]} and point.auto == [b]
+
+    # A line without "auto", whose photos were in another folder.
+    out.write_text("a.jpg,101,11.2500,22.5000,3.0000,E:/elsewhere/photos\n")
+    assert gcp.import_marks(project, out) == (1, []) and point.marks[a] == [11.25, 22.5]

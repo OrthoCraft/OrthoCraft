@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from contextlib import closing
 from pathlib import Path
@@ -116,30 +117,91 @@ def extraction_settings(job) -> tuple[int, int]:
     return (size // 2, -1) if upscale else (size, 0)
 
 
-def find_features_gpu(program, job, work, database) -> None:
+# Two finders at once are much quicker up to this size, as most of the time goes on reading
+# the photos. Above it they don't both fit on an 8 GB card and run far slower.
+TWO_AT_ONCE_SIZE = 4096
+TWO_AT_ONCE_PHOTOS = 50
+
+
+def find_features_gpu(program, job, work, database, two=True) -> None:
     images, size = job["images"], extraction_settings(job)
+    two = two and size[1] == 0 and size[0] <= TWO_AT_ONCE_SIZE
     before = 0
     for group, lens in enumerate(job["lenses"]):
         names = [x["name"] for x in images if x["group"] == group]
         if not names:
             continue
-        listing = work / "images.txt"
-        listing.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
+        split = two and len(names) >= TWO_AT_ONCE_PHOTOS
+        half = (len(names) + 1) // 2 if split else len(names)
+        shares = [(names[:half], database, work / "images.txt")]
+        if split:
+            part = work / "part.db"
+            part.unlink(missing_ok=True)
+            shares.append((names[half:], part, work / "images2.txt"))
+        found, failed = [0] * len(shares), []
 
-        def step(i, _, before=before):
-            done = before + i
-            say(0.35 * done / len(images),
-                f"Finding features on the GPU: {done} of {len(images)} photos")
+        def extract(k, names, into, listing, before=before):
+            listing.write_text("".join(f"{n}\n" for n in names), encoding="utf-8")
 
-        run_colmap(program, [
-            "feature_extractor", "--database_path", database, "--image_path", job["root"],
-            "--image_list_path", listing, "--ImageReader.single_camera", 1,
-            "--ImageReader.camera_model", "OPENCV",
-            "--ImageReader.camera_params", ",".join(f"{v:.6f}" for v in lens),
-            "--FeatureExtraction.max_image_size", size[0],
-            "--SiftExtraction.first_octave", size[1],
-            "--SiftExtraction.max_num_features", job["keypoints"]], step)
+            def step(i, _):
+                found[k] = i
+                done = before + sum(found)
+                say(0.35 * done / len(images),
+                    f"Finding features on the GPU: {done} of {len(images)} photos")
+
+            try:
+                run_colmap(program, [
+                    "feature_extractor", "--database_path", into, "--image_path", job["root"],
+                    "--image_list_path", listing, "--ImageReader.single_camera", 1,
+                    "--ImageReader.camera_model", "OPENCV",
+                    "--ImageReader.camera_params", ",".join(f"{v:.6f}" for v in lens),
+                    "--FeatureExtraction.max_image_size", size[0],
+                    "--SiftExtraction.first_octave", size[1],
+                    "--SiftExtraction.max_num_features", job["keypoints"]], step)
+            except (OSError, RuntimeError) as error:
+                failed.append(error)
+
+        threads = [threading.Thread(target=extract, args=(k, *share), daemon=True)
+                   for k, share in enumerate(shares)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if failed and split:
+            note(f"Finding features two at a time failed, doing one at a time: {failed[0]}")
+            database.unlink(missing_ok=True)
+            return find_features_gpu(program, job, work, database, two=False)
+        if failed:
+            raise failed[0]
+        if split:
+            append_photos(database, part)
+            part.unlink(missing_ok=True)
         before += len(names)
+
+
+def append_photos(database: Path, part: Path) -> None:
+    """Add the photos of a second feature database after those of the first, numbered as if
+    one run had done them all. Both were made with the same single camera."""
+    with closing(sqlite3.connect(database)) as db:
+        db.execute("attach database ? as part", (str(part),))
+        camera, = db.execute("select camera_id from images order by image_id desc").fetchone()
+        rig, = db.execute("select rig_id from frames order by frame_id desc").fetchone()
+        last = lambda table, key: db.execute(f"select max({key}) from main.{table}").fetchone()[0] or 0
+        image, frame = last("images", "image_id"), last("frames", "frame_id")
+        prior = last("pose_priors", "pose_prior_id")
+        with db:
+            db.execute("insert into images select image_id + ?, name, ? from part.images",
+                       (image, camera))
+            db.execute("insert into frames select frame_id + ?, ? from part.frames", (frame, rig))
+            db.execute("insert into frame_data select frame_id + ?, data_id + ?, ?, sensor_type "
+                       "from part.frame_data", (frame, image, camera))
+            db.execute("insert into pose_priors select pose_prior_id + ?, corr_data_id + ?, ?, "
+                       "corr_sensor_type, position, position_covariance, gravity, "
+                       "coordinate_system from part.pose_priors", (prior, image, camera))
+            db.execute("insert into keypoints select image_id + ?, rows, cols, data "
+                       "from part.keypoints", (image,))
+            db.execute("insert into descriptors select image_id + ?, type, rows, cols, data "
+                       "from part.descriptors", (image,))
 
 
 def find_features_cpu(pycolmap, job, database) -> None:

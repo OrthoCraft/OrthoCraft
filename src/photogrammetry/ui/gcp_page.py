@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import math
 from pathlib import Path
 
@@ -23,7 +24,7 @@ from photogrammetry.core.project import (ROLE_CHECK, ROLE_CONTROL, ROLE_OFF, ROL
 from photogrammetry.pipeline import align, automark
 
 from . import theme
-from . import actions, control_test
+from . import actions
 from .crs_dialog import CrsDialog
 from .image_marker import ImageMarker
 from .point_card import legend_row
@@ -99,10 +100,6 @@ class GcpPage(QWidget):
         self.reoptimize_button = button("Re-optimize", self.reoptimize, primary=True)
         self.reoptimize_button.setObjectName("blue")
         second.addWidget(self.reoptimize_button)
-        self.test_button = button("Test Control", self.test_control)
-        self.test_button.setToolTip("Leave each control point out in turn, to find one that "
-                                    "disagrees with the rest")
-        second.addWidget(self.test_button)
         self.report_button = button("View Quality Report", self.report_requested.emit)
         self.report_button.hide()  # shown while the calibration matches the marks
         second.addWidget(self.report_button)
@@ -169,7 +166,16 @@ class GcpPage(QWidget):
         self.marker.step.connect(self._step_photo)
         self.marker.ready.connect(self._read_ahead)
         marking.body.addWidget(self.marker, 1)
-        marking.body.addLayout(legend_row())
+        legend = legend_row()
+        legend.addStretch(1)
+        bring = button("Import Marks", self.import_marks)
+        bring.setToolTip("Load a csv or txt marks file onto the points "
+                         "with the same names")
+        legend.addWidget(bring)
+        save = button("Export Marks", self.export_marks)
+        save.setToolTip("Save every point's photo marks as a csv or txt file")
+        legend.addWidget(save)
+        marking.body.addLayout(legend)
         self.live = muted()
         self.live.setTextFormat(Qt.TextFormat.RichText)
         marking.body.addWidget(self.live)
@@ -181,6 +187,10 @@ class GcpPage(QWidget):
         self.clear_auto_button = button("Clear Auto", self.clear_auto)
         self.clear_auto_button.setToolTip("Remove this point's automatic marks, keeping yours")
         below.addWidget(self.clear_auto_button)
+        self.clear_all_button = button("Clear All", self.clear_all)
+        self.clear_all_button.setObjectName("danger")
+        self.clear_all_button.setToolTip("Remove both your marks and the automatic ones")
+        below.addWidget(self.clear_all_button)
         self.show_all = chip("Show All Photos")
         self.show_all.toggled.connect(lambda _: self._show_point())
         below.addWidget(self.show_all)
@@ -314,7 +324,6 @@ class GcpPage(QWidget):
         calibrated = (aligned and self.state.path is not None
                       and align.has_alignment(align.work_folder(self.state.path)))
         self.reoptimize_button.setVisible(calibrated)
-        self.test_button.setVisible(calibrated)
         self._set_view(int(aligned and self.view.currentData() == "errors"))
         self._show_accuracy()
 
@@ -358,23 +367,6 @@ class GcpPage(QWidget):
     def retheme(self) -> None:
         self.refresh()
         self._show_marks()
-
-    def test_control(self) -> None:
-        rows = control_test.run(self.state, self)
-        if rows is None:
-            return
-        window = control_test.ControlTestWindow(rows, self.state.project.crs.unit, self)
-        if window.exec() != QDialog.DialogCode.Accepted or (name := window.point()) is None:
-            return
-        self._select_name(name)
-        if window.action == "off":
-            point = next(p for p in self.state.project.points if p.name == name)
-            self._set_role(point, ROLE_OFF)
-            self.reoptimize()
-        elif window.action in (USE_POSITION, USE_HEIGHT):
-            point = next(p for p in self.state.project.points if p.name == name)
-            self._set_use(point, window.action)
-            self.reoptimize()
 
     def _live_misses(self) -> dict[str, dict[str, float]]:
         """Point name to {photo path: pixels between the mark and the calculated spot}."""
@@ -701,6 +693,7 @@ class GcpPage(QWidget):
             "Find your marked spot in the other photos" if manual >= 2 else
             "Calibrate first, then mark 2 or more photos by hand")
         self.clear_auto_button.setEnabled(bool(point and (point.auto or point.compare)))
+        self.clear_all_button.setEnabled(any(p.marks or p.compare for p in project.points))
         if not point:
             self.live.setText("")
             return
@@ -740,6 +733,69 @@ class GcpPage(QWidget):
                 f"No auto-marks in use on {point.name}; only the comparison circles were cleared.")
         self.state.add_log(INFO, said)
         self.state.touch(self.state.points_changed)
+        self.state.message.emit(said)
+
+    def clear_all(self) -> None:
+        points = self.state.project.points
+        point = self.current_point()
+        total = sum(len(p.marks) for p in points)
+        box = QMessageBox(QMessageBox.Icon.Question, "Clear All Marks",
+                          "Remove your marks and the automatic ones? This can't be undone. "
+                          "Export Marks saves them first.", parent=self)
+        one = None
+        if point is not None and (point.marks or point.compare):
+            one = box.addButton(f"Point {point.name} ({len(point.marks)})",
+                                QMessageBox.ButtonRole.DestructiveRole)
+        every = box.addButton(f"All Points ({total})", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(box.addButton(QMessageBox.StandardButton.Cancel))
+        box.exec()
+        if box.clickedButton() is every:
+            chosen, where = points, "every point"
+        elif one is not None and box.clickedButton() is one:
+            chosen, where = [point], point.name
+        else:
+            return
+        removed = sum(len(p.marks) for p in chosen)
+        for p in chosen:
+            p.marks, p.auto, p.compare = {}, [], {}
+        self._was = None
+        said = f"Removed {removed} photo mark{'' if removed == 1 else 's'} from {where}."
+        self.state.add_log(INFO, said)
+        self.state.touch(self.state.points_changed)
+        self.state.message.emit(said)
+
+    def export_marks(self) -> None:
+        if not any(p.marks for p in self.state.project.points):
+            QMessageBox.information(self, "Export Marks", "No point has a photo mark yet.")
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export Marks", "marks.csv",
+                                              "CSV (*.csv);;Text (*.txt)")
+        if path:
+            try:
+                count = gcp.export_marks(self.state.project, path)
+            except OSError as exc:
+                QMessageBox.critical(self, "Export Marks", str(exc))
+                return
+            self.state.message.emit(f"Exported {count} photo marks to {Path(path).name}")
+
+    def import_marks(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "Import Marks", "",
+                                              "Marks files (*.csv *.txt);;All files (*)")
+        if not path:
+            return
+        try:
+            added, left_out = gcp.import_marks(self.state.project, path)
+        except (OSError, ValueError, csv.Error) as exc:
+            QMessageBox.critical(self, "Import Marks", str(exc))
+            return
+        said = f"Imported {added} photo marks from {Path(path).name}."
+        if left_out:
+            said += " Left out: " + ", ".join(left_out) + "."
+        self.state.add_log(INFO, said)
+        if added:
+            self.state.touch(self.state.points_changed)
+        if left_out or not added:
+            QMessageBox.information(self, "Import Marks", said)
         self.state.message.emit(said)
 
     def _readiness(self, bad: int) -> str:

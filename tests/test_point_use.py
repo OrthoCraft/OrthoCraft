@@ -40,12 +40,6 @@ def test_the_choice_is_saved(tmp_path):
     assert Project.load(tmp_path / "a.pxlc").points[0].use == "position"
 
 
-def test_a_half_left_out_of_test_control_does_not_count():
-    misses = {n: np.array([0.01, 0.0, 0.01]) for n in "abcd"}
-    misses["e"] = np.array([0.2, 0.0, np.nan])
-    assert align.judge(misses, 0.006) == ["e"]
-
-
 def test_the_report_says_why_a_point_is_off_and_has_no_error():
     from photogrammetry.core import report_html
     project = _project()

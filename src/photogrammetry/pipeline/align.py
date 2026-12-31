@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from datetime import datetime
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -44,18 +44,6 @@ CORRIDOR_NEIGHBOURS = 16
 FREE_NEIGHBOURS = 60
 MAX_POINTS = 60_000  # tie points kept for the adjustment
 _CELLS = (8, 6)  # parts of each photo that each want their own tie points
-
-
-@dataclass
-class ControlMiss:
-    """One control point tested against the others, in project units."""
-
-    name: str
-    across: float | None  # None when it has too few marks to test
-    height: float | None
-    position_off: bool
-    height_off: bool
-    use: str = "both"
 
 
 def work_folder(project_path: Path) -> Path:
@@ -530,100 +518,6 @@ def _fit(project: Project, folder: Path, progress) -> SimpleNamespace:
                            block=block, spread=spread, centres=centres, colour=colour,
                            photos=photos, origin=origin, marks=marks, points=points,
                            locate=locate, intersections=intersections)
-
-
-# Testing the control -------------------------------------------------------
-
-LEAST_CONTROL = 4  # leaving one out must still leave three
-
-
-def control_test(project: Project, folder: Path, progress) -> list[ControlMiss]:
-    """Leave each control point out in turn and see where the others put it.
-
-    A point that lands far from its survey value is the odd one out. It pulls its
-    neighbours' misses up with it, so it is set aside and the rest are tested again.
-    """
-    control = [p for p in project.points if p.role == ROLE_CONTROL]
-    enough = [p for p in control if len(p.marks) >= 2]
-    halves = (sum(p.uses_position for p in enough), sum(p.uses_height for p in enough))
-    if max(halves) < LEAST_CONTROL:
-        raise ValueError(f"Test Control needs at least {LEAST_CONTROL} control points, "
-                         "each marked on 2 photos.")
-    fit = _fit(project, folder, lambda f, m: progress(0.3 * f, m))
-    unit = UNITS[project.crs.unit]
-    number = {}  # which block point each control point became
-    for p in enough:
-        at = (np.array([p.e, p.n, p.z]) - fit.origin) * unit
-        number[p.name] = int(fit.block.held_point[np.linalg.norm(fit.block.held_xyz - at, axis=1).argmin()])
-    gsd = _gsd(fit.block) / unit
-    found, aside = {}, []
-    for turn in range(3):
-        trying = [n for n in number if n not in aside]
-        for i, name in enumerate(trying):
-            progress(0.3 + 0.7 * (turn + i / len(trying)) / (turn + 1),
-                     f"Leaving out {name} ({i + 1} of {len(trying)})")
-            out = [number[n] for n in (*aside, name)]
-            off = _left_out(fit, number[name], out) / unit
-            point = next(p for p in enough if p.name == name)
-            # Too few points for a half, or a half this point doesn't use: not tested.
-            if not (point.uses_position and halves[0] >= LEAST_CONTROL):
-                off[:2] = np.nan
-            if not (point.uses_height and halves[1] >= LEAST_CONTROL):
-                off[2] = np.nan
-            found[name] = off
-        worst = judge({n: found[n] for n in trying}, gsd)
-        if not worst or len(trying) <= LEAST_CONTROL:
-            break
-        aside.append(worst[0])
-    limits = limits_for({n: m for n, m in found.items() if n not in aside}, gsd)
-    rows = []
-    for p in control:
-        if p.name not in found:
-            rows.append(ControlMiss(p.name, None, None, False, False))
-            continue
-        across, height = float(np.hypot(*found[p.name][:2])), float(found[p.name][2])
-        rows.append(ControlMiss(p.name, None if np.isnan(across) else across,
-                                None if np.isnan(height) else height, across > limits[0],
-                                abs(height) > limits[1], p.use))
-    return rows
-
-
-def limits_for(misses: dict, gsd: float) -> tuple[float, float]:
-    """How far across and in height a left-out point may land before it is doubted."""
-    values = np.abs(np.array(list(misses.values())))
-    across, height = np.hypot(values[:, 0], values[:, 1]), values[:, 2]
-    median = lambda v: float(np.median(v[np.isfinite(v)])) if np.isfinite(v).any() else 0.0
-    return (max(3.5 * median(across), 5 * gsd), max(3.5 * median(height), 9 * gsd))
-
-
-def judge(misses: dict, gsd: float) -> list[str]:
-    """Names over the limits, the worst first."""
-    limits = limits_for(misses, gsd)
-    over = {n: float(np.fmax(np.hypot(*m[:2]) / limits[0], abs(m[2]) / limits[1]))
-            for n, m in misses.items()}
-    return sorted((n for n, v in over.items() if v > 1), key=lambda n: -over[n])
-
-
-def _left_out(fit, point: int, out: list[int]) -> np.ndarray:
-    """Where the block puts `point` without the survey values of `out`, less its own (metres)."""
-    block = ba.Block(**vars(fit.block))
-    keep = ~np.isin(block.held_point, out)
-    block.held_point = block.held_point[keep]
-    block.held_xyz, block.held_sigma = block.held_xyz[keep], block.held_sigma[keep]
-    block, _ = ba.adjust(block, fit.centres, iterations=30)
-    cam = block.obs_cam[block.obs_point == point]
-    xy = block.obs_xy[block.obs_point == point]
-    seen = ba.triangulate(block.R[cam], block.C[cam], block.lens[block.group[cam]], xy)
-    at = seen[0] if seen else block.X[point]
-    return at - fit.block.held_xyz[list(fit.block.held_point).index(point)]
-
-
-def _gsd(block: ba.Block) -> float:
-    """Ground size of a pixel, metres."""
-    tie = ~np.isin(block.obs_point, block.held_point)
-    ground = block.X[np.unique(block.obs_point[tie])]
-    height = float(np.median(block.C[:, 2]) - np.median(ground[:, 2]))
-    return height / float(block.lens[0, :2].mean())
 
 
 def _tag_sigma(photos, external: str) -> np.ndarray:
