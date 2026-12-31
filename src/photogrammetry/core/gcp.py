@@ -53,8 +53,10 @@ def parse(rows: list[list[str]], order: tuple[str, ...]) -> tuple[list[GroundPoi
     for i, row in enumerate(rows, start=2 if header else 1):
         values = dict(zip(order, row))
         try:
-            p = GroundPoint(values["name"], float(values["e"]), float(values["n"]),
-                            float(values["z"]), description=values.get("description", ""))
+            e, n, z = (float(values[key]) for key in ("e", "n", "z"))
+            if not all(map(math.isfinite, (e, n, z))):
+                raise ValueError("not a finite number")
+            p = GroundPoint(values["name"], e, n, z, description=values.get("description", ""))
         except (KeyError, ValueError):
             problems.append(f"Row {i}: couldn't read coordinates from {', '.join(row)}")
             continue

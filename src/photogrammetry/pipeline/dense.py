@@ -580,17 +580,24 @@ def _to_las(ply, cloud: Path, origin: np.ndarray, unit: float, apart: float = 0.
     header = laspy.LasHeader(point_format=2, version="1.2")
     header.offsets, header.scales = np.floor(origin), [0.001] * 3
     georef.stamp(header, wkt)
-    with laspy.open(cloud, mode="w", header=header) as writer:
-        for points, keep, at in ((points, keep, at) for points, keep in chosen
-                                 for at in range(0, len(points) if keep is None else len(keep),
-                                                 2_000_000)):
-            part = points[at:at + 2_000_000] if keep is None else points[keep[at:at + 2_000_000]]
-            record = laspy.ScaleAwarePointRecord.zeros(len(part), header=header)
-            xyz = part["xyz"].astype(float) / unit + origin
-            record.x, record.y, record.z = xyz.T
-            record.red, record.green, record.blue = (part["rgb"][:, i].astype(np.uint16) * 257
-                                                     for i in range(3))
-            writer.write_points(record)
+    # Written beside the old cloud and swapped in, so a crash leaves the old one whole.
+    made = cloud.with_name(cloud.stem + ".part" + cloud.suffix)
+    try:
+        with laspy.open(made, mode="w", header=header) as writer:
+            for points, keep, at in ((points, keep, at) for points, keep in chosen
+                                     for at in range(0, len(points) if keep is None else len(keep),
+                                                     2_000_000)):
+                part = (points[at:at + 2_000_000] if keep is None
+                        else points[keep[at:at + 2_000_000]])
+                record = laspy.ScaleAwarePointRecord.zeros(len(part), header=header)
+                xyz = part["xyz"].astype(float) / unit + origin
+                record.x, record.y, record.z = xyz.T
+                record.red, record.green, record.blue = (
+                    part["rgb"][:, i].astype(np.uint16) * 257 for i in range(3))
+                writer.write_points(record)
+        os.replace(made, cloud)
+    finally:
+        made.unlink(missing_ok=True)
     del points
     return total
 

@@ -353,6 +353,8 @@ def export(project: Project, source: str | Path, path: str | Path, o: Options, a
         raise ValueError("That file type doesn't suit this layer.")
     if o.compression == "JPEG" and not (o.kind == RGB or o.kind == MULTI and o.bits == 8):
         raise ValueError("JPEG only works with full color pictures.")
+    if is_height:
+        _check_nodata(o)
     if shift is not None:
         with tempfile.TemporaryDirectory() as temp:
             placed = os.path.join(temp, "moved.vrt")
@@ -363,6 +365,19 @@ def export(project: Project, source: str | Path, path: str | Path, o: Options, a
                 turned = (local_bounds(source, shift), dx * shift.scale, dy * shift.scale)
             return _write(job, placed, path, o, area, polygon, progress, is_height, turned)
     return _write(project, source, path, o, area, polygon, progress, is_height, None)
+
+
+def _check_nodata(o) -> None:
+    """The no-data value must be one the file type can hold, or holes would be saved as
+    one number and labelled another."""
+    if o.kind == FLOAT32:  # NaN is a usual mark for holes in these
+        if math.isnan(o.nodata) or abs(o.nodata) <= np.finfo(np.float32).max:
+            return
+        raise ValueError("The no-data value doesn't fit a 32-bit float file.")
+    holds = np.iinfo(np.int16 if o.kind == ELEV16 else np.int32)
+    if not (holds.min <= o.nodata <= holds.max and o.nodata == int(o.nodata)):
+        raise ValueError(f"The no-data value must be a whole number from {holds.min:,} to "
+                         f"{holds.max:,} for this file type, such as -32767.")
 
 
 def _write(project, source, path, o, area, polygon, progress, is_height, turned) -> list[Path]:

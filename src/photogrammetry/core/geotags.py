@@ -7,6 +7,7 @@ Reads a table of positions (for example PPK results) or DJI's timestamp file
 from __future__ import annotations
 
 import csv
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -111,6 +112,9 @@ def _read_table(path, photos):
             for key in ("acc_h", "acc_v"):
                 if values.get(key):
                     setattr(tag, key, float(values[key]))
+            if not all(math.isfinite(v) for v in (tag.alt, tag.acc_h, tag.acc_v)
+                       if v is not None):
+                raise ValueError("not a finite number")
         except (KeyError, ValueError):
             problems.append(f"Couldn't read the position of {photo.name}")
             continue
