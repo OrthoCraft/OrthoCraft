@@ -151,6 +151,9 @@ def _read_mrk(path: Path, photos):
             problems.append(f"No single photo for exposure {number.group(1)}")
             continue
         tag = Geotag(float(lat.group(1)), float(lon.group(1)), float(alt.group(1)))
+        if not (-90 <= tag.lat <= 90 and -180 <= tag.lon <= 180):
+            problems.append(f"{photo.name}: not a latitude and longitude")
+            continue
         std = re.search(r"Ellh,?\s*([\d.]+),\s*([\d.]+),\s*([\d.]+)", line)
         if std:
             north, east, up = (float(v) for v in std.groups())

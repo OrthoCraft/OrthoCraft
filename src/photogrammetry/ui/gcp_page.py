@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QDialog, QFil
                                QMessageBox, QSplitter, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
+from photogrammetry.core.changes import rename_point
 from photogrammetry.core.report import rms_off
 from photogrammetry.core import crs as crs_mod
 from photogrammetry.core import gcp
@@ -421,11 +422,7 @@ class GcpPage(QWidget):
                 self.state.message.emit("Point names must be unique and not empty.")
                 self.refresh()
                 return
-            # Results are keyed by point name.
-            results = self.state.project.results.points
-            if point.name in results:
-                results[text] = results.pop(point.name)
-            point.name = text
+            rename_point(self.state.project, point, text)
         elif col == DESC:
             point.description = text
         self.state.touch(self.state.points_changed)

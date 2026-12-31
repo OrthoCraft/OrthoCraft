@@ -119,7 +119,9 @@ def import_marks(project, path) -> tuple[int, list[str]]:
         raise ValueError("No marks were found. Each line should be: photo, point, x, y.")
     points = {p.name: p for p in project.points}
     whole = {p.path.replace("\\", "/").lower(): p for p in project.photos}
-    short = {_folder_and_name(p.path): p for p in project.photos}
+    short: dict[str, list] = {}
+    for photo in project.photos:
+        short.setdefault(_folder_and_name(photo.path), []).append(photo)
     named: dict[str, list] = {}
     for photo in project.photos:
         named.setdefault(Path(photo.path).name.lower(), []).append(photo)
@@ -129,9 +131,10 @@ def import_marks(project, path) -> tuple[int, list[str]]:
         folder = row[5] if len(row) > 5 else ""
         wanted = (f"{folder}/{file}" if folder else file).replace("\\", "/")
         point = points.get(name)
-        photo = whole.get(wanted.lower()) or short.get(_folder_and_name(wanted))
-        if photo is None:  # moved or renamed folders: the file name will do if only one has it
-            same = named.get(Path(file).name.lower(), [])
+        photo = whole.get(wanted.lower())
+        if photo is None:  # moved or renamed folders: fine if only one photo can be meant
+            same = (short.get(_folder_and_name(wanted))
+                    or named.get(Path(file).name.lower(), []))
             photo = same[0] if len(same) == 1 else None
         if point is None:
             missing["no such point"] += 1

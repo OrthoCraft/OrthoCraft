@@ -27,6 +27,14 @@ def snapshot(project: Project) -> dict:
                      "auto": sorted(Path(k).name for k in p.auto)} for p in project.points}
 
 
+def rename_point(project: Project, point, name: str) -> None:
+    """Rename a point, along with what the calibration keeps under its name."""
+    for kept in (project.results.points, project.results.used):
+        if kept and point.name in kept:
+            kept[name] = kept.pop(point.name)
+    point.name = name
+
+
 def changed_points(project: Project) -> list[tuple[str, int, int]]:
     """(point, marks of mine changed, auto marks changed) for every changed point."""
     used = project.results.used

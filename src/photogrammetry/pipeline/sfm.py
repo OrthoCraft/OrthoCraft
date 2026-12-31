@@ -303,7 +303,9 @@ def main(job_file: str) -> None:
     best = rematch(pycolmap, program, job, work, database, root, best)
 
     say(0.99, "Saving the alignment")
-    save(best, work / "model.npz", images)
+    # Cancel stops this program outright, so the file is written whole and then swapped in.
+    save(best, work / "model.new.npz", images)
+    (work / "model.new.npz").replace(work / "model.npz")
 
 
 def write_positions(pycolmap, database, positions: dict) -> None:
