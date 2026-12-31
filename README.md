@@ -1,8 +1,11 @@
-# Photogrammetry
+# pixelChaser
 
-Desktop software for UAS photos: georeferenced orthomosaic, linework for Civil 3D,
-ground control and accuracy reporting. Currently the user interface only; the
-processing stages are placeholders (`src/photogrammetry/pipeline`).
+Desktop software for UAS photos. It calibrates them against ground control, builds sparse
+and dense point clouds, surface and ground models and a georeferenced orthomosaic, draws
+linework for Civil 3D, measures areas and volumes, and writes an accuracy report.
+Gaussian Splat and Mesh are not built yet.
+
+It is written and tested on Windows with an NVIDIA graphics card.
 
 ## Setup
 
@@ -29,7 +32,7 @@ Use **More > Create sample project** to try every view with simulated data.
 | --- | --- |
 | `src/photogrammetry/core` | Project file, coordinate systems, photo and point import, DXF, report. No Qt. |
 | `src/photogrammetry/ui` | PySide6 interface |
-| `src/photogrammetry/pipeline` | Where the processing stages plug in |
+| `src/photogrammetry/pipeline` | The processing stages |
 
 GPU matching: unpack the official `colmap-x64-windows-cuda.zip` (COLMAP 4.2.1 release on GitHub) into `tools/colmap-4.2.1/`. Without it, feature finding and matching run on the processor.
 

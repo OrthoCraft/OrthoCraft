@@ -15,9 +15,9 @@ from .raster import Raster
 BASE_EDGE, BASE_LOWEST, BASE_LEVEL = "edge", "lowest", "level"
 BASES = (("Ground at the Edges", BASE_EDGE), ("Lowest Edge Point", BASE_LOWEST),
          ("Typed Elevation", BASE_LEVEL))
-MOST_PIXELS = 3000  # along the longer side of the part of the surface model that is read
+STRIP = 1024  # rows of the surface model worked on at a time
 CSV_COLUMNS = ("Name", "Area", "Surface Area", "Perimeter", "Cut", "Fill", "Net", "Base",
-               "Base Elevation", "Area Unit", "Volume Unit")
+               "Base Elevation", "Area Unit", "Volume Unit", "Not Covered %")
 
 
 @dataclass
@@ -62,77 +62,117 @@ def _inside(corners: np.ndarray, rows: int, cols: int) -> np.ndarray:
 
 
 def measure(dsm: str, corners, base: str = BASE_EDGE, level: float = 0.0) -> Measure:
-    """The figures for a closed outline. Without a surface model, only the flat ones."""
+    """The figures for a closed outline. Without a surface model, only the flat ones.
+
+    Every pixel is read, a strip at a time, so a large outline loses no detail."""
     area, around = flat_area(corners)
     found = Measure(area, around)
     if not dsm:
         found.why = "Make the Surface Model to get volumes."
         return found
-    at = np.asarray(corners, float)[:, :2]
     raster = Raster(dsm)
-    pad = 2 * raster.gt[1]
-    bounds = (*(at.min(0) - pad), *(at.max(0) + pad))
-    got = raster.read_values(MOST_PIXELS, bounds)
-    if got is None:
+    west, dx, _, north, _, step_y = raster.gt
+    dy = -step_y
+    corners = np.asarray(corners, float)[:, :2]
+    at = np.c_[(corners[:, 0] - west) / dx, (north - corners[:, 1]) / dy]  # in pixels
+    # The outline's own rows and columns, even where it runs off the surface model.
+    col0, row0 = (int(v) for v in np.floor(at.min(0)) - 1)
+    col1, row1 = (int(v) for v in np.ceil(at.max(0)) + 1)
+    if col1 <= 0 or row1 <= 0 or col0 >= raster.width or row0 >= raster.height:
         found.why = "The outline is off the Surface Model."
         return found
-    z, (west, south, east, north) = got
-    rows, cols = z.shape
-    dx, dy = (east - west) / cols, (north - south) / rows
+    cols = col1 - col0
+    at = at - (col0, row0)
 
-    def pixel(points):
-        return np.c_[(points[:, 0] - west) / dx, (north - points[:, 1]) / dy]
-
-    inside = _inside(pixel(at), rows, cols)
-    known = inside & np.isfinite(z)
-    if not known.any():
-        found.why = "The Surface Model has no heights inside the outline."
-        return found
-    found.missing = 1 - known.sum() / inside.sum()
-
-    # Heights along the outline itself, about one a pixel.
+    # Heights along the outline itself, one a pixel.
     edge = []
     for a, b in zip(at, np.roll(at, -1, 0)):
-        steps = max(2, int(math.hypot(*(b - a)) / max(dx, dy)))
+        steps = max(2, int(math.hypot(*(b - a))))
         edge.append(a + (b - a) * np.arange(steps)[:, None] / steps)
     edge = np.concatenate(edge)
-    spot = np.floor(pixel(edge)).astype(int)
-    heights = z[spot[:, 1].clip(0, rows - 1), spot[:, 0].clip(0, cols - 1)]
+    spot = np.floor(edge).astype(int)
+    heights = np.full(len(edge), np.nan)
+    for top in range(0, row1 - row0, STRIP):
+        here = (spot[:, 1] >= top) & (spot[:, 1] < top + STRIP)
+        if here.any():
+            z = _read(raster, col0, row0 + top, cols, STRIP)
+            heights[here] = z[spot[here, 1] - top, spot[here, 0].clip(0, cols - 1)]
     edge, heights = edge[np.isfinite(heights)], heights[np.isfinite(heights)]
 
-    r, c = np.nonzero(known)
-    top = z[r, c].astype(float)
-    if base == BASE_LEVEL:
-        floor = np.full(len(top), float(level))
-    elif len(heights) < 3:
-        found.why = "The Surface Model has no heights along the outline."
-        return found
-    elif base == BASE_LOWEST:
-        floor = np.full(len(top), float(heights.min()))
-    else:  # a surface stretched across the outline from its edges
-        origin = at[0]
-        here = np.c_[west + (c + 0.5) * dx, north - (r + 0.5) * dy] - origin
-        floor = LinearNDInterpolator(edge - origin, heights)(here)
-        gap = np.isnan(floor)
-        if gap.any():
-            floor[gap] = NearestNDInterpolator(edge - origin, heights)(here[gap])
-
-    cell = found.area / inside.sum()  # shares the exact area among the pixels
-    rise = top - floor
-    found.cut = float(rise[rise > 0].sum() * cell)
-    found.fill = float(-rise[rise < 0].sum() * cell)
-    found.low, found.high = float(floor.min()), float(floor.max())
+    surface = None
+    if base == BASE_EDGE and len(heights) >= 3:  # stretched across the outline from its edges
+        flat = edge * (dx, dy)
+        surface = LinearNDInterpolator(flat, heights), NearestNDInterpolator(flat, heights)
+    no_edges = base != BASE_LEVEL and len(heights) < 3
 
     # Slopes over 10 cm or more, so the roughness of single pixels doesn't add area.
-    step = max(1, round(0.1 / UNITS[_unit(raster)] / dx)) if _unit(raster) else 1
-    coarse = z[::step, ::step].astype(float)
-    if min(coarse.shape) >= 2:
-        down, across = np.gradient(coarse, dy * step, dx * step)
-        steep = np.sqrt(1 + down ** 2 + across ** 2)[inside[::step, ::step]]
-        steep = steep[np.isfinite(steep)]
-        if steep.size:
-            found.surface = float(found.area * steep.mean())
+    unit = _unit(raster)
+    skip = max(1, round(0.1 / UNITS[unit] / dx)) if unit else 1
+    tall = max(STRIP // skip, 1) * skip
+
+    inside_count = known_count = steep_count = 0
+    cut = fill = steep_sum = 0.0
+    low, high = math.inf, -math.inf
+    for top in range(0, row1 - row0, tall):
+        rows = min(tall, row1 - row0 - top)
+        inside = _inside(at - (0, top), rows, cols)
+        if not inside.any():
+            continue
+        # A little of the strips above and below, for the slopes along the joins.
+        above = skip if top else 0
+        z = _read(raster, col0, row0 + top - above, cols, rows + above + skip)
+        coarse = z[::skip, ::skip]
+        if min(coarse.shape) >= 2:
+            down, across = np.gradient(coarse.astype(float), dy * skip, dx * skip)
+            own = slice(above // skip, above // skip + len(range(0, rows, skip)))
+            steep = np.sqrt(1 + down[own] ** 2 + across[own] ** 2)[inside[::skip, ::skip]]
+            steep = steep[np.isfinite(steep)]
+            steep_sum, steep_count = steep_sum + float(steep.sum()), steep_count + steep.size
+        z = z[above:above + rows]
+        known = inside & np.isfinite(z)
+        inside_count += int(inside.sum())
+        r, c = np.nonzero(known)
+        known_count += len(r)
+        if not len(r) or no_edges:
+            continue
+        ground = z[r, c].astype(float)
+        if base == BASE_LEVEL:
+            floor = np.full(len(r), float(level))
+        elif base == BASE_LOWEST:
+            floor = np.full(len(r), float(heights.min()))
+        else:
+            here = np.c_[(c + 0.5) * dx, (r + top + 0.5) * dy]
+            floor = surface[0](here)
+            gap = np.isnan(floor)
+            if gap.any():
+                floor[gap] = surface[1](here[gap])
+        rise = ground - floor
+        cut += float(rise[rise > 0].sum())
+        fill -= float(rise[rise < 0].sum())
+        low, high = min(low, float(floor.min())), max(high, float(floor.max()))
+
+    if not known_count:
+        found.why = "The Surface Model has no heights inside the outline."
+        return found
+    found.missing = 1 - known_count / inside_count
+    if no_edges:
+        found.why = "The Surface Model has no heights along the outline."
+        return found
+    cell = found.area / inside_count  # shares the exact area among the pixels
+    found.cut, found.fill, found.low, found.high = cut * cell, fill * cell, low, high
+    if steep_count:
+        found.surface = found.area * steep_sum / steep_count
     return found
+
+
+def _read(raster: Raster, col: int, row: int, cols: int, rows: int) -> np.ndarray:
+    """Heights of a block of pixels, NaN where there are none, off the model included."""
+    out = np.full((rows, cols), np.nan, np.float32)
+    x0, y0 = max(col, 0), max(row, 0)
+    x1, y1 = min(col + cols, raster.width), min(row + rows, raster.height)
+    if x1 > x0 and y1 > y0:
+        out[y0 - row:y1 - row, x0 - col:x1 - col] = raster.read_block(x0, y0, x1 - x0, y1 - y0)
+    return out
 
 
 def _unit(raster: Raster) -> str | None:
@@ -169,4 +209,5 @@ def export_csv(path, rows: list[tuple[str, str, Measure]], unit: str) -> None:
             level = said(m.low) if m.low == m.high else f"{said(m.low)} to {said(m.high)}"
             writer.writerow([name, said(m.area, area_size), said(m.surface, area_size),
                              said(m.perimeter), said(m.cut, volume_size), said(m.fill, volume_size),
-                             said(m.net, volume_size), base, level, area_unit, volume_unit])
+                             said(m.net, volume_size), base, level, area_unit, volume_unit,
+                             "" if m.cut is None else f"{m.missing:.1%}".rstrip("%")])

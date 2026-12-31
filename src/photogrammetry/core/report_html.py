@@ -583,6 +583,16 @@ def _asprs(project: Project, dense) -> str:
 
 
 def _dense_check(project: Project, dense) -> report.Check:
+    """_cloud_heights, never passing on a cloud older than the calibration."""
+    check = _cloud_heights(project, dense)
+    if not project.settings.get(DENSE_STALE):
+        return check
+    status = report.FAIL if check.status == report.FAIL else report.WARN
+    return report.Check(check.title, status, check.detail + ". Out of date: the calibration "
+                        "changed after this cloud was made")
+
+
+def _cloud_heights(project: Project, dense) -> report.Check:
     """The cloud's heights against the surveyed ones, rated like the check points."""
     unit, gsd = project.crs.unit, project.results.gsd
     rows = densereport.height_rows(project, dense)

@@ -54,6 +54,13 @@ class Raster:
         extent = (gt[0] + x0 * gt[1], gt[3] + y1 * gt[5], gt[0] + x1 * gt[1], gt[3] + y0 * gt[5])
         return (x0, y0, xs, ys), out, extent
 
+    def read_block(self, x: int, y: int, width: int, height: int) -> np.ndarray:
+        """Band 1 at full detail, from a window in pixels, with NaN for nodata."""
+        a = self._ds.GetRasterBand(1).ReadAsArray(x, y, width, height).astype(np.float32)
+        if self.nodata is not None:
+            a[a == np.float32(self.nodata)] = np.nan
+        return a
+
     def read_values(self, max_px: int, bounds=None):
         """Band 1 as float32 with NaN for nodata, plus its extent."""
         win = self._window(bounds or self.bounds, max_px)

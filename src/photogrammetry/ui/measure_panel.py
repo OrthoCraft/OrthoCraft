@@ -7,7 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
                                QListWidget, QListWidgetItem, QMessageBox, QVBoxLayout)
 
 from ..core import volume
@@ -189,11 +189,15 @@ class MeasurePanel(Card):
         key = (repr(m["outline"]), m["base"], m["level"], dsm,
                Path(dsm).stat().st_mtime if dsm else 0)
         if key not in self._figures:
+            # A very large outline is read in full and can take a while.
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
             try:
                 self._figures[key] = volume.measure(dsm, m["outline"], m["base"], m["level"])
             except (RuntimeError, ValueError, OSError, MemoryError) as exc:
                 area, around = volume.flat_area(m["outline"])
                 self._figures[key] = volume.Measure(area, around, why=str(exc))
+            finally:
+                QApplication.restoreOverrideCursor()
         return self._figures[key]
 
     def _show_figures(self) -> None:
