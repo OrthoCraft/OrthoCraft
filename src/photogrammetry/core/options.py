@@ -22,6 +22,8 @@ class CalibrationOptions:
     neighbours_mode: str = "auto"  # auto, custom
     neighbours: int = 24  # nearest photos each one is compared with, when custom
     gpu_placing: bool = False  # place the photos on the graphics card
+    match_cap_mode: str = "auto"  # auto uses every match, custom at most match_cap a pair
+    match_cap: int = 300
     internal: str = "all"  # all, leading, prior, none
     joint_control: bool = True  # solve the lens and the control points together
     external: str = "standard"  # low, standard, high: trust in the GPS positions
@@ -35,8 +37,7 @@ class CalibrationOptions:
     pairs_per_point: int = 5
     time_across_cameras: bool = False
     verified_matching: bool = False
-    rematch_mode: str = "auto"  # auto, custom
-    rematch: bool = True  # for custom: search for more pairs once photos are placed
+    rematch: bool | str = True  # search for more pairs once placed: True, False or "auto"
     auto_itps: bool = False  # tie points where straight edges cross
     relative_confidence: bool = True  # also make a cloud coloured by confidence
     vertex_conversion: bool = False  # marked points that are Off tie photos together
@@ -225,8 +226,8 @@ def changed_since(project) -> str:
         skip.add("keypoints")
     if now.neighbours_mode != "custom":
         skip.add("neighbours")
-    if now.rematch_mode != "custom":
-        skip.add("rematch")
+    if now.match_cap_mode != "custom":
+        skip.add("match_cap")
     different = {f.name for f in fields(CalibrationOptions)
                  if f.name not in skip and getattr(now, f.name) != getattr(before, f.name)}
     # Switching to or from the accurate pipeline only changes how the result is refined.

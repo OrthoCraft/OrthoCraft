@@ -132,6 +132,10 @@ class AppState(QObject):
         detail.write(self.detail_log, [(kind, message)])
         self.log_added.emit()
 
+    def update_log(self, entry, message: str) -> None:
+        self.log.amend(entry, message)
+        self.log_added.emit()
+
     @property
     def detail_log(self) -> Path | None:
         """Where every step of the processing is written."""

@@ -318,6 +318,8 @@ def _settings(project: Project) -> str:
             ["Keypoints", f"{o.max_keypoints:,}"],
             ["Nearest Neighbours",
              str(o.neighbours) if o.neighbours_mode == "custom" else "Auto"],
+            ["Matches per Pair",
+             f"{o.match_cap:,}" if o.match_cap_mode == "custom" else "Auto"],
             ["GPU Placing", "On" if o.gpu_placing else "Off"],
             ["Internals Confidence", {"all": "Low", "leading": "Medium", "prior": "High",
                                       "none": "Fixed"}[o.internal]],
@@ -537,7 +539,8 @@ def _asprs(project: Project, dense) -> str:
     for t, name in ((a.horizontal, "Horizontal"), (a.vertical, "Vertical")):
         if t:
             status = {None: report.NONE, True: report.PASS, False: report.FAIL}[t.meets]
-            tested = {name for name, *_, z in a.rows if t is a.horizontal or z is not None}
+            tested = {name for name, e, _, z in a.rows
+                      if (e if t is a.horizontal else z) is not None}
             why = coverage.of(project, tested)
             if status == report.PASS and why:
                 status = report.WARN
@@ -555,8 +558,8 @@ def _asprs(project: Project, dense) -> str:
     if concerns:
         out.append(_callout("<br>".join(escape(c) for c in concerns)))
     if a.starting:
-        out.append(_callout(f"The survey accuracy of every check point is still the starting value, "
-                            f"{asprs.STARTING:g} {u}. Enter what the survey achieved under Acc. H "
+        out.append(_callout(f"The survey accuracy of every check point is still the value the app "
+                            f"started with. Enter what the survey achieved under Acc. H "
                             "and Acc. V on the Control Points page."))
 
     out.append(_subheading("Errors at the check points"))

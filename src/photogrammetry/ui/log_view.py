@@ -94,8 +94,13 @@ class LogView(QWidget):
             self.text.setHtml("<p style='color:#7b877d'>Processing messages appear here.</p>")
             return
         rows = "".join(self._row(e) for e in self.state.log.entries[-600:])
+        bar = self.text.verticalScrollBar()
+        at, down = bar.value(), bar.value() >= bar.maximum() - 3
         self.text.setHtml(f"<table width='100%' cellspacing='0' cellpadding='4'>{rows}</table>")
-        self._bottom()
+        if down:  # someone reading further up is left there
+            self._bottom()
+        else:
+            bar.setValue(at)
 
     def retheme(self) -> None:
         self.reload()

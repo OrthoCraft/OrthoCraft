@@ -107,6 +107,7 @@ class CalibrationPanel(QWidget):
 
         self.more = QPushButton(objectName="more")
         self.more.setCheckable(True)
+        self.more.setChecked(True)  # open until the user closes it
         self.more.setCursor(Qt.CursorShape.PointingHandCursor)
         self.more.toggled.connect(lambda _: self._enable())
         column.addWidget(self.more)
@@ -128,6 +129,12 @@ class CalibrationPanel(QWidget):
                    "the template. Fewer is faster.")
         self.neighbours = self._number("neighbours", 4, 200)
         self.neighbours_label = self._line(grid, "", self.neighbours)
+        caps = self._segment("match_cap_mode", (("auto", "Auto"), ("custom", "Custom")))
+        self._line(grid, "Matches per Pair", caps,
+                   "The most matches between two photos used to place them. Auto uses all. "
+                   "Fewer places large flights much faster.")
+        self.match_cap = self._number("match_cap", 50, 20000)
+        self.match_cap_label = self._line(grid, "", self.match_cap)
         self.gpu_placing = self._segment("gpu_placing", ON_OFF)
         self.gpu_label = self._line(grid, "GPU Placing", self.gpu_placing,
                                     "Places the photos on the graphics card, which is faster "
@@ -160,13 +167,10 @@ class CalibrationPanel(QWidget):
 
         inner.addWidget(QLabel("<b>Rematch</b>"))
         grid = self._grid(inner)
-        self._line(grid, "Rematch", self._segment("rematch_mode", (("auto", "Auto"),
-                                                                  ("custom", "Custom"))),
-                   "Compares more photos once they are placed. Auto does this only when "
-                   "some photos could not be placed.")
-        self.rematch = self._segment("rematch", ON_OFF)
-        self.rematch_label = self._line(grid, "Rematch Photos", self.rematch,
-                                        "Always rematch. Adds several minutes.")
+        self._line(grid, "Rematch Photos",
+                   self._segment("rematch", (("auto", "Auto"),) + ON_OFF[::-1]),
+                   "Compares more photos once they are placed, which adds several minutes. "
+                   "Auto does it only when some photos could not be placed.")
 
         grid = self._grid(inner)
         self._on_off(grid, "verified_matching", "Verified Matching",
@@ -343,10 +347,10 @@ class CalibrationPanel(QWidget):
             widget.setVisible(o.keypoints_mode == "custom")
         for widget in (self.neighbours_label, self.neighbours):
             widget.setVisible(o.neighbours_mode == "custom")
+        for widget in (self.match_cap_label, self.match_cap):
+            widget.setVisible(o.match_cap_mode == "custom")
         for widget in (self.gpu_label, self.gpu_placing):  # only with the build present
             widget.setVisible(placing_colmap() is not None)
-        for widget in (self.rematch_label, self.rematch):
-            widget.setVisible(o.rematch_mode == "custom")
         self.fixed_warning.setVisible(o.internal == "none")
         for control in self.findChildren(QWidget):
             if isinstance(control, (QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, ChipRow)):

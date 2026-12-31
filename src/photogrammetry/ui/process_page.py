@@ -128,6 +128,7 @@ class ProcessPage(QWidget):
         self._before: tuple | None = None  # the settings as they were when unlocked
         self._task: _Task | None = None
         self._job, self._said, self._warned = "", "", False
+        self._line = None  # the short log's line for the step now running
         self._stop = False
         self._quiet = False  # run by the queue: nobody is there to answer a message box
         self.queue_active = lambda: False
@@ -663,6 +664,7 @@ class ProcessPage(QWidget):
         for problem in problems:
             self.state.add_log(WARNING, problem)
         self._said, self._warned, self._detail = "", False, ""
+        self._line = None
         folder = work_folder(self.state.path)
         self._expected = self._comparable_time() if full else None
         self._started, self._fraction = time.monotonic(), 0.0
@@ -751,16 +753,45 @@ class ProcessPage(QWidget):
         self._fraction = fraction
         step = re.sub(r"[\d,]+( of [\d,]+)?", "#", message)  # one line per step, not per photo
         if step != self._said and message != "Starting":
+            self._close_line()
             self._said = step
             self.state.add_log(INFO, message.rstrip(".") + ".")
-        elif message != self._detail:  # every count goes to the detailed log
-            detail.write(self.state.detail_log, [(INFO, message)])
+            self._line = self.state.log.entries[-1]
+            self._step_began = self._shown = time.monotonic()
+        else:
+            if message != self._detail:  # every count goes to the detailed log
+                detail.write(self.state.detail_log, [(INFO, message)])
+            if step == self._said:
+                self._update_line(message)
         self._detail = message
         self._show_progress(fraction, f"<b>{stage.title}</b><br>{message}")
         self.running_text.setText(f"{int(fraction * 100)}%  {message}")
         self._tick()
         self.progressed.emit(f"{int(fraction * 100)}%")
         self.step_progress.emit(fraction, message)
+
+    def _line_text(self, message: str, tail: str) -> str:
+        spent = time.monotonic() - self._step_began
+        text = message.rstrip(".") + "."
+        if spent >= 60:
+            text += f" {duration(spent)} {tail}."
+        return text
+
+    def _close_line(self) -> None:
+        """The step is over: leave its line with the last count and how long it took."""
+        if self._line is not None:
+            self.state.update_log(self._line, self._line_text(self._detail, "in this step"))
+            self._line = None
+
+    def _update_line(self, message: str) -> None:
+        """Keep the step's line in the short log current: its count, and how long it has run."""
+        now = time.monotonic()
+        if self._line is None:
+            return
+        text = self._line_text(message, "so far")
+        if text != self._line.message and now - self._shown >= 1:
+            self._shown = now
+            self.state.update_log(self._line, text)
 
     def _finished(self, stage, task: _Task, source, snapshot) -> None:
         if task is not self._task:
@@ -772,6 +803,7 @@ class ProcessPage(QWidget):
             self.state.rewriting = False
             self.state.products_changed.emit()
         self.cancel_button.hide()
+        self._close_line()
         job = self._job
         took = duration(time.monotonic() - self._started)
         self._clock.stop()

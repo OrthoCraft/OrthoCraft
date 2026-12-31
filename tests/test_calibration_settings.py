@@ -39,3 +39,26 @@ def test_neighbour_count_sets_the_pairs():
     finally:
         align.crs_mod.photo_position = before
     assert len(few) < len(auto)
+
+
+def test_matches_are_capped_on_a_copy(tmp_path):
+    import sqlite3
+
+    import numpy as np
+
+    from photogrammetry.pipeline import sfm
+
+    database = tmp_path / "database.db"
+    db = sqlite3.connect(database)
+    db.execute("create table two_view_geometries (pair_id integer, rows integer, data blob)")
+    matches = np.array([[9, 9], [1, 2], [7, 0], [3, 3]], "<u4")
+    db.execute("insert into two_view_geometries values (1, 4, ?)", (matches.tobytes(),))
+    db.commit()
+    db.close()
+
+    assert sfm.cap_matches(database, tmp_path / "placing.db", 2) == (4, 2)
+    for path, rows in ((tmp_path / "placing.db", [[1, 2], [3, 3]]), (database, matches.tolist())):
+        db = sqlite3.connect(path)
+        data, = db.execute("select data from two_view_geometries").fetchone()
+        db.close()
+        assert np.frombuffer(data, "<u4").reshape(-1, 2).tolist() == rows

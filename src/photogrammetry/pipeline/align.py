@@ -111,7 +111,7 @@ def run(project: Project, folder: Path, progress) -> tuple[Products, Results]:
            "feature_size": round(longest * options.image_scale), "upscale": options.image_scale > 1,
            "keypoints": options.max_keypoints, "verified": options.verified_matching,
            "method": options.pipeline, "options": asdict(options),
-           "rematch": "auto" if options.rematch_mode == "auto" else options.rematch}
+           "rematch": options.rematch}
     if not job["pairs"]:
         raise ValueError("The matching options pair no photos. Turn more of them on.")
     if options.pipeline == "alternative":
@@ -489,6 +489,11 @@ def _fit(project: Project, folder: Path, progress) -> SimpleNamespace:
     block = ba.Block(R, C, group, lens, X, obs_cam, obs_point, obs_xy, obs_sigma, tags, tag_sigma,
                      shift, shift_sigma, np.array(held, int), np.array(held_xyz).reshape(-1, 3),
                      np.array(held_sigma).reshape(-1, 3), free, trust)
+    first = [photos[int(np.flatnonzero(group == g)[0])] for g in range(len(lens))]
+    block.known_focal = np.array([lenses_mod.known_focal(p) or np.nan for p in first])
+    block.known_sigma = lenses_mod.KNOWN_FOCAL_SIGMA
+    for g in np.flatnonzero(np.isfinite(block.known_focal)):
+        block.lens[g, :2] = block.known_focal[g]
     if accurate:
         block.turns = np.array([_recorded_rotation(p, cs) for p in photos])
     if not options.joint_control and held:  # settle the lens before control joins in

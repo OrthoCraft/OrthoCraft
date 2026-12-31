@@ -94,8 +94,8 @@ class GroundPoint:
     n: float
     z: float
     role: str = ROLE_CONTROL
-    acc_h: float = 0.05
-    acc_v: float = 0.05
+    acc_h: float = 0.02
+    acc_v: float = 0.02
     description: str = ""
     marks: dict[str, list[float]] = field(default_factory=dict)  # photo path -> [px, py]
     auto: list[str] = field(default_factory=list)  # marked photos found by auto-mark

@@ -9,6 +9,7 @@ right, y down and z forward, through the OpenCV lens model
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -17,6 +18,9 @@ from scipy.spatial.transform import Rotation
 
 HUBER = 2.0  # residuals beyond this many sigmas are down-weighted
 TURN_SIGMA = np.radians(3.0)  # how far a recorded camera angle is trusted
+BATCH = 256  # points multiplied together when they are eliminated
+STRIPS = 12  # the site is cut into this many to put neighbouring points together
+THREADS = 4
 
 
 @dataclass
@@ -42,6 +46,9 @@ class Block:
     lens_free: np.ndarray = field(default_factory=lambda: np.ones(9, bool))
     lens_trust: float = 1.0  # smaller holds the lens closer to where it started
     turns: np.ndarray | None = None  # (cameras, 3, 3) recorded rotations, nan where unknown
+    # (lenses,) focal length in pixels known beforehand, nan where not; and how far it may be out
+    known_focal: np.ndarray | None = None
+    known_sigma: float = 0.001  # share of the focal length
 
     def __post_init__(self):
         if self.lens.shape[1] == 8:
@@ -104,12 +111,17 @@ def _jacobians(block: Block):
 class _Priors:
     """What is believed about each lens before looking at the pictures."""
 
-    def __init__(self, lens: np.ndarray, centres: np.ndarray, trust: float = 1.0):
+    def __init__(self, lens: np.ndarray, centres: np.ndarray, trust: float = 1.0,
+                 known: np.ndarray | None = None, known_sigma: float = 0.001):
         self.mean, self.sigma = lens.copy(), np.empty_like(lens)
         for i, (fx, _) in enumerate(zip(lens[:, 0], centres)):
             self.mean[i, 2:4] = centres[i]
             self.sigma[i] = (0.05 * fx, 0.05 * fx, 0.01 * fx, 0.01 * fx, 0.3, 0.3, 0.01, 0.01, 0.3)
         self.sigma *= trust
+        if known is not None:  # photos alone barely tell focal length from flying height
+            for i in np.flatnonzero(np.isfinite(known)):
+                self.mean[i, :2] = known[i]
+                self.sigma[i, :2] = np.minimum(self.sigma[i, :2], known_sigma * known[i])
         # Square pixels: fx and fy may only differ slightly.
         self.square = 0.001 * lens[:, 0]
 
@@ -229,7 +241,45 @@ def _blocks(Jp, count) -> np.ndarray:
     return out
 
 
-def _reduce(Jc, Jp, res, count, damping):
+def _neighbours(X: np.ndarray) -> np.ndarray:
+    """An order of the points in which those near each other come together: along strips."""
+    if not len(X):
+        return np.zeros(0, int)
+    across = X[:, 0] - X[:, 0].min()
+    strip = np.floor(across / (across.max() / STRIPS + 1e-9))
+    return np.lexsort((np.where(strip % 2 == 0, X[:, 1], -X[:, 1]), strip))
+
+
+def _take_away(S: np.ndarray, WV, W, order: np.ndarray, batch: int = BATCH) -> None:
+    """S -= WV W', which is nearly full though each point fills only a few rows of W.
+
+    Points near each other are seen by much the same cameras, so each batch of them
+    is a small full matrix, which multiplies many times faster than sparse ones do."""
+    columns = (3 * order[:, None] + np.arange(3)).ravel()
+    parts = [m.tocsc()[:, columns] for m in (WV, W)]  # each batch is now side by side
+
+    def multiply(start):
+        end = min(start + 3 * batch, len(columns))
+        inside = [slice(m.indptr[start], m.indptr[end]) for m in parts]
+        seen = np.zeros(S.shape[0], bool)
+        for m, held in zip(parts, inside):
+            seen[m.indices[held]] = True
+        rows = np.flatnonzero(seen)
+        place = np.cumsum(seen) - 1  # where each camera row sits in the small matrix
+        full = []
+        for m, held in zip(parts, inside):
+            block = np.zeros((len(rows), end - start))
+            column = np.repeat(np.arange(end - start), np.diff(m.indptr[start:end + 1]))
+            block[place[m.indices[held]], column] = m.data[held]
+            full.append(block)
+        return rows, full[0] @ full[1].T
+
+    with ThreadPoolExecutor(THREADS) as pool:
+        for rows, product in pool.map(multiply, range(0, len(columns), 3 * batch)):
+            S[np.ix_(rows, rows)] -= product  # added in turn, so always the same result
+
+
+def _reduce(Jc, Jp, res, count, damping, order):
     """Eliminate the points, leaving equations for cameras, lens and shift."""
     U = (Jc.T @ Jc).toarray()
     W = (Jc.T @ Jp).tocsr()
@@ -243,8 +293,9 @@ def _reduce(Jc, Jp, res, count, damping):
     unused = np.diag(U) == 0  # columns with nothing to solve for, e.g. a fixed shift
     U[unused, unused] = 1.0
     WV = (W @ Vinv).tocsr()
-    S = U - (WV @ W.T).toarray()
-    return S, gc - WV @ gp, W, Vinv, gp
+    g = gc - WV @ gp
+    _take_away(U, WV, W, order)
+    return U, g, W, Vinv, gp
 
 
 def _moved(block: Block, dc: np.ndarray, dp: np.ndarray) -> Block:
@@ -288,14 +339,15 @@ def _settle(block: Block) -> Block:
 
 def adjust(block: Block, centres: np.ndarray, progress=None, iterations: int = 60):
     """Levenberg-Marquardt. Returns (block, sigma of each camera position and angle)."""
-    priors = _Priors(block.lens, centres, block.lens_trust)
+    priors = _Priors(block.lens, centres, block.lens_trust, block.known_focal, block.known_sigma)
+    order = _neighbours(block.X)
     damping, cost = 1e-4, _cost(block, priors)
     for step in range(iterations):
         if progress:
             progress(step / iterations)
         Jc, Jp, res = _system(block, priors)
         while True:
-            S, g, W, Vinv, gp = _reduce(Jc, Jp, res, len(block.X), damping)
+            S, g, W, Vinv, gp = _reduce(Jc, Jp, res, len(block.X), damping, order)
             dc = np.linalg.solve(S, -g)
             dp = -(Vinv @ (gp + W.T @ dc))
             trial = _settle(_moved(block, dc, dp))
@@ -311,7 +363,7 @@ def adjust(block: Block, centres: np.ndarray, progress=None, iterations: int = 6
             break
 
     Jc, Jp, res = _system(block, priors)
-    S = _reduce(Jc, Jp, res, len(block.X), 0.0)[0]
+    S = _reduce(Jc, Jp, res, len(block.X), 0.0, order)[0]
     free = max(len(res) - (6 * len(block.C) + 3 * len(block.X)), 1)
     sigma0 = float(res @ res) / free
     spread = np.sqrt(np.abs(np.diag(np.linalg.pinv(S, hermitian=True))) * sigma0)

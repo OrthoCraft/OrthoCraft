@@ -190,7 +190,7 @@ def test_lenses_are_told_apart_by_serial_number():
         return Photo("x.jpg", camera=camera, width=8192, height=5460, focal_35=35, serial=serial)
     group, start = lenses.group([photo("camera 1")] * 3)
     assert group == [0, 0, 0] and len(start) == 1
-    assert start[0][0] == pytest.approx(35 / np.hypot(36, 24) * np.hypot(8192, 5460))
+    assert start[0][0] == 8197.0  # the P1 with its 35 mm lens is known
     assert lenses.group([photo("camera 1"), photo("camera 2"), photo("camera 1")])[0] == [0, 1, 0]
     assert lenses.group([photo(""), photo("")])[0] == [0, 0]
     assert lenses.group([photo(""), photo("", "Other")])[0] == [0, 1]
@@ -294,3 +294,48 @@ def test_the_warning_never_changes_or_blocks_the_point(tmp_path):
         assert ok and state.project.features[-1].vertices[0][2] == z
     assert len(state.project.features) == 2
     assert len(said) == 1 and "top or the bottom" in said[0]
+
+
+def test_the_p1_starts_from_its_known_focal_length():
+    p1 = Photo(path="a.jpg", width=8192, height=5460, camera="DJI ZenmuseP1",
+               focal_35=35.0, serial="camera 1")
+    assert lenses.starting(p1)[0] == 8197.0
+    other = Photo(path="b.jpg", width=8192, height=5460, camera="DJI ZenmuseP1",
+                  focal_35=24.0, serial="camera 1")
+    assert lenses.known_focal(other) is None
+
+
+def test_a_running_steps_log_line_is_updated_in_place(tmp_path):
+    from photogrammetry.core.log import INFO, Log
+
+    log = Log(tmp_path / "p.pxlc")
+    log.add(INFO, "Finding features: 1 of 9 photos.")
+    log.amend(log.entries[-1], "Finding features: 9 of 9 photos.")
+    log.add(INFO, "Matching photos.")
+    again = Log(tmp_path / "p.pxlc")
+    assert [e.message for e in again.entries] == ["Finding features: 9 of 9 photos.", "Matching photos."]
+
+
+def test_placing_reports_which_part_it_is_on():
+    from photogrammetry.pipeline import sfm
+
+    heard = []
+    follow = sfm.placing_follower(lambda *a: heard.append(a))
+    for line in ("=== Running track establishment ===", "Established 5 tracks",
+                 "=== Running global positioning ===",
+                 "iter      cost      cost_change  |gradient|",
+                 "  12  2.866004e+01    1.00e+01    1.50e+02   2.11e+01"):
+        follow(line)
+    assert heard == [(2, 4, "linking the matches", None), (3, 4, "positioning the cameras", 0),
+                     (3, 4, "positioning the cameras", 12)]
+
+
+def test_auto_mark_compares_with_photos_facing_the_same_way_first():
+    from photogrammetry.pipeline import automark
+
+    def facing(degrees):
+        c, s = np.cos(np.radians(degrees)), np.sin(np.radians(degrees))
+        return (np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]]), None, None)
+
+    cams = {"new": facing(180), "out": facing(0), "back": facing(178), "back2": facing(-175)}
+    assert automark._alike_first(cams, "new", ["out", "back", "back2"]) == ["back", "back2", "out"]

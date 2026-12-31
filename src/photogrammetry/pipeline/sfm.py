@@ -11,9 +11,11 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -47,18 +49,51 @@ def placing_colmap() -> Path | None:
     return path if path.is_file() else None
 
 
-def place_gpu(pycolmap, program: Path, database, root, sparse) -> dict:
+# (what the program prints, what to call it, whether it counts solver rounds)
+PLACING_PARTS = (("Running rotation averaging", "working out the camera angles", False),
+                 ("Running track establishment", "linking the matches", False),
+                 ("Running global positioning", "positioning the cameras", True),
+                 ("Running iterative bundle adjustment", "adjusting everything together", True))
+
+
+def place_gpu(pycolmap, program: Path, database, root, sparse, part=None) -> dict:
     """Place all the photos together on the graphics card."""
     run_colmap(program, [
         "global_mapper", "--log_target", "stderr", "--database_path", database,
+        "--log_level", 2,  # makes the solver print each round
         "--image_path", root, "--output_path", sparse,
-        "--GlobalMapper.gp_use_gpu", 1, "--GlobalMapper.ba_ceres_use_gpu", 1],
-        lambda i, n: None)
+        "--GlobalMapper.gp_use_gpu", 1, "--GlobalMapper.ba_ceres_use_gpu", 1,
+        # The app's own optimize refines everything again afterwards, so placing does one
+        # adjustment round and adds no points of its own.
+        "--GlobalMapper.ba_num_iterations", 1, "--GlobalMapper.skip_retriangulation", 1,
+        # That round gains most in its first steps, and can creep on for 200.
+        "--GlobalMapper.ba_ceres_max_num_iterations", 50],
+        lambda i, n: None, placing_follower(part or (lambda *a: None)))
     return {int(p.parent.name): pycolmap.Reconstruction(str(p.parent))
             for p in Path(sparse).glob("*/images.bin")}
 
 
-def run_colmap(program: Path, arguments: list, step) -> None:
+# One row of the solver's progress table: round, cost, change in cost, ...
+SOLVER_ROUND = re.compile(r"\s*(\d+)\s+\d\.\d+e[+-]\d+\s+-?\d\.\d+e[+-]\d+\s")
+
+
+def placing_follower(part):
+    """Turns what the placing program prints into part(number, of, name, round)."""
+    now = []
+
+    def heard(line: str) -> None:
+        for number, (marker, name, rounds) in enumerate(PLACING_PARTS, 1):
+            if marker in line:
+                now[:] = [number, len(PLACING_PARTS), name, rounds]
+                part(number, len(PLACING_PARTS), name, 0 if rounds else None)
+                return
+        if now and now[3] and (row := SOLVER_ROUND.match(line)):
+            part(*now[:3], int(row[1]))
+
+    return heard
+
+
+def run_colmap(program: Path, arguments: list, step, heard=None) -> None:
     """Run one COLMAP command, passing each "[i/N]" it prints to step(i, N)."""
     process = subprocess.Popen([str(program), *map(str, arguments)], stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, text=True, encoding="utf-8",
@@ -66,6 +101,8 @@ def run_colmap(program: Path, arguments: list, step) -> None:
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     for line in process.stdout:
         sys.stderr.write(line)  # kept in the log
+        if heard:
+            heard(line)
         counted = re.search(r"\[(\d+)/(\d+)\]", line)
         if counted:
             step(int(counted[1]), int(counted[2]))
@@ -221,24 +258,60 @@ def write_positions(pycolmap, database, positions: dict) -> None:
                 db.write_pose_prior(prior)
 
 
+def cap_matches(database: Path, out: Path, cap: int) -> tuple[int, int]:
+    """A copy of the database with at most cap matches a pair, and the counts before and
+    after. Linking matches into tie points takes far longer the more there are. Those kept
+    join the earliest-numbered points, so neighbouring pairs keep the same ones."""
+    out.unlink(missing_ok=True)
+    before = after = 0
+    with closing(sqlite3.connect(database)) as source, closing(sqlite3.connect(out)) as db:
+        source.backup(db)
+        found = db.execute("select pair_id, rows from two_view_geometries where rows > 0")
+        for pair, rows in found.fetchall():
+            before, after = before + rows, after + min(rows, cap)
+            if rows <= cap:
+                continue
+            data, = db.execute("select data from two_view_geometries where pair_id = ?",
+                               (pair,)).fetchone()
+            matches = np.frombuffer(data, "<u4").reshape(rows, 2)
+            keep = np.sort(np.argsort(matches.max(1), kind="stable")[:cap])
+            db.execute("update two_view_geometries set rows = ?, data = ? where pair_id = ?",
+                       (cap, matches[keep].tobytes(), pair))
+        db.commit()
+    return before, after
+
+
 def place(pycolmap, job, database, root, sparse, say=say):
     """Work out where the photos were taken from."""
     images = job["images"]
     models = {}
     if job["method"] != "alternative":
         started = time.monotonic()
-        program = placing_colmap() if job.get("options", {}).get("gpu_placing") else None
+        options = job.get("options", {})
+        program = placing_colmap() if options.get("gpu_placing") else None
+        used = database
+        if options.get("match_cap_mode") == "custom":
+            say(0.70, "Trimming the matches before placing")
+            used = Path(database).with_name("placing.db")
+            before, after = cap_matches(database, used, options["match_cap"])
+            note(f"Matches per pair = <{options['match_cap']}>: placing with {after} "
+                 f"of {before} matches.")
         if program:
-            say(0.70, "Placing the photos on the graphics card (this step has no counter)")
+            say(0.70, "Placing the photos on the graphics card")
             try:
-                models = place_gpu(pycolmap, program, database, root, sparse)
+                models = place_gpu(
+                    pycolmap, program, used, root, sparse, lambda i, n, name, turn: say(
+                        0.70, f"Placing the photos on the graphics card, part {i} of {n}: {name}"
+                        + ("" if turn is None else f", round {turn}")))
             except (OSError, RuntimeError) as error:
                 note(f"Placing on the graphics card failed, using the processor: {error}")
                 shutil.rmtree(sparse, ignore_errors=True)
                 Path(sparse).mkdir(parents=True)
         if not models:
             say(0.70, "Placing the photos (this step has no counter)")
-            models = pycolmap.global_mapping(database, root, sparse)
+            models = pycolmap.global_mapping(used, root, sparse)
+        if used != database:
+            used.unlink(missing_ok=True)
         note(f"Placing all at once took {time.monotonic() - started:.1f} seconds.")
     best = max(models.values(), key=lambda m: m.num_reg_images(), default=None)
     if best is None or best.num_reg_images() < 0.8 * len(images):

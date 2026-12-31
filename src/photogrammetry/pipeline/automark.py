@@ -229,6 +229,18 @@ def _middle(half: int) -> np.ndarray:
     return np.exp(-(offsets ** 2).sum(axis=-1) / (2 * (half / 2) ** 2))
 
 
+def _alike_first(cams: dict, path: str, clicks: list[str]) -> list[str]:
+    """The clicked photos taken facing most like this one first; otherwise in the given order.
+
+    A photo from a flight line flown the other way shows the target turned round,
+    with other sides of things lit and in view."""
+    def turned(k):
+        apart = (np.trace(cams[k][0] @ cams[path][0].T) - 1) / 2
+        return int(math.degrees(math.acos(float(np.clip(apart, -1, 1)))) // 45)
+
+    return sorted(clicks, key=turned)
+
+
 def _agreed(hits: list) -> np.ndarray | None:
     """One position from several clicked photos' answers, or None if no two agree."""
     if len(hits) == 1:
@@ -292,7 +304,7 @@ def find(project: Project, point: GroundPoint, progress) -> Found:
 
     best_placed = sorted(manual, key=lambda k: off_centre(k, manual[k]))
     progress(0.02, "Reading your marked photos")
-    pictures = {k: _load(k) for k in best_placed[:REFERENCES + 1]}
+    pictures = {k: _load(k) for k in best_placed}
     channel = _contrast(pictures, manual)
 
     def search(candidate, reach=REACH, alike=ALIKE):
@@ -301,7 +313,7 @@ def find(project: Project, point: GroundPoint, progress) -> Found:
             image = _load(path)
         except OSError:
             return path, None, "Photo Can't Be Read"
-        refs = [r for r in best_placed if r in others][:REFERENCES]
+        refs = _alike_first(cams, path, [r for r in best_placed if r in others])[:REFERENCES]
         shapes = {r: _shape(cams[r], cams[path], manual[r], height) for r in refs}
         refs = [r for r in refs if shapes[r] is not None]
 

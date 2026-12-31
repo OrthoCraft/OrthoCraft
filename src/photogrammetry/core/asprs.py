@@ -16,7 +16,8 @@ from .project import ROLE_CHECK, UNITS, GroundPoint, Project
 
 SETTING = "asprs_classes"  # {"h": cm, "v": cm}: the accuracy classes aimed for
 ENOUGH = 30  # check points the standard calls for (7.13)
-STARTING = GroundPoint("", 0, 0, 0).acc_h  # what a point's accuracy is until someone enters it
+# What a point's accuracy is until someone enters it; 0.05 is what older projects started with.
+STARTING = (GroundPoint("", 0, 0, 0).acc_h, 0.05)
 STANDARD = ("ASPRS Positional Accuracy Standards for Digital Geospatial Data, "
             "Edition 2, Version 2 (2024)")
 
@@ -42,7 +43,8 @@ class Tested:
 
 @dataclass
 class Assessment:
-    rows: list[tuple[str, float, float, float | None]]  # point, E, N and Z off, project units
+    # point, E, N and Z off in project units; None for a half the point doesn't use
+    rows: list[tuple[str, float | None, float | None, float | None]]
     horizontal: Tested | None = None
     vertical: Tested | None = None
     from_cloud: bool = False  # heights come from the dense cloud, not the alignment
@@ -108,12 +110,13 @@ def assess(project: Project, cloud: dict[str, float | None] | None = None) -> As
         if cloud is not None:
             height = cloud.get(p.name)
             z = None if height is None or stale or not p.uses_height else height - p.z
-        found.append((p, float(e), float(n), None if z is None or z != z else float(z)))
+        e, n, z = (None if v is None or v != v else float(v) for v in (e, n, z))
+        found.append((p, e, n, z))
     out = Assessment([(p.name, e, n, z) for p, e, n, z in found], from_cloud=cloud is not None,
                      stale_cloud=stale, held=held)
     if not found:
         return out
-    out.starting = all(p.acc_h == p.acc_v == STARTING for p, *_ in found)
+    out.starting = all(p.acc_h == p.acc_v and p.acc_h in STARTING for p, *_ in found)
     target = classes(project)
 
     def tested(points, errors, accuracy, goal) -> Tested:

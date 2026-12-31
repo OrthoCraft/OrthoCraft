@@ -91,3 +91,9 @@ def test_report_section():
     project.results.simulated = True
     assert "tested as required" not in report_html._asprs(project, None)
     assert "Accuracy was not tested" in report_html._asprs(Project(), None)
+
+
+def test_a_height_only_point_does_not_spoil_the_figures():
+    rows = [("1", 0.1, 0.2, 0.3), ("2", -0.1, 0.0, None), ("3", None, None, 0.1)]
+    for _, values in asprs.statistics(rows):
+        assert all(v is None or v == v for v in values)

@@ -44,6 +44,7 @@ class Log:
     def __init__(self, project_path: Path | None = None):
         self.path = log_file(project_path) if project_path else None
         self.entries: list[Entry] = []
+        self._amended = False
         if self.path and self.path.is_file():
             for line in self.path.read_text(encoding="utf-8", errors="replace").splitlines():
                 try:
@@ -54,7 +55,16 @@ class Log:
     def add(self, kind: str, message: str, opens: str = "", closes: str = "") -> None:
         entry = Entry(datetime.now().isoformat(timespec="seconds"), kind, message, opens, closes)
         self.entries.append(entry)
-        self._write([entry])
+        if self._amended:  # a line was updated in place: write them all again
+            self._amended = False
+            self._write(self.entries, "w")
+        else:
+            self._write([entry])
+
+    def amend(self, entry: Entry, message: str) -> None:
+        """Update a running step's line, such as its count. Saved with the next message."""
+        entry.message = message
+        self._amended = True
 
     def move(self, project_path: Path) -> None:
         """The project was saved somewhere else; take the log along."""
