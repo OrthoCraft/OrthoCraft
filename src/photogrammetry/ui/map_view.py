@@ -84,6 +84,7 @@ class MapView(QWidget):
         self._snap: tuple | None = None  # (kind, [e, n, z]) under the cursor
         self._fitted = False
         self.outlining = False  # clicks draw the area of a mosaic edit
+        self.measure = None  # the Measure panel, while clicks draw outlines for it
         self._outline: list = []
         self._closed = False
         self._overlay = None  # (QImage, extent) of the edit being previewed
@@ -151,6 +152,50 @@ class MapView(QWidget):
         self.setCursor(Qt.CursorShape.CrossCursor if on else Qt.CursorShape.ArrowCursor)
         self.update()
 
+    def set_measure(self, panel) -> None:
+        self.measure = panel
+        self.setCursor(Qt.CursorShape.CrossCursor if panel else Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def _measure_click(self, pos: QPointF) -> None:
+        corners = [c[:2] for c in self.measure.corners]
+        if self._closes(corners, pos):
+            self.measure.finish()
+        else:
+            e, n = self.to_world(pos)
+            self.measure.add_corner(e, n, self.state.elevation(e, n))
+
+    def _paint_measure(self, qp) -> None:
+        outlines = [(m["outline"], m["name"], i == self.measure.picked())
+                    for i, m in enumerate(self.measure.saved())]
+        for corners, name, picked in outlines:
+            shape = QPolygonF([self.to_screen(*c[:2]) for c in corners])
+            qp.setBrush(QColor(77, 216, 255, 60) if picked else Qt.BrushStyle.NoBrush)
+            qp.setPen(QPen(QColor(0, 0, 0, 180), 3.5))
+            qp.drawPolygon(shape)
+            qp.setBrush(Qt.BrushStyle.NoBrush)
+            qp.setPen(QPen(QColor("#4dd8ff"), 2.4 if picked else 1.4))
+            qp.drawPolygon(shape)
+            box = shape.boundingRect()
+            _label(qp, box.center() - QPointF(qp.fontMetrics().horizontalAdvance(name) / 2, -4), name)
+        drawn = [c[:2] for c in self.measure.corners]
+        points = [self.to_screen(*c) for c in drawn]
+        if not points:
+            return
+        snapped = self._closes(drawn, self._hover)
+        if self._hover is not None:
+            points.append(points[0] if snapped else self._hover)
+        qp.setBrush(Qt.BrushStyle.NoBrush)
+        for color, width in ((QColor(0, 0, 0, 190), 3.5), (QColor("#4dd8ff"), 1.8)):
+            qp.setPen(QPen(color, width))
+            qp.drawPolyline(QPolygonF(points))
+        qp.setPen(QPen(QColor("black"), 1.2))
+        qp.setBrush(QColor("#4dd8ff"))
+        for p in points[:len(drawn)]:
+            qp.drawEllipse(p, 4, 4)
+        if snapped:
+            self._paint_close(qp, drawn)
+
     def set_filled(self, areas: list) -> None:
         self._filled = areas
         self.update()
@@ -173,6 +218,11 @@ class MapView(QWidget):
             event.accept()
             if event.type() == QEvent.Type.KeyPress:
                 self.cropped.emit(None)
+            return True
+        if self.measure and (undo or event.key() == Qt.Key.Key_Escape):
+            event.accept()
+            if event.type() == QEvent.Type.KeyPress:
+                self.measure.step_back() if undo else self.measure.escape()
             return True
         if not self.outlining or not (undo or event.key() == Qt.Key.Key_Escape):
             return False
@@ -397,6 +447,8 @@ class MapView(QWidget):
             self._paint_snap(qp)
         if self.outlining:
             self._paint_outline(qp)
+        if self.measure:
+            self._paint_measure(qp)
         if self.locating:
             self._paint_local(qp)
         if self._raster is not None:
@@ -744,7 +796,7 @@ class MapView(QWidget):
             if event.button() == Qt.MouseButton.LeftButton and not self.crop_points:
                 self._box = QRectF(event.position(), event.position())
             return
-        if self.outlining:
+        if self.outlining or self.measure:
             return
         if (self.linework and self.state.tool == TOOL_SELECT
                 and event.button() == Qt.MouseButton.LeftButton):
@@ -788,6 +840,7 @@ class MapView(QWidget):
             self.cursor_moved.emit(f"E {e:,.{d}f}   N {n:,.{d}f}"
                                    + ("" if z is None else f"   Z {z:,.{d}f}"))
         if self._dragging or self.state.draft or had != self._snap or self.crop_points or (
+                self.measure and self.measure.corners) or (
                 self.outlining and self._outline and not self._closed):
             self.update()
 
@@ -808,6 +861,13 @@ class MapView(QWidget):
         if self._moved:
             self._snap = None
         self._dragging = False
+        if self.measure:
+            if click and event.button() == Qt.MouseButton.LeftButton and not self._doubled:
+                self._measure_click(event.position())
+            elif click and event.button() == Qt.MouseButton.RightButton:
+                self.measure.finish()
+            self._doubled = False
+            return
         if self.outlining:
             if click and event.button() == Qt.MouseButton.LeftButton:
                 self._outline_click(event.position())
@@ -931,6 +991,10 @@ class MapView(QWidget):
             return
         if self.outlining or self.locating:
             return
+        if self.measure:
+            self._doubled = True
+            self.measure.finish()
+            return
         if self.linework and self.state.drawing and event.button() == Qt.MouseButton.LeftButton:
             self._doubled = True
             self.state.finish()
@@ -954,6 +1018,12 @@ class MapView(QWidget):
             elif key == Qt.Key.Key_Backspace and self.crop_points:
                 self.crop_points.pop()
                 self.update()
+            return
+        if self.measure:
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.measure.finish()
+            elif key == Qt.Key.Key_Backspace:
+                self.measure.step_back()
             return
         if self.outlining:
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):

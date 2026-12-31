@@ -23,6 +23,7 @@ from .fine_panel import FinePanel
 from . import cloud_view, theme
 from .class_tools import ClassTools
 from .camera_controls import Controls, screen_lines
+from .measure_panel import MeasurePanel
 from .point_card import PointCard
 from .point_markers import PointMarkers
 from .profile_view import Profile
@@ -169,6 +170,14 @@ class View3D(QWidget):
         self.fine_panel: FinePanel | None = None
         if source is None:
             bar.addWidget(self.fine_button)
+        self.measure_button = chip("Measure")
+        self.measure_button.setAutoExclusive(False)
+        self.measure_button.setToolTip("Area and volume inside an outline you draw.")
+        self.measure_button.toggled.connect(self._measure)
+        self.measure: MeasurePanel | None = None  # made when first opened
+        self._measure_actors: list = []
+        if source is None:
+            bar.addWidget(self.measure_button)
         self.linework_slot = QHBoxLayout()
         bar.addLayout(self.linework_slot)
         bar.addWidget(button("Open File…", self._open))
@@ -187,7 +196,8 @@ class View3D(QWidget):
             self.plotter, points=self._grabbable, surface=self._under_cursor,
             clicked=self._clicked,
             key=self._key_press, may_center=lambda: not self.state.drawing,
-            double_clicked=self.state.finish)
+            double_clicked=lambda: self.measure.finish() if self.measuring
+            else self.state.finish())
         self.controls.frame = self._frame
         self._shade()
         self.plotter.interactor.installEventFilter(self)
@@ -329,6 +339,70 @@ class View3D(QWidget):
             self._wrapped = wrap
             (self.second_row if wrap else self.first_row).addWidget(self.tools)
 
+    # Measuring -----------------------------------------------------------
+
+    def _measure(self, on: bool) -> None:
+        if on and self.measure is None:
+            self.measure = MeasurePanel(self.state)
+            self.measure.changed.connect(self._draw_measure)
+            self.measure.dismissed.connect(lambda: self.measure_button.setChecked(False))
+            self.row.addWidget(self.measure)
+        if self.measure is None:
+            return
+        if on:
+            self.measure.open()
+            self.plotter.interactor.setFocus()
+        else:
+            self.measure.hide()
+        self._draw_measure()
+        QTimer.singleShot(0, self._wrap)
+
+    @property
+    def measuring(self) -> bool:
+        return self.measure is not None and self.measure_button.isChecked()
+
+    def _measure_click(self, pos: QPointF) -> None:
+        corners = self.measure.corners
+        if len(corners) >= 3:  # back on the first corner closes the outline
+            first = self._project(self._local(corners[:1]) + self.model.origin)[0]
+            if np.hypot(first[0] - pos.x(), first[1] - pos.y()) <= geometry.SNAP_END:
+                self.measure.finish()
+                return
+        at = self.place_at(pos, corners[-1][2] if corners else None)
+        if at is not None:
+            self.measure.add_corner(*at)
+
+    def _draw_measure(self) -> None:
+        for actor in self._measure_actors:
+            self._top.RemoveActor(actor)
+        self._measure_actors = []
+        if self.model is None:
+            return
+        top = self._top_layer()
+        if self.measuring:
+            def add(mesh, color, **style):
+                actor = pv.Actor(mapper=pv.DataSetMapper(mesh))
+                actor.prop.color, actor.prop.lighting = color, False
+                for name, value in style.items():
+                    setattr(actor.prop, name, value)
+                actor.SetPickable(False)
+                top.AddActor(actor)
+                self._measure_actors.append(actor)
+
+            for i, m in enumerate(self.measure.saved()):
+                ring = self._local([*m["outline"], m["outline"][0]])
+                add(pv.lines_from_points(ring), "#4dd8ff",
+                    line_width=4 if i == self.measure.picked() else 2,
+                    render_lines_as_tubes=True)
+            drawn = self.measure.corners
+            if drawn:
+                points = self._local(drawn)
+                if len(points) > 1:
+                    add(pv.lines_from_points(points), "#4dd8ff", line_width=3,
+                        render_lines_as_tubes=True)
+                add(pv.PolyData(points), "#4dd8ff", point_size=11, render_points_as_spheres=True)
+        self.plotter.render()
+
     # Model ---------------------------------------------------------------
 
     def _path(self) -> str:
@@ -403,6 +477,7 @@ class View3D(QWidget):
         self._draw_points()
         self._shade()
         self._draw_linework()
+        self._draw_measure()
         self.controls.view("fit")
         self._drawn = path
         if stay is not None:
@@ -1229,7 +1304,15 @@ class View3D(QWidget):
         return self._depth_point(pos)
 
     def _key_press(self, event) -> bool:
-        if event.key() == Qt.Key.Key_Escape and self.profile and self.profile.cancel():
+        if self.measuring:
+            keys = {Qt.Key.Key_Return: self.measure.finish, Qt.Key.Key_Enter: self.measure.finish,
+                    Qt.Key.Key_Space: self.measure.finish, Qt.Key.Key_Escape: self.measure.escape,
+                    Qt.Key.Key_Backspace: self.measure.step_back}
+            if event.key() in keys:
+                keys[event.key()]()
+                return True
+        if (event.key() == Qt.Key.Key_Escape and self.profile and not self.state.drawing
+                and self.profile.leave()):
             return True
         actions = {Qt.Key.Key_Return: self.state.finish, Qt.Key.Key_Enter: self.state.finish,
                    Qt.Key.Key_Space: self.state.finish,
@@ -1242,6 +1325,12 @@ class View3D(QWidget):
 
     def _clicked(self, pos: QPointF, button, modifiers=None) -> None:
         if self.model is None:
+            return
+        if self.measuring:
+            if button == Qt.MouseButton.LeftButton:
+                self._measure_click(pos)
+            else:
+                self.measure.finish()
             return
         if self.tools_3d is not None and self.tools_3d.drawing:  # corners of an area
             if button == Qt.MouseButton.LeftButton:

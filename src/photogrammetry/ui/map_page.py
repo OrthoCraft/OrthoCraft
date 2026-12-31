@@ -18,6 +18,7 @@ from .color_panel import TITLE, ColorPanel
 from .export_window import ExportWindow
 from .local_panel import LocalPanel
 from .map_view import MapView, to_qimage
+from .measure_panel import MeasurePanel
 from .mosaic_panel import MosaicPanel
 from .state import AppState
 from .widgets import Card, ChipRow, button, chip
@@ -89,6 +90,10 @@ class MapPage(QWidget):
         self.edit_button = chip("Edit Mosaic")
         self.edit_button.setToolTip("Redraw part of the orthomosaic from a photo you pick.")
         bar.addWidget(self.edit_button)
+        self.measure_button = chip("Measure")
+        self.measure_button.setAutoExclusive(False)
+        self.measure_button.setToolTip("Area and volume inside an outline you draw.")
+        bar.addWidget(self.measure_button)
         self.local_button = chip("Local Coordinates")
         self.local_button.setAutoExclusive(False)
         self.local_button.setCheckable(True)
@@ -131,6 +136,11 @@ class MapPage(QWidget):
         self.editor = MosaicPanel(state, self.map)
         self.editor.hide()
         middle.addWidget(self.editor)
+        self.measure = MeasurePanel(state)
+        self.measure.changed.connect(self.map.update)
+        self.measure.dismissed.connect(lambda: self.measure_button.setChecked(False))
+        middle.addWidget(self.measure)
+        self.measure_button.toggled.connect(self._measure)
         self.local = LocalPanel(state, self.map)
         self.local.hide()
         row.addWidget(self.local)  # its own card beside the view, as Linework is
@@ -139,6 +149,8 @@ class MapPage(QWidget):
         self.local_button.toggled.connect(self._local)
         for other in (self.color_button, self.edit_button):  # they share the right side
             other.toggled.connect(lambda on: on and self.local_button.setChecked(False))
+        for other in (self.color_button, self.edit_button, self.local_button, self.bounds_button):
+            other.toggled.connect(lambda on: on and self.measure_button.setChecked(False))
         card.body.addLayout(middle, 1)
         state.project_replaced.connect(self.reload)
         state.products_changed.connect(self.reload)
@@ -199,6 +211,19 @@ class MapPage(QWidget):
         words = ("Area outlined. Draw another, or go back." if self._count() > self._outlines else
                  "Click around the ground you want, then press Enter to close the outline.")
         self.banner_text.setText(f"<b>{words}</b>" + (f"<br>{self._kind}" if self._kind else ""))
+
+    def _measure(self, on: bool) -> None:
+        if on:
+            for other in (self.color_button, self.edit_button, self.local_button):
+                other.setChecked(False)
+            if self.bounds_button.isChecked():
+                self.bounds_button.setChecked(False)
+                self._draw_bounds(False)
+            self.measure.open()
+            self.map.setFocus()
+        else:
+            self.measure.hide()
+        self.map.set_measure(self.measure if on else None)
 
     def _edit(self, on: bool) -> None:
         if on and not self.editor.open():
@@ -338,6 +363,9 @@ class MapPage(QWidget):
         self.local_button.setEnabled(placeable)
         if not placeable:
             self.local_button.setChecked(False)
+        self.measure_button.setEnabled(raster is not None)
+        if raster is None:
+            self.measure_button.setChecked(False)
         self.edit_button.setEnabled(
             imagery and self.source.currentData() == "orthomosaic"
             and self.state.project.results.model is not None)

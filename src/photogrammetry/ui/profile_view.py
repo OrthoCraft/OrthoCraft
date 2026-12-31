@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import vtk
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PySide6.QtWidgets import (QApplication, QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel,
                                QSizePolicy, QVBoxLayout, QWidget)
 
@@ -312,6 +312,8 @@ class Profile(QObject):
         self.button.toggled.connect(self._show)
         self.panel = Panel()
         self.panel.hide()
+        escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self.panel, self.leave)
+        escape.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)  # popped out too
         self.panel.closed.connect(lambda: self.button.setChecked(False))
         self.panel.band.valueChanged.connect(lambda _: self.refresh(keep_view=True))
         self.panel.tall.currentIndexChanged.connect(self._stretch)
@@ -414,6 +416,14 @@ class Profile(QObject):
             return False
         self._empty()
         self._say(HINT)
+        return True
+
+    def leave(self) -> bool:
+        """Esc: out of Profile, line and all. False if it wasn't on."""
+        if not self.open:
+            return False
+        self._empty()
+        self.button.setChecked(False)
         return True
 
     def _say(self, text: str):

@@ -18,6 +18,7 @@ from photogrammetry.core import sample
 from photogrammetry.core.preview import full_is_current
 from photogrammetry.core.project import (KIND_POINT, KIND_POLYGON, OLD_SUFFIX, PROJECT_SUFFIX,
                                         Project)
+from photogrammetry.pipeline import STAGES
 
 from . import actions, recent, theme
 from .gcp_page import GcpPage
@@ -54,6 +55,10 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.nav = SideNav(PAGES)
         self.sub_nav = SubNav(SECTIONS)
+        for stage in STAGES:
+            if not stage.run:  # not built yet
+                self.sub_nav.buttons[stage.key].setEnabled(False)
+                self.sub_nav.buttons[stage.key].setToolTip("Not built yet.")
         self.nav.insert_below(PAGES.index("Processing"), self.sub_nav)
 
         self.photos_page = PhotosPage(self.state)
