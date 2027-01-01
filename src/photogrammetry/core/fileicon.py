@@ -12,7 +12,9 @@ from pathlib import Path
 from .project import PROJECT_SUFFIX
 
 ICON = Path(__file__).resolve().parent.parent / "resources" / "project-file.ico"
-RUN = Path(__file__).resolve().parents[3] / "run.cmd"  # sets up the environment first
+ROOT = Path(__file__).resolve().parents[3]
+PYTHON = ROOT / ".conda" / "pythonw.exe"  # no console window
+START = ROOT / "start.pyw"  # sets up the environment first
 KIND = "OrthoCraft.Project"
 CLASSES = r"Software\Classes"
 
@@ -29,8 +31,8 @@ def register(classes: str = CLASSES, home: Path | None = None) -> bool:
         shutil.copyfile(ICON, icon)
     wanted = [(PROJECT_SUFFIX, KIND), (".pxlc", KIND), (KIND, "OrthoCraft project"),
               (rf"{KIND}\DefaultIcon", f"{icon},0")]
-    if RUN.exists():
-        wanted.append((rf"{KIND}\shell\open\command", f'"{RUN}" "%1"'))
+    if PYTHON.exists() and START.exists():
+        wanted.append((rf"{KIND}\shell\open\command", f'"{PYTHON}" "{START}" "%1"'))
     for key, value in wanted:
         path = rf"{classes}\{key}"
         try:

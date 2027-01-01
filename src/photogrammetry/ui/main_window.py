@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QDialog, QFileDialog, QF
 
 from photogrammetry import APP_NAME
 from photogrammetry.core import linework as geometry, photos as photos_mod
-from photogrammetry.core import sample
 from photogrammetry.core.preview import full_is_current
 from photogrammetry.core.project import (KIND_POINT, KIND_POLYGON, OLD_SUFFIXES, PROJECT_SUFFIX,
                                         Project)
@@ -29,9 +28,7 @@ from .photos_page import PhotosPage
 from .process_page import SECTIONS, ProcessPage
 from .recent import RecentCard
 from .queue_window import QueueWindow
-from .report_page import ReportWindow
 from .state import TOOL_PAN, AppState
-from .view3d import View3D
 from .widgets import SideNav, SubNav, button
 from .workers import _Progress, run_task
 
@@ -65,22 +62,20 @@ class MainWindow(QMainWindow):
         self.gcp_page = GcpPage(self.state)
         self.process_page = ProcessPage(self.state)
         self.map_page = MapPage(self.state)
-        self.view3d = View3D(self.state)
+        # Made when first opened: the 3D libraries take seconds to load.
+        self._view3d = None
+        self._view3d_place = QWidget()
         self.linework = LineworkPanel(self.state)
         self.linework.hide()
         self.map_page.dock = LineworkDock(self.linework, self.map_page, self.map_page.row,
                                           self.map_page.linework_slot, self.map_page.map,
                                           other=self.map_page.color_button)
-        self.view3d.dock = LineworkDock(self.linework, self.view3d, self.view3d.row,
-                                        self.view3d.linework_slot, self.view3d.plotter.interactor,
-                                        other=self.view3d.fine_button)
         self.map_page.map.line_menu.connect(self.linework.view_menu)
-        self.view3d.line_menu.connect(self.linework.view_menu)
         self.state.line_finished.connect(self._line_saved)
-        self.report_window = ReportWindow(self.state, self)
+        self._report_window = None  # likewise, for its plotting library
         self.stack = QStackedWidget()
         for page in (self.photos_page, self.gcp_page, self.process_page,
-                     self.map_page, self.view3d):
+                     self.map_page, self._view3d_place):
             self.stack.addWidget(page)
         self.nav.currentRowChanged.connect(self._go)
         self.sub_nav.chosen.connect(self._section)
@@ -120,7 +115,7 @@ class MainWindow(QMainWindow):
             signal.connect(self._counts)
         self.photos_page.next_requested.connect(self._leave_photos)
         self.gcp_page.next_requested.connect(self._leave_control)
-        self.gcp_page.report_requested.connect(self.report_window.open)
+        self.gcp_page.report_requested.connect(lambda *a: self.report_window.open(*a))
         self.process_page.report_requested.connect(lambda: self.report_window.open())
         self.process_page.dense_report_requested.connect(lambda: self.report_window.open("dense"))
         # Saved as soon as processing ends. Connected ahead of the overnight queue, which
@@ -130,7 +125,7 @@ class MainWindow(QMainWindow):
         self.queue_window = QueueWindow(self.state, self.process_page, lambda: self._autosave(), self)
         self.process_page.queue_active = lambda: self.queue_window.active
         self.process_page.queue_requested.connect(self.queue_window.open)
-        self.queue_window.report_requested.connect(self.report_window.open)
+        self.queue_window.report_requested.connect(lambda *a: self.report_window.open(*a))
         self.autosave = QTimer(self, interval=AUTOSAVE_MINUTES * 60_000)
         self.autosave.timeout.connect(self._timed_save)
         self.autosave.start()
@@ -139,6 +134,7 @@ class MainWindow(QMainWindow):
         self.stack.installEventFilter(self)
         self._counts()
         self._set_stage("start")
+        self._ready_for_3d()
 
     def _set_stage(self, stage: str) -> None:
         """"start": no project. "photos": a new one, adding images. "all": everything."""
@@ -204,10 +200,48 @@ class MainWindow(QMainWindow):
         self._lock_processing()
         self._section("align")  # Calibration; nothing starts until it is pressed there
 
+    def _ready_for_3d(self) -> None:
+        """Windows rebuilds a window, which vanishes for a moment, when the first 3D view is added
+        to it. A hidden native widget from the start means it is already built that way."""
+        anchor = QWidget(self)
+        anchor.winId()
+        anchor.hide()
+
+    @property
+    def view3d(self):
+        """The 3D View page."""
+        if self._view3d is None:
+            from .view3d import View3D
+
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                view = View3D(self.state)
+                view.dock = LineworkDock(self.linework, view, view.row, view.linework_slot,
+                                         view.plotter.interactor, other=view.fine_button)
+                view.line_menu.connect(self.linework.view_menu)
+                index = self.stack.indexOf(self._view3d_place)
+                self.stack.removeWidget(self._view3d_place)
+                self.stack.insertWidget(index, view)
+                self._view3d_place.deleteLater()
+                self._view3d = view
+            finally:
+                QApplication.restoreOverrideCursor()
+        return self._view3d
+
+    @property
+    def report_window(self):
+        if self._report_window is None:
+            from .report_page import ReportWindow
+
+            self._report_window = ReportWindow(self.state, self)
+        return self._report_window
+
     def _go(self, index: int) -> None:
         # Leaving the drawing pages drops the tool, so a stray click can't add or move lines.
         if PAGES[index] not in DRAWING_PAGES:
             self.state.set_tool(TOOL_PAN)
+        if PAGES[index] == "3D View":
+            self.view3d  # made now if this is the first visit
         self.stack.setCurrentIndex(index)
         # An entry under Processing is lit only while that page is showing.
         self.sub_nav.light(self._open_section if PAGES[index] == "Processing" else None)
@@ -481,6 +515,8 @@ class MainWindow(QMainWindow):
             if (target / f"sample{suffix}").exists():
                 self.open_project(target / f"sample{suffix}")
                 return
+        from photogrammetry.core import sample
+
         path = run_task(self, "Creating sample project", lambda _p: sample.build(target))
         if path:
             self.open_project(path)
@@ -489,8 +525,9 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard():
             event.ignore()
             return
-        self.view3d.shutdown()
-        if self.view3d.card is not None:
-            self.view3d.card.clear()
+        if self._view3d is not None:
+            self._view3d.shutdown()
+            if self._view3d.card is not None:
+                self._view3d.card.clear()
         self.process_page.sparse.shutdown()
         event.accept()
