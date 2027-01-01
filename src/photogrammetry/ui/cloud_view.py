@@ -14,7 +14,9 @@ from . import theme
 from .widgets import button, chip, heading, rule
 
 CLASSIFICATION, RGB, HEIGHT, INTENSITY = "Classification", "RGB", "Height", "Intensity"
-MODES = (CLASSIFICATION, RGB, HEIGHT, INTENSITY)
+MATCH = "Photo Match"
+MODES = (CLASSIFICATION, RGB, HEIGHT, INTENSITY, MATCH)
+GOOD, BAD = 0.25, 0.75  # mismatch scores drawn full green and full red
 MARGIN = 12
 LEAST_ROWS = 60  # pixels of the class list kept in the shortest view
 WIDTH = 240  # of the panels over the viewer
@@ -57,12 +59,32 @@ def colors(model: model3d.Model, mode: str, smooth: bool, keep=slice(None),
         low, high = heights or height_range(model)
         z = np.asarray(model.data.points)[keep, 2]
         return _ramp()[(np.clip((z - low) / max(high - low, 1e-6), 0, 1) * 255).astype(np.uint8)]
+    if mode == MATCH and model.match is not None:
+        return match_colors(model, keep)
     if mode == INTENSITY and model.intensity is not None:
         return np.repeat(model.intensity[keep][:, None], 3, axis=1)
     if not model.rgb:
         return None
     name = model3d.SMOOTH if smooth and model3d.SMOOTH in model.data.point_data else model.rgb
     return np.asarray(model.data.point_data[name])[keep]
+
+
+def match_colors(model: model3d.Model, keep=slice(None)) -> np.ndarray:
+    """Green where the photos agree with the cloud, through yellow to red where they don't;
+    grey, shaded as the cloud is, where it can't be judged."""
+    score = model.match[keep]
+    t = np.clip(((score.astype(np.float32) - 1) / 254 - GOOD) / (BAD - GOOD), 0, 1)
+    out = np.empty((len(score), 3), np.uint8)
+    out[:, 0] = np.clip(2 * t, 0, 1) * 235
+    out[:, 1] = np.clip(2 - 2 * t, 0, 1) * 220
+    out[:, 2] = 30
+    plain = score == 0
+    if model.rgb:
+        seen = np.asarray(model.data.point_data[model.rgb])[keep][plain]
+        out[plain] = (seen.mean(axis=1, dtype=np.float32) * 0.7).astype(np.uint8)[:, None]
+    else:
+        out[plain] = 110
+    return out
 
 
 def shown(model: model3d.Model, hidden: set[int], keep=slice(None)) -> np.ndarray | None:
@@ -140,9 +162,14 @@ class CloudPanel(QFrame):
         for i, mode in enumerate(MODES):
             b = self.modes[mode] = self._button(mode)
             group.addButton(b)
-            grid.addWidget(b, i // 2, i % 2)
+            grid.addWidget(b, i // 2, i % 2, 1, 2 if mode == MATCH else 1)
             b.clicked.connect(lambda _=False, m=mode: self._pick(m))
         box.addWidget(views)
+        self.key = QLabel("Green matches the photos, red doesn't.\nGrey can't be judged.")
+        self.key.setAlignment(Qt.AlignmentFlag.AlignHCenter)
+        self.key.setStyleSheet("font-size: 8.5pt;")
+        self.key.hide()
+        box.addWidget(self.key)
 
         self.list = QWidget()
         outer = QVBoxLayout(self.list)
@@ -217,6 +244,7 @@ class CloudPanel(QFrame):
     def _show_switches(self) -> None:
         """The class switches belong to the Classification view."""
         model = self._model
+        self.key.setVisible(self.mode == MATCH)
         self.list.setVisible(model is not None and model.cls is not None
                              and self.mode == CLASSIFICATION)
         never = (model is not None and model.cls is not None
@@ -251,6 +279,11 @@ class CloudPanel(QFrame):
         """The classes not drawn in the view showing now."""
         return left_out(self.mode, self.hidden_classes)
 
+    def choose(self, mode: str) -> None:
+        """Show another view, as if it had been picked."""
+        self.modes[mode].setChecked(True)
+        self._pick(mode)
+
     def reset(self) -> None:
         """Another project: colours as measured, every class but noise drawn."""
         self.mode, self.hidden_classes, self._alone = RGB, {classes.NOISE}, None
@@ -263,10 +296,13 @@ class CloudPanel(QFrame):
             self.hide()
             return
         has = {CLASSIFICATION: model.cls is not None, RGB: model.rgb is not None, HEIGHT: True,
-               INTENSITY: model.intensity is not None}
+               INTENSITY: model.intensity is not None, MATCH: model.order is not None}
         why = {CLASSIFICATION: "This cloud hasn't been classified.",
                RGB: "This cloud has no colour.",
-               INTENSITY: "Only LiDAR points have intensity; points made from photos don't."}
+               INTENSITY: "Only LiDAR points have intensity; points made from photos don't.",
+               MATCH: "Photo Match needs the whole cloud loaded."}
+        if self.mode == MATCH and model.match is None:
+            self.mode = RGB  # picked again, it is worked out for this cloud
         if not has[self.mode]:
             self.mode = RGB if has[RGB] else HEIGHT
         for mode, b in self.modes.items():

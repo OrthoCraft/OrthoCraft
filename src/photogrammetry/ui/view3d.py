@@ -18,7 +18,7 @@ from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 from photogrammetry.core.options import DenseOptions, OrthoOptions
 from photogrammetry.core import breaklines, classes, dem, linework as geometry, model3d, pointlod
 from photogrammetry.core.project import Feature, KIND_LINE, KIND_POINT, KIND_POLYGON, ROLE_OFF
-from photogrammetry.pipeline import automark, outputs
+from photogrammetry.pipeline import automark, outputs, photomatch
 
 from .fine_panel import FinePanel
 from . import cloud_view, theme
@@ -223,7 +223,7 @@ class View3D(QWidget):
         self._add_view_buttons()
         self.cloud_panel = cloud_view.CloudPanel(self.plotter.interactor)
         self.cloud_panel.keep_below(self.view_buttons)
-        self.cloud_panel.changed.connect(self._recolor)
+        self.cloud_panel.changed.connect(self._view_picked)
         self.cloud_panel.switched.connect(self._hide_classes)
         self.markers = PointMarkers(self.plotter, every_line=False)
         if not self._fixed:
@@ -679,6 +679,41 @@ class View3D(QWidget):
         self._depths = (None, None)  # what is in front has changed
         self.plotter.render()
         self._profile_changed(keep_view=True)
+
+    def _view_picked(self) -> None:
+        if self.cloud_panel.mode == cloud_view.MATCH and not self._match_ready():
+            self.cloud_panel.choose(cloud_view.RGB)
+            return
+        self._recolor()
+
+    def _match_ready(self) -> bool:
+        """The Photo Match scores of the cloud showing: as saved, or worked out now."""
+        model, project = self.model, self.state.project
+        if model is None or model.order is None:
+            return False
+        if model.match is not None:
+            return True
+        dense = project.products.dense
+        if not dense or self._framed is None or Path(self._framed) != Path(dense):
+            QMessageBox.information(self, "Photo Match",
+                                    "Photo Match works on the project's own dense cloud.")
+            return False
+        scores = photomatch.load(dense, model.total_points)
+        if scores is None:
+            def work(progress):
+                try:
+                    return photomatch.run(project, progress)
+                except (OSError, ValueError, MemoryError) as exc:
+                    return str(exc) or "There isn't enough memory to compare the photos."
+
+            scores = run_task(self, "Photo Match", work, cancellable=True)
+            if isinstance(scores, str):
+                QMessageBox.warning(self, "Photo Match", scores)
+                return False
+            if scores is None:
+                return False
+        model.match = scores[model.order]
+        return True
 
     def _recolor(self) -> None:
         """New colours, keeping the view."""

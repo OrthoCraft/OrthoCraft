@@ -38,6 +38,7 @@ class Model:
     order: np.ndarray | None = None  # where each point is in the file, if all were read
     saved_mtime: float = 0.0  # of the classes file, when this program wrote it from here
     widths: tuple | None = None  # pointlod.widths, worked out by the viewer
+    match: np.ndarray | None = None  # pipeline.photomatch scores, in the points' order
 
 
 def _saved_classes(path: Path, total: int) -> np.ndarray | None:
