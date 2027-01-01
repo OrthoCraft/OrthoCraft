@@ -269,8 +269,7 @@ class ClassTools(QObject):
                     self.lines, self.out, self._made = contours.load(self._store())
                     self.areas = contours.load_areas(self._store())
                     self._undo_out = self._area_undos()
-                    self.on.setChecked(True)
-                    self._shown = True
+                    self.set_contours(False)  # kept, but off until asked for
             except (OSError, ValueError, KeyError):
                 pass  # unreadable: Create Contours makes them again
             self.redraw_contours()

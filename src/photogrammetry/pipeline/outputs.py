@@ -9,6 +9,7 @@ through `sample(east, north)`, which returns (heights, trusted) for every
 from __future__ import annotations
 
 import shutil
+import tempfile
 import time
 import zlib
 from pathlib import Path
@@ -250,6 +251,27 @@ def save_points(folder: Path, z: np.ndarray, west: float, north: float, cell: fl
     for wanted, name in ((las, "grid_dsm.las"), (laz, "grid_dsm.laz")):
         if wanted:
             cloud.write(folder / name)
+
+
+def export_points(source: str, path: Path, spacing: float) -> None:
+    """A DSM or DTM as points on a regular grid, to .xyz, .las or .laz."""
+    ds = gdal.Open(source)
+    west, cell_x, _, north, _, cell_y = ds.GetGeoTransform()
+    columns = max(int(round(ds.RasterXSize * cell_x / spacing)), 1)
+    rows = max(int(round(ds.RasterYSize * -cell_y / spacing)), 1)
+    nodata = ds.GetRasterBand(1).GetNoDataValue()
+    z = ds.GetRasterBand(1).ReadAsArray(0, 0, ds.RasterXSize, ds.RasterYSize,
+                                        columns, rows).astype(float)
+    if nodata is not None:
+        z[z == nodata] = np.nan
+    wkt = ds.GetProjection()
+    spacing = ds.RasterXSize * cell_x / columns
+    ds = None
+    with tempfile.TemporaryDirectory(dir=path.parent) as made:
+        kind = path.suffix.lower()[1:]
+        save_points(Path(made), z, west, north, spacing, kind == "xyz", kind == "las",
+                    kind == "laz", wkt)
+        (Path(made) / f"grid_dsm.{kind}").replace(path)
 
 
 def save_raster(path: Path, z: np.ndarray, west: float, north: float, cell: float,

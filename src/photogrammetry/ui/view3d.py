@@ -7,17 +7,18 @@ from pathlib import Path
 import numpy as np
 import pyvista as pv
 import vtk
+from osgeo import gdal
 from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QSlider, QSpinBox,
+from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QSlider, QSpinBox,
                                QSplitter, QVBoxLayout, QWidget)
 from pyvistaqt import QtInteractor
 from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
-from photogrammetry.core.options import DenseOptions
-from photogrammetry.core import classes, linework as geometry, model3d, pointlod
+from photogrammetry.core.options import DenseOptions, OrthoOptions
+from photogrammetry.core import breaklines, classes, dem, linework as geometry, model3d, pointlod
 from photogrammetry.core.project import Feature, KIND_LINE, KIND_POINT, KIND_POLYGON, ROLE_OFF
-from photogrammetry.pipeline import automark
+from photogrammetry.pipeline import automark, outputs
 
 from .fine_panel import FinePanel
 from . import cloud_view, theme
@@ -28,12 +29,14 @@ from .point_card import PointCard
 from .point_markers import PointMarkers
 from .profile_view import Profile
 from .snapping import line_snap
+from .dem_bar import DemBar
 from .state import TOOL_PAN, TOOL_SELECT, AppState
 from .widgets import Card, ChipRow, button, chip, muted
 from .workers import run_task
 
 SOURCES = (("Dense Cloud", "dense"), ("Mesh", "mesh"), ("Sparse Cloud", "point_cloud"),
-           ("Confidence", "confidence_cloud"))
+           ("Confidence", "confidence_cloud"), ("DSM", "dsm"), ("DTM", "dem"))
+EXPORTED = {"dense": "Dense Cloud", "dsm": "DSM", "dem": "DTM"}  # what Export… saves
 MARK = "#22e05a"
 CARD_WIDTH = 420
 MARKED_TABS = ("point_cloud", "dense")  # where control and check points are drawn
@@ -44,7 +47,10 @@ _loaded_model: list = [None, None]  # (path and time, Model): both 3D views use 
 
 def _load(path: str, progress) -> model3d.Model:
     found = classes.file_of(Path(path))
-    stamp = (path, classes.version(path), found.exists() and found.stat().st_mtime)
+    made = classes.version(path)
+    if path.lower().endswith((".tif", ".tiff")):  # rewritten under the same name
+        made += f"|{Path(path).stat().st_mtime_ns}"
+    stamp = (path, made, found.exists() and found.stat().st_mtime)
     old, model = _loaded_model
     if old and old[:2] == stamp[:2] and getattr(model, "saved_mtime", None) == stamp[2]:
         _loaded_model[0] = stamp  # written from this very copy: nothing to read again
@@ -181,12 +187,18 @@ class View3D(QWidget):
         self.linework_slot = QHBoxLayout()
         bar.addLayout(self.linework_slot)
         bar.addWidget(button("Open File…", self._open))
+        self.export_button = button("Export…", self._export)
+        self.export_button.setToolTip("Save the dense cloud, DSM or DTM as a new file.")
+        bar.addWidget(self.export_button)
         for b in self.tools.findChildren(QWidget):
             if hasattr(b, "setCheckable"):
                 b.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # Space belongs to drawing
         self.first_row.addWidget(self.tools)
         card.body.addLayout(self.first_row)
         card.body.addLayout(self.second_row)
+        self.dem_bar = DemBar(state)
+        self.dem_bar.hide()
+        card.body.addWidget(self.dem_bar)
         self.row = box  # where the Linework panel goes
         self._wrapped = False
 
@@ -293,8 +305,13 @@ class View3D(QWidget):
             self.close_card()
         self._stale()
 
+    def _file(self, key: str) -> str:
+        """The file a tab shows."""
+        products = self.state.project.products
+        return dem.current(products) if key == "dem" else getattr(products, key)
+
     def _has(self, key: str) -> bool:
-        path = getattr(self.state.project.products, key)
+        path = self._file(key)
         return bool(path) and Path(path).exists()
 
     def _choose_tab(self) -> None:
@@ -406,7 +423,7 @@ class View3D(QWidget):
     # Model ---------------------------------------------------------------
 
     def _path(self) -> str:
-        return getattr(self.state.project.products, self.source.currentData())
+        return self._file(self.source.currentData())
 
     def _stale(self):
         self._choose_tab()
@@ -442,6 +459,10 @@ class View3D(QWidget):
         self._snap_actors, self._snap, self._depths = [], None, (None, None)
         self._info_actors, self._info_at = [], None
         self.markers.forget()
+        tab = self.source.currentData()
+        self.dem_bar.setVisible(tab == "dem" and not self._fixed)
+        self.export_button.setVisible(tab in EXPORTED)
+        self.export_button.setEnabled(bool(path) and Path(path).exists())
         if self._top is not None:
             self._top.RemoveAllViewProps()
         self._overlays = []
@@ -720,13 +741,71 @@ class View3D(QWidget):
 
     def _open(self):
         key = self.source.currentData()
-        suffixes = model3d.MESH_SUFFIXES if key == "mesh" else model3d.CLOUD_SUFFIXES
+        suffixes = ((".tif", ".tiff") if key in ("dsm", "dem") else
+                    model3d.MESH_SUFFIXES if key == "mesh" else model3d.CLOUD_SUFFIXES)
         path, _ = QFileDialog.getOpenFileName(
             self, "Open " + self.source.currentText().lower(), "",
             "3D data (" + " ".join("*" + s for s in suffixes) + ")")
         if path:
             setattr(self.state.project.products, key, path)
             self.state.touch(self.state.products_changed)
+
+    def _export(self) -> None:
+        tab, source = self.source.currentData(), self._path()
+        if not source or not Path(source).exists():
+            return
+        if tab == "dense":
+            self.tools_3d.export_cloud()
+            return
+        title = f"Export {EXPORTED[tab]}"
+        name = f"{self.state.project.name} {EXPORTED[tab]}.tif"
+        start = str(Path(self.state.path).parent / name) if self.state.path else name
+        path, chosen = QFileDialog.getSaveFileName(
+            self, title, start,
+            "GeoTIFF (*.tif);;XYZ Points (*.xyz);;LAS Points (*.las);;LAZ Points (*.laz)")
+        if not path:
+            return
+        kind = chosen.split("*.")[-1].rstrip(")") if chosen else "tif"
+        if Path(path).suffix.lower() not in (".tif", ".tiff", ".xyz", ".las", ".laz"):
+            path = f"{path}.{kind}"
+        spacing = 0.0
+        if Path(path).suffix.lower() in (".xyz", ".las", ".laz"):
+            unit = self.state.project.crs.unit
+            spacing, ok = QInputDialog.getDouble(
+                self, title, f"Point Spacing ({unit})",
+                OrthoOptions.of(self.state.project).grid_spacing, 0.01, 1000.0, 2)
+            if not ok:
+                return
+        self.export_raster_to(source, path, spacing)
+
+    def export_raster_to(self, source: str, path: str, spacing: float = 0.0) -> Path | None:
+        """A copy of the DSM or DTM with its world file, or its points every spacing."""
+        path = Path(path)
+        if path.suffix.lower() not in (".tif", ".tiff", ".xyz", ".las", ".laz"):
+            path = path.with_name(f"{path.name}.tif")
+        if path.resolve() == Path(source).resolve():
+            QMessageBox.warning(self, "Export", "Choose a different name: that is the file "
+                                                "being shown.")
+            return None
+
+        def work(progress):
+            try:
+                if path.suffix.lower() in (".tif", ".tiff"):
+                    gdal.Translate(str(path), source,
+                                   creationOptions=["TILED=YES", "COMPRESS=DEFLATE", "TFW=YES"])
+                else:
+                    outputs.export_points(source, path, spacing)
+            except (OSError, RuntimeError, ValueError, MemoryError) as exc:
+                return str(exc)
+            return ""
+
+        failed = run_task(self, "Exporting", work)
+        if failed:
+            QMessageBox.warning(self, "Export", failed)
+        if failed != "":
+            return None
+        self.state.message.emit(f"Exported {path.name}")
+        return path
 
     def _frame(self) -> tuple | None:
         """The sparse cloud has a few stray points far off: frame the site and cameras."""
@@ -825,6 +904,10 @@ class View3D(QWidget):
                 dots(self._local(f.vertices), layer.color, 11)
                 if self.state.vertex is not None and self.state.vertex < len(f.vertices):
                     dots(self._local([f.vertices[self.state.vertex]]), "#ffffff", 18)
+        for e, n, z in breaklines.crossings(project):
+            at = [[e, n, None if np.isnan(z) else z]]
+            dots(self._local(at), "#ffcc26", 18)
+            text(self._local(at)[0], "! Lines Cross")
         if self.state.draft:
             layer = project.layer(self.state.active_layer)
             color = layer.color if layer else "#ffffff"

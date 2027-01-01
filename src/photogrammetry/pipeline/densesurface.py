@@ -39,7 +39,8 @@ def _chunks(path: Path, origin: np.ndarray, unit: float, extra: np.ndarray):
 
 
 def build(path: Path, origin: np.ndarray, unit: float, extra: np.ndarray, reach: float,
-          noise_filter: bool = False, smoothing: str = "medium", gutters: bool = False):
+          noise_filter: bool = False, smoothing: str = "medium", gutters: bool = False,
+          finest: float = CELL):
     """Returns (grid, trusted, cell, low, high). extra points (the control) are added.
 
     The grid runs south to north; low is the outer corner of its first cell.
@@ -48,7 +49,7 @@ def build(path: Path, origin: np.ndarray, unit: float, extra: np.ndarray, reach:
     some = np.concatenate([points[::50, :2] for points in _chunks(path, origin, unit, extra)])
     low, high = np.percentile(some, [0.05, 99.95], axis=0)
     low, high = low - reach, high + reach
-    cell = max(CELL, float(np.sqrt(np.prod(high - low) / MOST)))
+    cell = max(finest, float(np.sqrt(np.prod(high - low) / MOST)))
     columns, rows = np.ceil((high - low) / cell).astype(int) + 1
 
     def cells(points):

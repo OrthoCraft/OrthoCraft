@@ -249,6 +249,11 @@ class OnOff(ChipRow):
     def setChecked(self, on: bool) -> None:
         self.setCurrentIndex(int(on))
 
+    def flip_on_any_click(self) -> None:
+        """A click anywhere on the pair turns it the other way."""
+        self._group.idClicked.disconnect()
+        self._group.idClicked.connect(lambda _: self.setChecked(not self.isChecked()))
+
     def click(self) -> None:
         """Change to the other choice."""
         if self.isEnabled():

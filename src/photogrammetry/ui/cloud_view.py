@@ -107,6 +107,7 @@ class CloudPanel(QFrame):
     def __init__(self, parent: QWidget):
         super().__init__(parent, objectName="cloudview")
         self.mode, self.hidden_classes = RGB, {classes.NOISE}  # strays, until asked for
+        self._alone = None  # (the class shown by itself, what was hidden before)
         self._model = None
         # The viewer paints straight to the screen: only a window of its own shows over it.
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
@@ -146,7 +147,9 @@ class CloudPanel(QFrame):
             swatch.setStyleSheet(f"background: rgb{color}; border-radius: 3px;")
             label = QLabel(name)
             for w in (swatch, label):
-                w.setToolTip(f"{classes.NAMES[code]}: ASPRS class {code}.")
+                w.setToolTip(f"{classes.NAMES[code]}: ASPRS class {code}.\n"
+                             "Double-click to show only this class, again to go back.")
+                w.mouseDoubleClickEvent = lambda _event, c=code: self._solo(c)
             rows.addWidget(swatch, row, 0)
             rows.addWidget(label, row, 1)
             seg = QWidget(objectName="segment")
@@ -187,10 +190,24 @@ class CloudPanel(QFrame):
 
     def _switch(self, code: int) -> None:
         """A click anywhere on a class's Off/On pair turns it the other way."""
+        self._alone = None  # a choice made by hand is the one to keep
         self.hidden_classes ^= {code}
-        off, on = self.switches[code]
-        (off if code in self.hidden_classes else on).setChecked(True)
+        self._show_pairs()
         self.switched.emit()
+
+    def _solo(self, code: int) -> None:
+        """Only this class; a second time, everything as it was before."""
+        if self._alone and self._alone[0] == code:
+            self.hidden_classes, self._alone = set(self._alone[1]), None
+        else:
+            before = self._alone[1] if self._alone else set(self.hidden_classes)
+            self.hidden_classes, self._alone = set(self.switches) - {code}, (code, before)
+        self._show_pairs()
+        self.switched.emit()
+
+    def _show_pairs(self) -> None:
+        for code, (off, on) in self.switches.items():
+            (off if code in self.hidden_classes else on).setChecked(True)
 
     def hidden(self) -> set[int]:
         """The classes not drawn in the view showing now."""
@@ -198,9 +215,8 @@ class CloudPanel(QFrame):
 
     def reset(self) -> None:
         """Another project: colours as measured, every class but noise drawn."""
-        self.mode, self.hidden_classes = RGB, {classes.NOISE}
-        for code, (off, on) in self.switches.items():
-            (off if code in self.hidden_classes else on).setChecked(True)
+        self.mode, self.hidden_classes, self._alone = RGB, {classes.NOISE}, None
+        self._show_pairs()
 
     def show_for(self, model: model3d.Model | None) -> None:
         """Offer what this cloud holds; hidden altogether for a mesh or no model."""

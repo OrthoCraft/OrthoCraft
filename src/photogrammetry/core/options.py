@@ -131,6 +131,7 @@ class OrthoOptions:
     custom: float = 0.1  # the pixel size when resolution is 0
     noise_filter: bool = False  # drop small spikes from the dense surface
     smoothing: str = "medium"
+    dsm_cell: float = 3.0  # cm, whatever the project's unit: the dense surface model's cells
     opaque: bool = False  # also a GeoTIFF without transparency
     tiles: bool = False  # Google Maps tiles and KML
     grid_xyz: bool = False  # the surface as points on a grid
@@ -156,15 +157,16 @@ class OrthoOptions:
             metric = project.crs.unit == "m"
             return cls(custom=0.03, grid_spacing=1.0, contour_interval=0.5,
                        contour_resolution=1.0) if metric else cls()
-        # Contours are made and exported in the 3D View now, not with the orthomosaic.
+        # Contours, the ground model and grid points are made and exported in the 3D View now.
         return cls(**{f.name: saved[f.name] for f in fields(cls)
-                      if f.name in saved and f.name not in OLD_CONTOUR_FILES})
+                      if f.name in saved and f.name not in MOVED})
 
     def store(self, project) -> None:
         project.settings["ortho"] = asdict(self)
 
 
-OLD_CONTOUR_FILES = ("contour_shp", "contour_dxf", "contour_pdf")
+MOVED = ("contour_shp", "contour_dxf", "contour_pdf", "dtm", "grid_xyz", "grid_las",
+         "grid_laz")
 
 
 def ortho_changed(project) -> bool:
@@ -173,7 +175,7 @@ def ortho_changed(project) -> bool:
     # Settings added since then were not a choice: it was made with their defaults.
     if used is None:
         return False
-    used = {k: v for k, v in used.items() if k not in OLD_CONTOUR_FILES}
+    used = {k: v for k, v in used.items() if k not in MOVED}
     return {**asdict(OrthoOptions()), **used} != asdict(OrthoOptions.of(project))
 
 

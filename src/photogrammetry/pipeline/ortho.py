@@ -30,6 +30,7 @@ from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
 
 from ..core.preview import calibration_key
 from ..core import classes, adjust as ba, georef
+from ..core import breaklines, dem
 from ..core.area import Area, outlines
 from ..core.changes import DENSE_STALE
 from ..core.crs import definition
@@ -47,7 +48,7 @@ FADE = 0.3  # metres over which the redrawing of a roof's edge hands back to the
 NEAR = 1.5  # metres around a place searched for what may hide it
 FAT = 0.6  # metres a roof in the cloud may reach past the real one
 UNSEEN = 100.0  # how much a photo is marked down on a pixel it cannot see, past an edge
-DSM_EVERY = 2  # nodes between the cells of the saved surface model
+DSM_EVERY = 2  # nodes between the cells of the sparse surface model and the overlap map
 FEATHER = 0.015  # how quickly one photo takes over from another
 TREE_FEATHER = 0.004  # the same on trees, where a blend of two photos is a blur
 KNEE = 205.0  # brightness above which colours are eased toward white, not cut off
@@ -297,8 +298,16 @@ def run(project: Project, folder: Path, progress, coarse: int = 1) -> tuple[Prod
     if area:
         within = area.contains(np.column_stack(
             [np.tile(ex, len(ny)), np.repeat(ny, len(ex))])).reshape(trusted.shape)
-    heights = np.where(trusted & within, heights / unit + origin[2], _EMPTY)
-    _save_grid(dsm, heights[every], node_corner, cell, wkt, _EMPTY)
+    if dense:  # on its own finer grid; the photos were drawn on the usual one
+        fine = _Surface.from_cloud(Path(project.products.dense), origin, unit, control,
+                                   options.noise_filter, options.smoothing,
+                                   options.dsm_cell / 100)
+        _save_surface(dsm, fine, area, west, north, width * pixel, height * pixel,
+                      origin, unit, wkt, project)
+        del fine
+    else:
+        heights = np.where(trusted & within, heights / unit + origin[2], _EMPTY)
+        _save_grid(dsm, heights[every], node_corner, cell, wkt, _EMPTY)
     counts = out / "overlap.tif"
     _save_grid(counts, np.where(trusted, overlap, 0)[every], node_corner, cell, georef.flat(wkt), 0)
 
@@ -426,11 +435,12 @@ class _Surface:
 
     @classmethod
     def from_cloud(cls, path: Path, origin: np.ndarray, unit: float, control: np.ndarray,
-                   noise_filter: bool = False, smoothing: str = "medium") -> "_Surface":
+                   noise_filter: bool = False, smoothing: str = "medium",
+                   finest: float = densesurface.CELL) -> "_Surface":
         surface = cls.__new__(cls)
         (surface.grid, surface.trusted, surface.cell, surface.low, surface.high,
          surface.drawn) = densesurface.build(path, origin, unit, control, REACH, noise_filter,
-                                             smoothing, gutters=True)
+                                             smoothing, gutters=True, finest=finest)
         return surface
 
     drawn = None  # the grid photos are laid on, where it differs from the measured one
@@ -1009,6 +1019,31 @@ def _save_mosaic(path: Path, mosaic, covered, corner, cell: float, wkt: str, pro
     ds.BuildOverviews("AVERAGE", levels,
                       callback=lambda f, *_: progress(0.7 + 0.3 * f) or 1)
     ds = None
+
+
+def _save_surface(path: Path, surface, area, west: float, north: float, wide: float, tall: float,
+                  origin: np.ndarray, unit: float, wkt: str, project=None) -> None:
+    """The surface model at the surface's own cells. west, north, wide, tall: metres from the
+    origin."""
+    cell = surface.cell
+    east = west + (np.arange(int(np.ceil(wide / cell))) + 0.5) * cell
+    south = north - (np.arange(int(np.ceil(tall / cell))) + 0.5) * cell
+    values = np.empty((len(south), len(east)), np.float32)
+    for top in range(0, len(south), 512):  # a strip at a time, to save memory
+        rows = south[top:top + 512]
+        ground, trusted = surface.at(east, rows)
+        if area:
+            trusted &= area.contains(np.column_stack(
+                [np.tile(east, len(rows)), np.repeat(rows, len(east))])).reshape(trusted.shape)
+        values[top:top + len(rows)] = np.where(trusted, ground / unit + origin[2], _EMPTY)
+    corner = origin[:2] + np.array([west, north]) / unit
+    lines = breaklines.lines_of(project)[0] if project else []
+    if lines:
+        values[values == _EMPTY] = np.nan
+        dem.follow(values, corner[0], corner[1], cell / unit, lines, project.crs.unit,
+                   most=dem.OVER / UNITS[project.crs.unit])
+        values[np.isnan(values)] = _EMPTY
+    _save_grid(path, values, corner, cell / unit, wkt, _EMPTY)
 
 
 def _save_grid(path: Path, values, corner, cell: float, wkt: str, nodata: float) -> None:

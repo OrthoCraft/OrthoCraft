@@ -15,7 +15,7 @@ from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QKeySequence, Q
                            QTransform)
 from PySide6.QtWidgets import QWidget
 
-from photogrammetry.core import crs as crs_mod, linework as geometry
+from photogrammetry.core import breaklines, crs as crs_mod, linework as geometry
 from photogrammetry.core import tiffexport
 from photogrammetry.core.project import Feature, KIND_LINE, KIND_POINT, KIND_POLYGON, ROLE_CHECK, ROLE_CONTROL, UNITS
 from photogrammetry.core.raster import Raster
@@ -724,6 +724,16 @@ class MapView(QWidget):
                            geometry.spot_label(f.vertices[0][2], project.crs.unit))
                 continue
             self._stroke(qp, self._path(f), color, 3.5 if selected else 2)
+        for e, n, _ in breaklines.crossings(project):
+            at = self.to_screen(e, n)
+            qp.setPen(QPen(QColor("black"), 1.5))
+            qp.setBrush(QColor("#ffcc26"))
+            qp.drawPolygon(QPolygonF([at + QPointF(0, -11), at + QPointF(10, 7),
+                                      at + QPointF(-10, 7)]))
+            qp.setPen(QPen(QColor("black"), 2))
+            qp.drawLine(at + QPointF(0, -5), at + QPointF(0, 0))
+            qp.drawPoint(at + QPointF(0, 4))
+            _label(qp, at + QPointF(12, -5), "Lines Cross")
         for kind, k, at in self.handles():
             picked = kind == "point" and k == self.state.vertex
             qp.setPen(QPen(QColor("black"), 1.5))

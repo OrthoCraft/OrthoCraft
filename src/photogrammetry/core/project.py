@@ -221,6 +221,7 @@ class Products:
     sparse: str = ""  # every tie point, for the Sparse Point Cloud page
     preview: str = ""  # low resolution orthomosaic, only for the quality report
     dense: str = ""  # dense point cloud
+    dem: str = ""  # bare ground, made from the ground class
 
 
 def default_layers() -> list[Layer]:

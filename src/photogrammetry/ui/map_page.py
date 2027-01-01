@@ -10,21 +10,22 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (QFileDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QVBoxLayout,
                                QWidget)
 
-from photogrammetry.core import crs as crs_mod, tone
+from photogrammetry.core import crs as crs_mod, dem, tone
 from photogrammetry.core.preview import preview_is_current
 from photogrammetry.core.raster import Raster
 
 from .color_panel import TITLE, ColorPanel
 from .export_window import ExportWindow
 from .local_panel import LocalPanel
+from .dem_bar import DemBar
 from .map_view import MapView, to_qimage
 from .measure_panel import MeasurePanel
 from .mosaic_panel import MosaicPanel
 from .state import AppState
 from .widgets import Card, ChipRow, button, chip
 
-LAYERS = (("Orthomosaic", "orthomosaic"), ("Surface model (DSM)", "dsm"),
-          ("Ground model (DTM)", "dtm"), ("Sparse DSM", "sparse_dsm"))
+LAYERS = (("Orthomosaic", "orthomosaic"), ("Surface Model (DSM)", "dsm"),
+          ("Ground Model (DTM)", "dtm"))
 
 
 def _cloud_picture(path: str, width: int = 1800):
@@ -51,18 +52,8 @@ def _cloud_picture(path: str, width: int = 1800):
 
 
 def layer_path(products, key: str) -> str:
-    """The file a layer shows. The ground model has no entry of its own: it is the dtm.tif
-    beside the surface model, unless that one is left from an earlier run."""
-    if key != "dtm":
-        return getattr(products, key)
-    if not products.dsm:
-        return ""
-    surface = Path(products.dsm)
-    ground = surface.with_name("dtm.tif")
-    if (not ground.exists() or not surface.exists()
-            or ground.stat().st_mtime < surface.stat().st_mtime - 60):
-        return ""
-    return str(ground)
+    """The file a layer shows."""
+    return dem.current(products) if key == "dtm" else getattr(products, key)
 
 
 class MapPage(QWidget):
@@ -109,6 +100,9 @@ class MapPage(QWidget):
         fit = button("Fit", lambda: self.map.fit())
         bar.addWidget(fit)
         card.body.addLayout(bar)
+        self.dem_bar = DemBar(state)
+        self.dem_bar.hide()
+        card.body.addWidget(self.dem_bar)
         self.drawing = False  # outlining the processing area, sent here by Draw Area
         self.banner = QFrame(objectName="changes")
         banner = QHBoxLayout(self.banner)
@@ -329,9 +323,9 @@ class MapPage(QWidget):
         path = layer_path(self.state.project.products, self.source.currentData())
         self.map.placeholder = (f"No {self.source.currentText().lower()} yet. "
                                 "Process the photos or open a GeoTIFF.")
+        self.dem_bar.setVisible(self.source.currentData() == "dtm")
         if self.source.currentData() == "dtm":
-            self.map.placeholder = ("No ground model yet. Turn on Raster DTM under Additional "
-                                    "Outputs and run Orthomosaic.")
+            self.map.placeholder = "No ground model yet. Press Create DTM above."
         raster = None
         if self.state.rewriting:
             self.map.placeholder = "Being remade. It will show when processing finishes."

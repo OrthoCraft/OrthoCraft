@@ -66,6 +66,8 @@ def offset_path(path: str | Path) -> Path:
 
 
 def load(path: str | Path, progress=lambda fraction, message: None) -> Model:
+    if Path(path).suffix.lower() in (".tif", ".tiff"):
+        return _load_raster(Path(path), progress)
     if Path(path).suffix.lower() not in (".las", ".laz"):
         return _load_surface(Path(path))
     kept = view_file(Path(path))
@@ -253,6 +255,42 @@ def _load_las(path: Path, progress) -> Model:
             xyz, rgb, tiles, lambda done: progress(0.85 + 0.15 * done, "Smoothing colours"))
     return Model(cloud, origin, total, False, "RGB" if has_rgb else None, tiles, cls, intensity,
                  order if keep == total else None)
+
+
+RASTER_SIDE = 2000  # most cells along a DSM or DTM's longer side in the 3D view
+
+
+def _load_raster(path: Path, progress) -> Model:
+    """A DSM or DTM as a surface, shaded as on the Orthomosaic page."""
+    import pyvista as pv
+
+    from .raster import Raster
+
+    raster = Raster(path)
+    got = raster.read_values(RASTER_SIDE)
+    if got is None or not np.isfinite(got[0]).any():
+        raise ValueError(f"{path.name} has no heights")
+    z, (west, south, east, north) = got
+    progress(0.4, "Shading")
+    colour = raster._shade(z, (west, south, east, north))[..., :3]
+    rows, columns = z.shape
+    have = np.isfinite(z)
+    origin = np.floor(np.array([west, south, float(np.nanmin(z))]))
+    number = np.full(z.shape, -1, np.int64)
+    number[have] = np.arange(have.sum())
+    r, c = np.nonzero(have)
+    points = np.column_stack([
+        west + (c + 0.5) * (east - west) / columns - origin[0],
+        north - (r + 0.5) * (north - south) / rows - origin[1],
+        z[have] - origin[2]]).astype(np.float32)
+    progress(0.7, "Building the surface")
+    # a square wherever all four corners have a height, wound to face up
+    corners = np.stack([number[:-1, :-1], number[1:, :-1], number[1:, 1:], number[:-1, 1:]], axis=-1)
+    quads = corners[(corners >= 0).all(axis=-1)]
+    faces = np.column_stack([np.full(len(quads), 4), quads]).ravel()
+    data = pv.PolyData(points, faces=faces) if len(quads) else pv.PolyData(points)
+    data.point_data["RGB"] = colour[have]
+    return Model(data, origin, len(points), True, "RGB")
 
 
 def _load_surface(path: Path) -> Model:

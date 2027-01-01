@@ -40,6 +40,67 @@ def lines_of(project: Project) -> tuple[list, int]:
     return out, without
 
 
+SHALLOW = 15.0  # degrees: lines meeting flatter than this are a wall's two, drawn together
+CORNER = 0.5  # feet: a wall's two lines may cross this close to a corner of each
+_last: tuple = (None, [])  # the lines last checked, and where they crossed
+
+
+def crossings(project: Project) -> list:
+    """(east, north, height) wherever a breakline crosses another, or itself, as seen from
+    above: the surface can't follow both there. height is the higher line's, NaN if neither
+    has one."""
+    global _last
+    used = {layer.name for layer in project.layers if layer.breakline and layer.visible}
+    chosen = [f for f in project.features
+              if f.layer in used and f.kind != KIND_POINT and len(f.vertices) > 1]
+    key = (project.crs.unit, repr([(f.kind, f.vertices, f.segments) for f in chosen]))
+    if key == _last[0]:
+        return _last[1]
+    tol = linework.TOLERANCE[project.crs.unit]
+    corner = CORNER * (0.3048 if project.crs.unit == "m" else 1.0)
+    lines = []
+    for f in chosen:
+        points = np.asarray(linework.tessellate(f, tol)[0], float)
+        if f.kind == KIND_POLYGON and np.hypot(*(points[0, :2] - points[-1, :2])) > SAME:
+            points = np.vstack([points, points[:1]])
+        corners = np.array([v[:2] for v in f.vertices], float)
+        lines.append((points, cKDTree(corners)))
+    found: list = []
+    for i, (a, a_corners) in enumerate(lines):
+        for j in range(i, len(lines)):
+            b, b_corners = lines[j]
+            if (a[:, :2].min(0) > b[:, :2].max(0)).any() or (b[:, :2].min(0) > a[:, :2].max(0)).any():
+                continue
+            p, r = a[:-1, None, :], np.diff(a, axis=0)[:, None, :]
+            q, s = b[None, :-1, :], np.diff(b, axis=0)[None, :, :]
+            turn = r[..., 0] * s[..., 1] - r[..., 1] * s[..., 0]
+            size = np.hypot(r[..., 0], r[..., 1]) * np.hypot(s[..., 0], s[..., 1])
+            steep = np.abs(turn) > size * np.sin(np.radians(SHALLOW))
+            turn = np.where(steep, turn, 1.0)
+            gap = q - p
+            t = (gap[..., 0] * s[..., 1] - gap[..., 1] * s[..., 0]) / turn
+            u = (gap[..., 0] * r[..., 1] - gap[..., 1] * r[..., 0]) / turn
+            hit = steep & (t >= 0) & (t <= 1) & (u >= 0) & (u <= 1)
+            for m, n in zip(*np.nonzero(hit)):
+                if i == j and (n <= m + 1):
+                    continue  # itself, or the next piece
+                at = p[m, 0] + r[m, 0] * t[m, n]
+                other = q[0, n, 2] + s[0, n, 2] * u[m, n]
+                # lines that only meet end to end are joined, not crossed
+                ends = [min(np.hypot(*(at[:2] - line[k, :2])) for k in (0, -1)) <= SAME
+                        for line in (a, b)]
+                if all(ends):
+                    continue
+                if (i != j and abs(at[2] - other) > 0 and a_corners.query(at[:2])[0] <= corner
+                        and b_corners.query(at[:2])[0] <= corner):
+                    continue  # a wall's corner
+                if any(np.hypot(at[0] - e, at[1] - north) <= corner for e, north, _ in found):
+                    continue
+                found.append((float(at[0]), float(at[1]), float(np.fmax(at[2], other))))
+    _last = key, found
+    return found
+
+
 def _runs(points: np.ndarray, keep: np.ndarray) -> list:
     edges = np.flatnonzero(np.diff(np.r_[0, keep.astype(np.int8), 0]))
     return [points[a:b] for a, b in zip(edges[::2], edges[1::2])]

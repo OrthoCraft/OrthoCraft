@@ -166,6 +166,7 @@ class SparsePage(QWidget):
             line.addWidget(QLabel(text), 1)
             switch = self.switches[key] = OnOff()
             switch.setChecked(True)
+            switch.flip_on_any_click()
             switch.toggled.connect(lambda on, k=key: self.view and self.view.set_shown(k, on))
             line.addWidget(switch)
             card.body.addLayout(line)
@@ -192,6 +193,10 @@ class SparsePage(QWidget):
         inner.addLayout(self.calibration_facts)
         inner.addWidget(button("View Quality Report", self.report.emit))
         card.body.addWidget(self.calibration)
+        self.again = button("Create Sparse Cloud Again", self.create.emit)
+        self.again.setToolTip("Makes the sparse cloud again from the calibration, as Run Again "
+                              "in the workflow does.")
+        card.body.addWidget(self.again)
 
         self.changes = QFrame(objectName="changes")
         inner = QVBoxLayout(self.changes)
@@ -309,6 +314,7 @@ class SparsePage(QWidget):
         self.stale.setVisible(made and bool(project.settings.get(SPARSE_STALE)))
         self.rematch_button.setVisible(not current)
         self.rematch_button.setEnabled(not busy)
+        self.again.setEnabled(calibrated and not busy)
         outdated = not made or bool(project.settings.get(SPARSE_STALE))
         if calibrated and not results.simulated and outdated and not busy:
             self._make_cloud()

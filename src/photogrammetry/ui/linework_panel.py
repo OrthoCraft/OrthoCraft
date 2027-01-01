@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QColorDialog, QComboBox,
                                QAbstractButton, QAbstractItemView, QVBoxLayout, QWidget,
                                QWidgetAction)
 
-from photogrammetry.core import classes
+from photogrammetry.core import breaklines, classes
 from photogrammetry.core import dxf, featureline, linework as geometry
 from photogrammetry.core.heights import CloudHeights, LoadedHeights
 from photogrammetry.core.project import KIND_LINE, KIND_POINT, KIND_POLYGON, Layer
@@ -122,6 +122,10 @@ class LineworkPanel(QWidget):
         column.addLayout(row)
         self.snap_note = muted()
         column.addWidget(self.snap_note)
+        self.cross_note = QLabel()
+        self.cross_note.setWordWrap(True)
+        self.cross_note.setStyleSheet("color: #d98200; font-weight: 600;")
+        column.addWidget(self.cross_note)
         row = QHBoxLayout()
         row.addWidget(QLabel("Snap to Lines"), 1)
         self.snap_to_lines = OnOff()
@@ -326,6 +330,10 @@ class LineworkPanel(QWidget):
         else:
             self.snap_note.setText("")
         self.snap_note.setVisible(bool(self.snap_note.text()))
+        crossed = len(breaklines.crossings(project))
+        self.cross_note.setText(f"\u26a0 Breaklines cross in {crossed} place{'s' if crossed > 1 else ''}. "
+                                "Look for the yellow marks.")
+        self.cross_note.setVisible(crossed > 0)
 
         chosen = state.selection
         f = project.features[chosen[0]] if len(chosen) == 1 else None
