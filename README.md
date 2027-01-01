@@ -1,4 +1,4 @@
-# pixelChaser
+# OrthoCraft
 
 Desktop software for UAS photos. It calibrates them against ground control, builds sparse
 and dense point clouds, surface and ground models and a georeferenced orthomosaic, draws

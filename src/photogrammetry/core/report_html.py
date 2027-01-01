@@ -259,7 +259,7 @@ def _limits() -> str:
             ["Check points and dense cloud heights", "RMSE within 3 x GSD and good coverage",
              "Within 6 x GSD, or coverage concerns"]]
     return (_subheading("What Pass Means") + _table(["Check", "Pass", "Review"], rows)
-            + _note("Worse than Review is Fail. These are pixelChaser's own limits, not ASPRS "
+            + _note("Worse than Review is Fail. These are OrthoCraft's own limits, not ASPRS "
                     "limits. The ASPRS statement is judged against the accuracy class."))
 
 

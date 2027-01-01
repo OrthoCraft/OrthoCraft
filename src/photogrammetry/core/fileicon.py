@@ -1,4 +1,4 @@
-"""Give .pxlc files the logo in Windows Explorer and open them on a double-click.
+"""Give .octo files (and older .pxlc ones) the logo in Windows Explorer and open them on a double-click.
 
 For this Windows user only. .pgproj files aren't touched.
 """
@@ -13,7 +13,7 @@ from .project import PROJECT_SUFFIX
 
 ICON = Path(__file__).resolve().parent.parent / "resources" / "project-file.ico"
 RUN = Path(__file__).resolve().parents[3] / "run.cmd"  # sets up the environment first
-KIND = "pixelChaser.Project"
+KIND = "OrthoCraft.Project"
 CLASSES = r"Software\Classes"
 
 
@@ -21,13 +21,13 @@ def register(classes: str = CLASSES, home: Path | None = None) -> bool:
     """True if anything changed. The icon is copied somewhere that stays put."""
     import winreg
 
-    home = home or Path(os.environ["LOCALAPPDATA"]) / "pixelChaser"
+    home = home or Path(os.environ["LOCALAPPDATA"]) / "OrthoCraft"
     icon = home / ICON.name
     changed = not icon.exists() or icon.read_bytes() != ICON.read_bytes()
     if changed:
         home.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ICON, icon)
-    wanted = [(PROJECT_SUFFIX, KIND), (KIND, "pixelChaser project"),
+    wanted = [(PROJECT_SUFFIX, KIND), (".pxlc", KIND), (KIND, "OrthoCraft project"),
               (rf"{KIND}\DefaultIcon", f"{icon},0")]
     if RUN.exists():
         wanted.append((rf"{KIND}\shell\open\command", f'"{RUN}" "%1"'))

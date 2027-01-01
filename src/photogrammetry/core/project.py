@@ -1,4 +1,4 @@
-"""The project model and its JSON file format (.pxlc).
+"""The project model and its JSON file format (.octo).
 
 World coordinates are always (easting, northing, elevation) as doubles in the
 project's coordinate system and unit. Elevation uses the same unit as E and N.
@@ -12,8 +12,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 FORMAT_VERSION = 1
-PROJECT_SUFFIX = ".pxlc"
-OLD_SUFFIX = ".pgproj"  # still opens, and saves back under its own name
+PROJECT_SUFFIX = ".octo"
+OLD_SUFFIXES = (".pxlc", ".pgproj")  # still open, and save back under their own names
 
 ROLE_CONTROL = "control"
 ROLE_CHECK = "check"

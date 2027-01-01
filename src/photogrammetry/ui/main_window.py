@@ -16,7 +16,7 @@ from photogrammetry import APP_NAME
 from photogrammetry.core import linework as geometry, photos as photos_mod
 from photogrammetry.core import sample
 from photogrammetry.core.preview import full_is_current
-from photogrammetry.core.project import (KIND_POINT, KIND_POLYGON, OLD_SUFFIX, PROJECT_SUFFIX,
+from photogrammetry.core.project import (KIND_POINT, KIND_POLYGON, OLD_SUFFIXES, PROJECT_SUFFIX,
                                         Project)
 from photogrammetry.pipeline import STAGES
 
@@ -38,7 +38,7 @@ from .workers import _Progress, run_task
 PAGES = ("Photos", "Control Points", "Processing", "Orthomosaic", "3D View")
 DRAWING_PAGES = ("Orthomosaic", "3D View")
 FILTER = f"{APP_NAME} project (*{PROJECT_SUFFIX})"
-OPEN_FILTER = f"{APP_NAME} project (*{PROJECT_SUFFIX} *{OLD_SUFFIX})"
+OPEN_FILTER = f"{APP_NAME} project (*{PROJECT_SUFFIX} *{' *'.join(OLD_SUFFIXES)})"
 
 
 CONTROL_DONE = "control_done"  # project setting: Next was pressed on Control Points
@@ -477,7 +477,7 @@ class MainWindow(QMainWindow):
         if not folder:
             return
         target = Path(folder) / "sample-site"
-        for suffix in (PROJECT_SUFFIX, OLD_SUFFIX):
+        for suffix in (PROJECT_SUFFIX, *OLD_SUFFIXES):
             if (target / f"sample{suffix}").exists():
                 self.open_project(target / f"sample{suffix}")
                 return

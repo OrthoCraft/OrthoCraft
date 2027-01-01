@@ -17,7 +17,7 @@ def main() -> int:
     # The old name stays underneath: Qt files the map cache under it.
     app.setApplicationName("Photogrammetry")
     if sys.platform == "win32":  # so the taskbar shows our icon, not Python's
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("pixelChaser.app")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("OrthoCraft.app")
         try:
             if fileicon.register():
                 fileicon.refresh_explorer()
