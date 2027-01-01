@@ -10,8 +10,8 @@ import vtk
 from osgeo import gdal
 from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
-from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QSlider, QSpinBox,
-                               QSplitter, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QMessageBox, QSlider,
+                               QSpinBox, QSplitter, QVBoxLayout, QWidget)
 from pyvistaqt import QtInteractor
 from vtk.util.numpy_support import numpy_to_vtk, vtk_to_numpy
 
@@ -85,7 +85,7 @@ class View3D(QWidget):
         self._loaded = ""
         self._actors: list = []  # per tile, one actor for each level; or the mesh
         self._shown = None  # levels drawn of each tile
-        self._drawn = None  # the file the camera was last set up on
+        self._framed = None  # the file the camera was last set up on
         self._spacing = None  # between each tile's points
         self._shaders: list = []  # one for each tile, holding its point width
         self._drawn = 0
@@ -147,7 +147,6 @@ class View3D(QWidget):
         self.edl.setChecked(False)  # it rings every pinhole in black
         self.edl.setToolTip("Eye-Dome Lighting: shades edges and steps so shapes stand out.")
         self.edl.toggled.connect(lambda _: self._shade())
-        bar.addWidget(self.edl)
         self.smooth = chip("Smooth Color")
         self.smooth.setAutoExclusive(False)
         self.smooth.setChecked(False)
@@ -182,8 +181,6 @@ class View3D(QWidget):
         self.measure_button.toggled.connect(self._measure)
         self.measure: MeasurePanel | None = None  # made when first opened
         self._measure_actors: list = []
-        if source is None:
-            bar.addWidget(self.measure_button)
         self.linework_slot = QHBoxLayout()
         bar.addLayout(self.linework_slot)
         bar.addWidget(button("Open File…", self._open))
@@ -225,6 +222,7 @@ class View3D(QWidget):
             self.split.addWidget(self.profile.panel)
         self._add_view_buttons()
         self.cloud_panel = cloud_view.CloudPanel(self.plotter.interactor)
+        self.cloud_panel.keep_below(self.view_buttons)
         self.cloud_panel.changed.connect(self._recolor)
         self.cloud_panel.switched.connect(self._hide_classes)
         self.markers = PointMarkers(self.plotter, every_line=False)
@@ -326,7 +324,7 @@ class View3D(QWidget):
         self.source.blockSignals(False)
 
     def _add_view_buttons(self) -> None:
-        """Top, Front, Side and Fit, down the view's top left corner."""
+        """Top, Front, Side, Fit, EDL and Measure, down the view's top left corner."""
         self.view_buttons = QFrame(self.plotter.interactor, objectName="cloudview")
         # The viewer paints straight to the screen: only a window of its own shows over it.
         self.view_buttons.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
@@ -338,8 +336,13 @@ class View3D(QWidget):
             b = button(title, lambda _=False, n=name: self.controls.view(n))
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # Space belongs to drawing
             box.addWidget(b)
+        box.addWidget(cloud_view.rule())
+        switches = [self.edl] + ([self.measure_button] if not self._fixed else [])
+        for b in switches:
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            box.addWidget(b)
         self.view_buttons.adjustSize()
-        self.view_buttons.move(10, 10)
+        self.view_buttons.move(cloud_view.MARGIN, cloud_view.MARGIN)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -360,10 +363,9 @@ class View3D(QWidget):
 
     def _measure(self, on: bool) -> None:
         if on and self.measure is None:
-            self.measure = MeasurePanel(self.state)
+            self.measure = MeasurePanel(self.state, self.plotter.interactor)
             self.measure.changed.connect(self._draw_measure)
             self.measure.dismissed.connect(lambda: self.measure_button.setChecked(False))
-            self.row.addWidget(self.measure)
         if self.measure is None:
             return
         if on:
@@ -372,7 +374,6 @@ class View3D(QWidget):
         else:
             self.measure.hide()
         self._draw_measure()
-        QTimer.singleShot(0, self._wrap)
 
     @property
     def measuring(self) -> bool:
@@ -453,7 +454,7 @@ class View3D(QWidget):
         path = self._path()
         self._loaded = path
         # The same file written again (fine detail, noise filter): stay where the user was.
-        stay = self.plotter.camera_position if self.model and path == self._drawn else None
+        stay = self.plotter.camera_position if self.model and path == self._framed else None
         self._remove_model()
         self.plotter.clear()
         self._snap_actors, self._snap, self._depths = [], None, (None, None)
@@ -500,7 +501,7 @@ class View3D(QWidget):
         self._draw_linework()
         self._draw_measure()
         self.controls.view("fit")
-        self._drawn = path
+        self._framed = path
         if stay is not None:
             self.plotter.camera_position = stay
         self._attach_tools()
@@ -911,7 +912,7 @@ class View3D(QWidget):
         if self.state.draft:
             layer = project.layer(self.state.active_layer)
             color = layer.color if layer else "#ffffff"
-            line(self._flat_nan(geometry.tessellate(self.state.draft_feature(), tol)[0]), color, 3)
+            line(self._flat_nan(geometry.tessellate(self.state.draft_shown(), tol)[0]), color, 3)
             mid = self.state.pending_mid
             dots(self._local(self.state.draft + ([mid] if mid else [])), color, 11)
         self.plotter.render()
@@ -1119,6 +1120,8 @@ class View3D(QWidget):
             self._show_info(None)
         if kind == QEvent.Type.Resize and self.cloud_panel.isVisible():
             self.cloud_panel.place()
+        if kind == QEvent.Type.Resize and self.measure is not None:
+            self.measure.place()
         if kind == QEvent.Type.MouseMove and not event.buttons():
             self._hover = event.position()
             if self.profile:
@@ -1210,12 +1213,48 @@ class View3D(QWidget):
                     self._snap = "cloud", [float(v) for v in world]
         self._mark_snap()
 
+    def _rubber(self) -> list:
+        """Screen strokes that follow the cursor while an outline is drawn: from its last
+        corner to the cursor, and a ring on the first corner once it can be closed there."""
+        draft = self.state.draft
+        if (self.state.tool != KIND_POLYGON or not draft or self._hover is None
+                or self.model is None or self.controls.busy):
+            return []
+        rows = np.array([[np.nan if v is None else v for v in p] for p in (draft[0], draft[-1])])
+        first, last = self._project(rows)[:, :2]
+        closing = self._snap is not None and self._snap[0] == "end" and len(draft) >= 3
+        to = first if closing else (self._hover.x(), self._hover.y())
+        ratio = self.plotter.interactor.devicePixelRatioF()
+        height = self.plotter.interactor.height()
+
+        def flip(x, y):
+            return x * ratio, (height - y) * ratio
+
+        cells = [[flip(*last), flip(*to)]]
+        if len(draft) >= 3:
+            x, y = flip(*first)
+            radius = (geometry.SNAP_END if closing else 5) * ratio
+            cells.append([(x + radius * np.cos(a), y + radius * np.sin(a))
+                          for a in np.linspace(0, 2 * np.pi, 25)])
+        return cells
+
     def _mark_snap(self) -> None:
         renderer = self.plotter.renderer
         for actor in self._snap_actors:
             renderer.RemoveViewProp(actor)
         self._snap_actors = []
-        if self._snap is not None and self.model is not None:
+        rubbed = 0
+        cells = self._rubber()
+        if cells:
+            layer = self.state.project.layer(self.state.active_layer)
+            ratio = self.plotter.interactor.devicePixelRatioF()
+            for color, width in (("#000000", 4), (layer.color if layer else "#ffffff", 2)):
+                actor = screen_lines(cells, color, width * ratio)
+                renderer.AddViewProp(actor)
+                self._snap_actors.append(actor)
+            rubbed = len(self._snap_actors)
+        if (self._snap is not None and self.model is not None
+                and self.state.tool != KIND_POLYGON):  # an outline shows a ring instead
             kind, world = self._snap
             x, y, _ = self._project(np.array([[np.nan if v is None else v for v in world]]))[0]
             ratio = self.plotter.interactor.devicePixelRatioF()
@@ -1238,7 +1277,7 @@ class View3D(QWidget):
             style.SetBackgroundOpacity(0.9)
             label.SetPosition(at[0] + 14 * ratio, at[1] - 26 * ratio)
             self._snap_actors.append(label)
-            for actor in self._snap_actors:
+            for actor in self._snap_actors[rubbed:]:
                 renderer.AddViewProp(actor)
         self.plotter.render()
 
@@ -1430,6 +1469,8 @@ class View3D(QWidget):
             line = self._feature_at(pos) if self.state.tool == TOOL_SELECT else None
             if line is not None and line in self.state.selection:
                 self.line_menu.emit("lines", line, self.plotter.interactor.mapToGlobal(pos.toPoint()))
+            elif self.state.tool == KIND_POLYGON and self.state.draft:
+                self.state.undo_vertex()  # an outline is closed on its first corner
             else:
                 self.state.finish()
         elif button == Qt.MouseButton.LeftButton:
@@ -1465,7 +1506,7 @@ class View3D(QWidget):
             self.open_point(name)
         elif self.state.drawing:
             placed = self._place_vertex(pos)
-            self._show_info(placed)
+            self._show_info(None if self.state.tool == KIND_POLYGON else placed)
         elif self.state.tool == TOOL_SELECT:
             if move and self.state.vertex is not None:  # Ctrl+click moves the picked point
                 snap = self._line_snap(pos, skip=self.state.selected)

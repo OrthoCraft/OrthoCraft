@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QAbstractButton, QHBoxLayout, QLabel, QListWidget,
-                               QListWidgetItem)
+                               QListWidgetItem, QMessageBox)
 
 from photogrammetry.core import area, finedetail
 from photogrammetry.core.options import DenseOptions
@@ -22,7 +22,8 @@ from .state import TOOL_PAN, AppState
 from .widgets import Card, button, muted
 from .workers import run_task
 
-CLICK = "Click around the curb. Space, Enter or a double-click closes the outline."
+CLICK = ("Click around the curb. Right-click takes back the last point. Click the first point, "
+         "or press Space or Enter, to close the outline.")
 
 
 class FinePanel(Card):
@@ -171,6 +172,14 @@ class FinePanel(Card):
                         lambda p: dense.run(snapshot, folder, p, patch_only=True), cancellable=True)
         if done is None or self.state.project is not project:
             return
+        missed = snapshot.settings.get("fine_missed", [])
+        if missed:
+            said = (f"No fine detail was found in {', '.join(missed)}. "
+                    "Its points were kept as they were.")
+            QMessageBox.warning(self, "Fine Detail", said)
+            if len(missed) == len(finedetail.outlines(snapshot)):  # the cloud is as it was
+                self.note.setText(said)
+                return
         if project.products.orthomosaic:  # it can use the new surface
             project.settings[ORTHO_STALE] = True
         self.state.touch(self.state.products_changed)

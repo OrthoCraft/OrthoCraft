@@ -14,6 +14,7 @@ OrthoCraft's own code is licensed under Apache 2.0 or MIT (see `LICENSE-APACHE` 
 | PDAL | Ground classification | BSD 3-Clause | https://github.com/PDAL/PDAL |
 | LaMa (ONNX) | Generative Fill | Apache 2.0 | https://huggingface.co/Carve/LaMa-ONNX |
 | NVIDIA CUDA and cuDSS libraries | Graphics card computing | NVIDIA's license agreements | https://docs.nvidia.com/cuda/eula/ |
+| OpenSfM camera sensor list | Starting focal length when a photo records none | BSD (`src/photogrammetry/resources/sensors_opensfm.LICENSE.txt`) | https://github.com/mapillary/OpenSfM |
 | Geoid grids | Height conversion | Published by NOAA and NGA, distributed by the PROJ project | https://cdn.proj.org |
 
 ## Python and its libraries

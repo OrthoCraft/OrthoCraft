@@ -402,6 +402,7 @@ def run(project: Project, progress=lambda f, message: None) -> dict:
     figures["seconds"] = time.monotonic() - began
     np.savez_compressed(file_of(cloud), stamp=made, classes=every, figures=json.dumps(figures),
                         check=todo, corner=corner)
+    cloud.with_name("dense_classes_auto.npz").unlink(missing_ok=True)  # from before this run
     progress(1.0, "Done")
     return figures
 

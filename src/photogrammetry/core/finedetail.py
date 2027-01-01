@@ -37,8 +37,10 @@ def record_path(cloud: str | Path) -> Path:
     return Path(cloud).with_name(Path(cloud).stem + "_fine.json")
 
 
-def record(cloud: str | Path, project: Project) -> None:
-    record_path(cloud).write_text(json.dumps([key(f) for _, f in outlines(project)]))
+def record(cloud: str | Path, project: Project, leave_out=()) -> None:
+    """leave_out: keys of outlines this cloud has no fine points for."""
+    record_path(cloud).write_text(json.dumps(
+        [k for k in (key(f) for _, f in outlines(project)) if k not in leave_out]))
 
 
 def measured(cloud: str | Path) -> set[str]:

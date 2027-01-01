@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 from scipy.spatial import cKDTree
 
-METHOD = 4  # raise when the same inputs would give other lines
+METHOD = 5  # raise when the same inputs would give other lines
 LEAST = 5  # vertices: shorter lines are left out
 
 
@@ -75,7 +75,7 @@ def of_tin(points: np.ndarray, faces: np.ndarray, interval: float, base: float =
 
 
 # How far along a line its wiggles are evened out, and the most a line may move, in feet.
-SMOOTHING = {"Off": (0.0, 0.0), "Light": (1.5, 0.5), "Strong": (4.0, 1.5)}
+SMOOTHING = {"Off": (0.0, 0.0), "Light": (1.0, 0.2), "Strong": (4.0, 1.5)}
 
 
 def smoothed(lines: list, level: str, foot: float = 1.0, fixed=None) -> list:

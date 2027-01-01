@@ -444,7 +444,8 @@ class MapView(QWidget):
             self._paint_points(qp)
         if self.linework:
             self._paint_features(qp)
-            self._paint_snap(qp)
+            if self.state.tool != KIND_POLYGON:  # an outline shows a ring instead
+                self._paint_snap(qp)
         if self.outlining:
             self._paint_outline(qp)
         if self.measure:
@@ -758,7 +759,19 @@ class MapView(QWidget):
             if self._hover is not None and self.state.drawing:
                 hover = (list(self._snap[1]) if self._snap
                          else [*self.to_world(self._hover), None])
-            if hover is not None and (mid is not None or self.state.tool != TOOL_ARC):
+            if self.state.tool == KIND_POLYGON:  # open until closed on its first corner
+                closing = (self._hover is not None
+                           and self._closes([v[:2] for v in draft], self._hover))
+                points = [self.to_screen(*v[:2]) for v in draft]
+                if self._hover is not None:
+                    points.append(points[0] if closing else self._hover)
+                qp.setBrush(Qt.BrushStyle.NoBrush)
+                for pen in (QPen(QColor(0, 0, 0, 190), 3.5), QPen(color, 2)):
+                    qp.setPen(pen)
+                    qp.drawPolyline(QPolygonF(points))
+                if closing:
+                    self._paint_close(qp, [v[:2] for v in draft])
+            elif hover is not None and (mid is not None or self.state.tool != TOOL_ARC):
                 preview = self.state.draft_feature(hover)
                 preview.segments += [mid if mid is not None else
                                      "curve" if self.state.tool == "curve" else None]
@@ -902,6 +915,8 @@ class MapView(QWidget):
                     self.line_menu.emit(*spot, event.globalPosition().toPoint())
                 elif line is not None and line in self.state.selection:
                     self.line_menu.emit("lines", line, event.globalPosition().toPoint())
+                elif self.state.tool == KIND_POLYGON and self.state.draft:
+                    self.state.undo_vertex()  # an outline is closed on its first corner
                 else:
                     self.state.finish()
         elif click and event.button() == Qt.MouseButton.LeftButton:

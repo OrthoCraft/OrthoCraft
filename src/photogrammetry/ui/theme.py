@@ -227,9 +227,13 @@ QFrame#guide {{ background: {CARD}; border: 1px solid {BORDER}; border-radius: 1
 QWidget#guideBody {{ background: {CARD}; }}
 QFrame#job {{ background: {SOFT}; border: 1px solid {BORDER}; border-radius: 10px; }}
 QTimeEdit#at {{ background: {CARD}; border: 1px solid {BORDER}; border-radius: 8px; padding: 5px 8px; }}
-QFrame#cloudview {{ background: {CARD}; border: 1px solid {BORDER}; }}
-QFrame#cloudview QLabel, QFrame#cloudview QPushButton {{ font-size: 8.5pt; }}
-QFrame#cloudview QWidget#segment QPushButton {{ padding: 2px; min-width: 20px; min-height: 14px; }}
+QFrame#cloudview {{ background: {CARD}; border: 1px solid {BORDER}; border-radius: 12px; }}
+QFrame#cloudview QLabel, QFrame#cloudview QPushButton {{ font-size: 9pt; }}
+QFrame#cloudview QLabel[heading="true"] {{ font-size: 10pt; }}
+QFrame#cloudview QPushButton {{ padding: 3px 8px; }}
+QFrame#cloudview QPushButton[chip="true"] {{ border-radius: 9px; }}
+QFrame#cloudview QWidget#segment QPushButton {{ padding: 3px 2px; min-width: 24px;
+                                               min-height: 14px; }}
 QLabel#theme {{ color: #ffffff; }}
 QLabel[heading="true"] {{ color: {STRONG}; font-size: 11pt; font-weight: 600; }}
 QLabel[muted="true"] {{ color: {MUTED}; }}

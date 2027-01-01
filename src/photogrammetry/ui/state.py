@@ -240,6 +240,14 @@ class AppState(QObject):
                        sources=self.draft_sources + ([""] if extra else [])
                        if any(self.draft_sources) else [])
 
+    def draft_shown(self) -> Feature:
+        """The draft as the views draw it: an outline stays open until it is closed on its
+        first corner, like the other outlines."""
+        feature = self.draft_feature()
+        if feature.kind == KIND_POLYGON:
+            feature.kind = KIND_LINE
+        return feature
+
     def close_draft(self) -> None:
         """Finish the line being drawn back at its start."""
         if len(self.draft) < 3:

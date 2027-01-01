@@ -16,12 +16,12 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen
 from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox, QScrollArea,
                                QStackedWidget, QVBoxLayout, QWidget)
 
-from photogrammetry.core import detail
+from photogrammetry.core import detail, lenses, share
 from photogrammetry.core import preflight, report
 from photogrammetry.core.log import DONE, ERROR, INFO, WARNING, explain, memory_use, duration
 from photogrammetry.core.options import (CalibrationOptions, DenseOptions, OrthoOptions,
@@ -225,6 +225,18 @@ class ProcessPage(QWidget):
         column.addWidget(self.preview_row)
         self.report_button = button("View Quality Report", self.report_requested.emit)
         column.addWidget(self.report_button)
+        self.camera_row = QWidget()
+        line = QHBoxLayout(self.camera_row)
+        line.setContentsMargins(0, 0, 0, 0)
+        self.save_camera = button("Save Camera", self._save_camera)
+        self.save_camera.setToolTip("Keeps this calibration's lens values on this computer. "
+                                    "Later calibrations with this camera start from them.")
+        line.addWidget(self.save_camera)
+        self.share_camera = button("Share Camera", self._share_camera)
+        self.share_camera.setToolTip("Opens a web form filled with the camera, lens values and "
+                                     "error numbers. Nothing is sent until you submit it.")
+        line.addWidget(self.share_camera)
+        column.addWidget(self.camera_row)
         column.addStretch(1)
         scroll = QScrollArea(widgetResizable=True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
@@ -528,11 +540,55 @@ class ProcessPage(QWidget):
         self.preview_switch.blockSignals(False)
         self.facts_title.setVisible(key == "align" and bool(facts))
         self.report_button.setVisible(key == "align" and bool(facts))
+        self.camera_row.setVisible(key == "align" and bool(facts) and not results.simulated)
+        self.share_camera.setVisible(bool(share.FORM))
         self.notice.setText(notice)
         self.notice.setVisible(bool(notice))
         self.panel_button.setText(action)
         self.panel_button.setEnabled(enabled)
         self._lock_settings()
+
+    def _good_enough(self, title: str) -> bool:
+        error = self.state.project.results.reprojection_px
+        return error is None or error <= 1.5 or QMessageBox.question(
+            self, title, f"This calibration's reprojection error is {error:.2f} px, which is "
+            "high. Use its lens values anyway?") == QMessageBox.StandardButton.Yes
+
+    def _save_camera(self) -> None:
+        found = lenses.solved(self.state.project)
+        if not found:
+            QMessageBox.information(self, "Save Camera", "The photos don't record the camera "
+                                    "and focal length, so there is nothing to save it under.")
+            return
+        if not self._good_enough("Save Camera"):
+            return
+        try:
+            lenses.save([row for _, _, row in found])
+        except OSError as exc:
+            QMessageBox.warning(self, "Save Camera", f"The camera could not be saved: {exc}")
+            return
+        names = ", ".join(sorted({row["camera"] for _, _, row in found}))
+        self.state.message.emit(f"Saved {names}. New calibrations start from these values.")
+
+    def _share_camera(self) -> None:
+        found = share.values(self.state.project)
+        if not found:
+            QMessageBox.information(self, "Share Camera", "This calibration has no lens values "
+                                    "of its own to share.")
+            return
+        if not self._good_enough("Share Camera"):
+            return
+        for camera in found:  # one form for each lens
+            box = QMessageBox(QMessageBox.Icon.Question, "Share Camera",
+                              "A web form will open filled with exactly this. Nothing is sent "
+                              "until you press Submit there.", parent=self)
+            box.setInformativeText(share.text(camera))
+            opening = box.addButton("Open Form", QMessageBox.ButtonRole.AcceptRole)
+            box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            if box.clickedButton() is not opening:
+                return
+            QDesktopServices.openUrl(QUrl(share.link(camera), QUrl.ParsingMode.StrictMode))
 
     @staticmethod
     def _file(path: str) -> bool:
@@ -860,6 +916,13 @@ class ProcessPage(QWidget):
                     aligned = (f" {sum(c.calibrated for c in results.cameras)} of "
                                f"{len(results.cameras)} photos aligned.")
                 self.state.add_log(DONE, f"{job} finished in {took}.{aligned}", closes=job)
+                missed = snapshot.settings.get("fine_missed") if stage.key == "dense" else None
+                if missed:
+                    said = (f"No fine detail was found in {', '.join(missed)}. The points "
+                            "there are as measured without Fine Detail.")
+                    self.state.add_log(WARNING, said)
+                    if not quiet:
+                        QMessageBox.warning(self, "Fine Detail", said)
                 if stage.run is align.run:
                     self.state.add_log(INFO, "Calibration locked.")
                     for text in report.suspects(project):

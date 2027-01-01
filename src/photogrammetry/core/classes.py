@@ -11,8 +11,8 @@ from scipy import ndimage
 from . import densereport
 from .project import UNITS, Project
 
-UNCLASSIFIED, GROUND, LOW, MEDIUM, HIGH, BUILDING, NOISE = 1, 2, 3, 4, 5, 6, 7
-NAMES = {UNCLASSIFIED: "Unclassified", GROUND: "Ground", LOW: "Low Vegetation",
+NEVER, UNCLASSIFIED, GROUND, LOW, MEDIUM, HIGH, BUILDING, NOISE = 0, 1, 2, 3, 4, 5, 6, 7
+NAMES = {NEVER: "Never Classified", UNCLASSIFIED: "Unclassified", GROUND: "Ground", LOW: "Low Vegetation",
          MEDIUM: "Medium Vegetation", HIGH: "High Vegetation", BUILDING: "Building",
          NOISE: "Low Noise"}
 BRIDGED = 1.0  # metres: gaps in the ground up to about this wide are filled from their edges
@@ -25,6 +25,31 @@ def file_of(cloud: Path) -> Path:
 def stamp(cloud: Path) -> str:
     stat = cloud.stat()
     return json.dumps([stat.st_size, stat.st_mtime_ns])
+
+
+def held(cloud: Path) -> list[tuple[Path, dict]]:
+    """The classes files that belong to the cloud as it is, to be carried to a changed one."""
+    found, now = [], stamp(cloud)
+    for path in (file_of(cloud), cloud.with_name("dense_classes_auto.npz")):
+        if path.exists():
+            with np.load(path) as saved:
+                if str(saved["stamp"]) == now:
+                    found.append((path, {k: saved[k] for k in saved.files}))
+    return found
+
+
+def carry(cloud: Path, files: list, stayed: np.ndarray, added: int) -> None:
+    """Save held() classes for the changed cloud: the points that stayed, in order, then
+    the added ones, never classified."""
+    for path, saved in files:
+        every = np.concatenate([saved["classes"][stayed], np.full(added, NEVER, np.uint8)])
+        figures = json.loads(str(saved["figures"]))
+        counts = np.bincount(every, minlength=8)
+        figures["counts"] = {str(c): int(counts[c]) for c in NAMES}
+        part = path.with_name(path.stem + ".tmp.npz")
+        np.savez_compressed(part, **dict(saved, classes=every, stamp=stamp(cloud),
+                                         figures=json.dumps(figures)))
+        part.replace(path)
 
 
 def noise_file(cloud: Path) -> Path:

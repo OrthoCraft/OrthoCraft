@@ -6,33 +6,50 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, QRectF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
-                               QListWidget, QListWidgetItem, QMessageBox, QVBoxLayout)
+                               QListWidget, QListWidgetItem, QMessageBox, QVBoxLayout, QWidget)
 
 from ..core import volume
+from . import theme
 from .state import AppState
+from .cloud_view import MARGIN, round_off
 from .widgets import Card, button, muted
 
 KEY = "measurements"  # in the project's settings
+WIDTH, DOCKED_WIDTH = 260, 330
 
 
 class MeasurePanel(Card):
+    """A card beside the map, or, given a view, floating over its top right corner."""
+
     changed = Signal()  # outlines or the one picked: draw them again
     dismissed = Signal()
+    floating = False  # Qt sends events before __init__ has set it
 
-    def __init__(self, state: AppState):
+    def __init__(self, state: AppState, over: QWidget | None = None):
         super().__init__("Measure")
+        self.floating = over is not None
+        if self.floating:
+            self.setParent(over)
+            # The viewer paints straight to the screen: only a window of its own shows over it.
+            self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+            self.setCursor(Qt.CursorShape.ArrowCursor)
+            self.body.setContentsMargins(12, 8, 12, 12)
+            self.body.setSpacing(6)
         self.state = state
         self.corners: list = []  # [e, n, z or None] of the outline being drawn
         self._figures: dict = {}
-        self.setFixedWidth(330)
+        self.setFixedWidth(WIDTH if self.floating else DOCKED_WIDTH)
 
         hint = muted("Click around the ground or pile, then click the first point or press Enter. "
                      "Backspace removes a point.")
         hint.setWordWrap(True)
         self.body.addWidget(hint)
         self.list = QListWidget()
+        if self.floating:
+            self.list.setFixedHeight(84)
         self.list.setToolTip("Double-click a name to change it.")
         self.list.currentRowChanged.connect(lambda _: self._picked())
         self.list.itemChanged.connect(self._renamed)
@@ -71,6 +88,45 @@ class MeasurePanel(Card):
         state.products_changed.connect(self._show_figures)
         self.hide()
 
+    # The card ----------------------------------------------------------------
+
+    def place(self) -> None:
+        """Floating: keep to the top right corner."""
+        if not self.floating:
+            return
+        self.body.activate()
+        height = self.body.totalHeightForWidth(WIDTH)
+        self.resize(WIDTH, height if height > 0 else self.sizeHint().height())
+        self.move(max(self.parentWidget().width() - WIDTH - MARGIN, 0), MARGIN)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.floating:
+            round_off(self)
+
+    def paintEvent(self, event):
+        if not self.floating:
+            super().paintEvent(event)
+            return
+        qp = QPainter(self)
+        qp.setRenderHint(QPainter.RenderHint.Antialiasing)
+        qp.setBrush(QColor(theme.CARD))
+        qp.setPen(QColor(theme.BORDER))
+        qp.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 12, 12)
+
+    def event(self, event):
+        if not self.floating:
+            return super().event(event)
+        if event.type() == QEvent.Type.LayoutRequest and not self.isHidden():
+            self.place()
+        # Clicks, keys and the wheel on the card must not reach the viewer underneath.
+        if event.type() in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseButtonRelease,
+                            QEvent.Type.MouseButtonDblClick, QEvent.Type.MouseMove,
+                            QEvent.Type.Wheel, QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            event.accept()
+            return True
+        return super().event(event)
+
     # The outlines ----------------------------------------------------------
 
     def saved(self) -> list[dict]:
@@ -87,6 +143,8 @@ class MeasurePanel(Card):
         self.corners = []
         self.refill(self.picked())
         self.show()
+        self.place()
+        self.raise_()
 
     def refill(self, select: int = -1) -> None:
         self.list.blockSignals(True)

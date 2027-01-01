@@ -16,8 +16,9 @@ from PySide6.QtWidgets import (QButtonGroup, QFileDialog, QFrame, QGridLayout, Q
 from photogrammetry.core import breaklines, classedit, classes, contours, georef
 from photogrammetry.pipeline import classify, outputs
 
+from . import cloud_view
 from .camera_controls import screen_lines
-from .widgets import button, chip, muted, rule
+from .widgets import button, chip, heading, muted, rule
 from .workers import run_task
 
 MARGIN = 12
@@ -69,6 +70,7 @@ class ClassTools(QObject):
         self._picked_actor = None
         self._outline_actors: list = []
         self._add_contour_rows(view.cloud_panel)
+        view.cloud_panel.reclassify_asked.connect(self.run_classify)
         self._make_panel(view.plotter.interactor, view.cloud_panel)
         view.plotter.interactor.installEventFilter(self)  # asked before the camera controls
         self.state.features_changed.connect(self._status)
@@ -88,14 +90,14 @@ class ClassTools(QObject):
         pair = QButtonGroup(switch)
         self.off, self.on = panel._button("Off"), panel._button("On")
         for b in (self.off, self.on):
-            b.setFixedWidth(30)
+            b.setFixedWidth(34)
             pair.addButton(b)
             line.addWidget(b)
             # as for a class: a click anywhere on the pair turns it the other way
             b.clicked.connect(lambda _=False: self.set_contours(not self._shown))
         self.off.setChecked(True)
         self._shown = False  # the clicked button is checked before the click is heard
-        box.addLayout(_row("<b>Contours</b>", None, switch))
+        box.addLayout(_row(heading("Contours"), None, switch))
         self.create_button = button("Create Contours", self.create, primary=True)
         self.create_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.create_button.setToolTip(
@@ -125,7 +127,7 @@ class ClassTools(QObject):
             line.addWidget(b)
             b.clicked.connect(lambda _=False: self._status())
         self.smoothing["Light"].setChecked(True)
-        choice.setToolTip("Evens out jags in the lines. Light moves a line 0.5 ft at most,\n"
+        choice.setToolTip("Evens out jags in the lines. Light moves a line 0.2 ft at most,\n"
                           "Strong 1.5 ft. Press Update Contours to apply it. Export Surface\n"
                           "follows it too.")
         box.addWidget(QLabel("Smoothing"))
@@ -147,7 +149,7 @@ class ClassTools(QObject):
         self.export_button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         box.addWidget(self.export_button)
         box.addWidget(rule())
-        box.addWidget(QLabel("<b>Surface</b>"))
+        box.addWidget(heading("Surface"))
         self.spacing = QLineEdit()
         self.spacing.setFixedWidth(52)
         self.spacing.setStyleSheet("padding: 2px 6px; font-size: 8.5pt;")
@@ -171,12 +173,13 @@ class ClassTools(QObject):
         self.panel.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)  # shows over the viewer
         self.panel.setStyleSheet(style_of.styleSheet())
         self.panel.setCursor(Qt.CursorShape.ArrowCursor)
-        self.panel.setFixedWidth(210)
+        self.panel.setFixedWidth(cloud_view.WIDTH)
         self.panel.installEventFilter(self)
         box = QVBoxLayout(self.panel)
-        box.setContentsMargins(10, 8, 10, 10)
+        box.setContentsMargins(12, 10, 12, 12)
         box.setSpacing(6)
-        box.addWidget(QLabel("<b>Edit Classes</b>"))
+        box.addWidget(heading("Edit Classes"), 0, Qt.AlignmentFlag.AlignHCenter)
+        box.addWidget(rule())
         self.classify_button = button("Classify Points", self.run_classify, primary=True)
         self.classify_button.setToolTip("Sorts the points into ground, vegetation, buildings "
                                         "and so on. Contours and editing need this.")
@@ -195,7 +198,7 @@ class ClassTools(QObject):
         inner.addWidget(self.draw_button)
         self.count = QLabel()
         inner.addWidget(self.count)
-        inner.addWidget(QLabel("<b>Set To</b>"))
+        inner.addWidget(heading("Set To"))
         grid = QGridLayout()
         grid.setSpacing(4)
         inner.addLayout(grid)
@@ -219,11 +222,12 @@ class ClassTools(QObject):
         self.panel.hide()
 
     def place(self) -> None:
-        """The edit panel keeps to the top right corner."""
+        """The edit panel keeps to the right of the View card, their lower edges level."""
         self.panel.layout().activate()
         self.panel.resize(self.panel.width(), self.panel.sizeHint().height())
-        self.panel.move(max(self.view.plotter.interactor.width() - self.panel.width() - MARGIN, 0),
-                        MARGIN)
+        self.panel.move(MARGIN + cloud_view.WIDTH + 8,
+                        max(self.view.plotter.interactor.height() - self.panel.height() - MARGIN, 0))
+        cloud_view.round_off(self.panel)
 
     # The cloud being worked on ----------------------------------------------
 
@@ -244,6 +248,7 @@ class ClassTools(QObject):
         self.chosen, self._undo_out, self._band, self._band_actors = set(), [], None, []
         ready = usable and model.cls is not None
         self.contour_box.setVisible(ready)
+        view.cloud_panel.reclassify.setVisible(ready)
         self.panel.setVisible(usable)
         if not ready:
             self.off.setChecked(True)
@@ -254,7 +259,7 @@ class ClassTools(QObject):
             self.interval.setText("0.25" if unit == "m" else "1.0")
         self.spacing_unit.setText(self.unit.text())
         if not self.spacing.text():
-            self.spacing.setText("0.5" if unit == "m" else "2.0")
+            self.spacing.setText("0.3" if unit == "m" else "1.0")
         if usable:
             self.classify_button.setVisible(not ready)
             self.editing.setVisible(ready)
@@ -278,6 +283,15 @@ class ClassTools(QObject):
     def run_classify(self) -> None:
         if self.model is None:
             return
+        cloud = Path(self.state.project.products.dense)
+        if classes.by_hand_mask(cloud, self.model.total_points).any() and QMessageBox.question(
+                self.view, "Classify Points",
+                "Classes you set by hand will be replaced. Classify all the points again?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        if self.edits is not None:
+            self.edits.wait()  # its file is about to be written again
         done = run_task(self.view, "Classify Points",
                         lambda progress: classify.run(self.state.project, progress),
                         cancellable=True)
@@ -875,7 +889,6 @@ class ClassTools(QObject):
             except ValueError as exc:
                 QMessageBox.warning(self.view, "Contours", str(exc))
                 return
-            lift = 0.1 / (1.0 if self.unit.text() == "m" else 0.3048)
             kinds = [(MINOR, 1.2, []), (MAJOR, 2.6, []), (LEFT_OUT, 1.6, []), (PICKED, 4.0, [])]
             for number, (height, xy) in enumerate(self.lines):
                 kind = (3 if number in self.chosen else 2 if number in self.out
@@ -886,7 +899,7 @@ class ClassTools(QObject):
                     continue
                 points, cells, n = [], [], 0
                 for height, xy in some:
-                    at = np.column_stack([xy, np.full(len(xy), height + lift)])
+                    at = np.column_stack([xy, np.full(len(xy), height)])
                     points.append(at - self.model.origin)
                     cells.append(np.r_[len(xy), np.arange(n, n + len(xy))])
                     n += len(xy)

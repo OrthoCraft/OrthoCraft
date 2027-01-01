@@ -38,7 +38,7 @@ def test_a_fine_outline_hands_over_evenly_across_its_edge():
 def test_fine_points_are_swapped_into_a_finished_cloud(tmp_path):
     import laspy
 
-    from photogrammetry.core.area import Area
+    from photogrammetry.core import classes
     from photogrammetry.pipeline import dense
 
     def ply(path, step, height):
@@ -53,13 +53,27 @@ def test_fine_points_are_swapped_into_a_finished_cloud(tmp_path):
     ply(tmp_path / "fine.ply", 0.1, 1.0)
     cloud = tmp_path / "dense.las"
     dense._to_las(tmp_path / "coarse.ply", cloud, origin, 1.0)
-    ramp = Area([np.array([[2.0, 2], [6, 2], [6, 6], [2, 6]])], margin=0.0)
+    square = np.array([[2.0, 2], [6, 2], [6, 6], [2, 6]])
+    empty = square + 20  # ground the fine points never reach
+    n = len(laspy.read(cloud).points)
+    np.savez_compressed(classes.file_of(cloud), stamp=classes.stamp(cloud),
+                        classes=np.full(n, classes.GROUND, np.uint8), figures="{}")
+
+    def patch(*polygons):
+        return dense._add_patch(cloud, tmp_path / "fine.ply", list(polygons), 0.5, origin, 1.0,
+                                0.0, "off", lambda f, m: None)
+
+    before = cloud.read_bytes()
+    assert patch(empty) == [False] and cloud.read_bytes() == before
     for _ in range(2):  # doing it again doesn't pile points up
-        dense._add_patch(cloud, tmp_path / "fine.ply", ramp, 0.5, origin, 1.0, 0.0, "off",
-                         lambda f, m: None)
+        assert patch(square, empty) == [True, False]
         las = laspy.read(cloud)
         x, y, z = np.asarray(las.x) - 1000, np.asarray(las.y) - 2000, np.asarray(las.z) - 50
         inside = (x > 2.5) & (x < 5.5) & (y > 2.5) & (y < 5.5)
         outside = (x > 7.5) | (y > 7.5)
         assert np.allclose(z[inside], 1) and 800 < inside.sum() < 900
         assert np.allclose(z[outside], 0) and outside.sum() == (50 * 50 - 38 * 38)
+        # The classes stay with the points that stayed; the new ones have none.
+        cls = classes.held(cloud)[0][1]["classes"]
+        assert len(cls) == len(z) and (cls[inside] == classes.NEVER).all()
+        assert (cls[outside] == classes.GROUND).all()

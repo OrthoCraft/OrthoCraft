@@ -3,17 +3,21 @@ bottom left corner of the 3D viewer."""
 from __future__ import annotations
 
 import numpy as np
-from PySide6.QtCore import QEvent, Qt, Signal
-from PySide6.QtWidgets import QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtCore import QEvent, QRectF, Qt, Signal
+from PySide6.QtGui import QPainterPath, QRegion
+from PySide6.QtWidgets import (QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel,
+                               QScrollArea, QVBoxLayout, QWidget)
 
 from photogrammetry.core import classes, model3d
 
 from . import theme
-from .widgets import chip, rule
+from .widgets import button, chip, heading, rule
 
 CLASSIFICATION, RGB, HEIGHT, INTENSITY = "Classification", "RGB", "Height", "Intensity"
 MODES = (CLASSIFICATION, RGB, HEIGHT, INTENSITY)
 MARGIN = 12
+LEAST_ROWS = 60  # pixels of the class list kept in the shortest view
+WIDTH = 240  # of the panels over the viewer
 # The panel's order: code, short name, colour.
 CLASSES = ((classes.GROUND, "Ground", (170, 130, 85)),
            (classes.LOW, "Low Veg.", (150, 200, 110)),
@@ -21,6 +25,7 @@ CLASSES = ((classes.GROUND, "Ground", (170, 130, 85)),
            (classes.HIGH, "High Veg.", (35, 110, 60)),
            (classes.BUILDING, "Building", (80, 120, 215)),
            (classes.UNCLASSIFIED, "Unclassified", (235, 90, 70)),
+           (classes.NEVER, "Never Classified", (255, 255, 255)),
            (classes.NOISE, "Low Noise", (0, 0, 0)))
 OTHER = (150, 150, 150)  # codes this program doesn't make, as a LiDAR file may hold
 # Low to high.
@@ -100,9 +105,17 @@ def left_out(mode: str, off: set[int]) -> set[int]:
     return set(off) if mode == CLASSIFICATION else {classes.NOISE}
 
 
+def round_off(panel: QWidget) -> None:
+    """Round a panel over the viewer: it is a window of its own, so its corners are cut."""
+    path = QPainterPath()
+    path.addRoundedRect(QRectF(panel.rect()), 12, 12)
+    panel.setMask(QRegion(path.toFillPolygon().toPolygon()))
+
+
 class CloudPanel(QFrame):
     changed = Signal()  # the colours
     switched = Signal()  # a class turned off or on
+    reclassify_asked = Signal()
 
     def __init__(self, parent: QWidget):
         super().__init__(parent, objectName="cloudview")
@@ -112,12 +125,13 @@ class CloudPanel(QFrame):
         # The viewer paints straight to the screen: only a window of its own shows over it.
         self.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
         self.setCursor(Qt.CursorShape.ArrowCursor)
-        self.setFixedWidth(210)
+        self.setFixedWidth(WIDTH)
 
         box = QVBoxLayout(self)
-        box.setContentsMargins(10, 8, 10, 10)
-        box.setSpacing(6)
-        box.addWidget(QLabel("<b>View</b>"))
+        box.setContentsMargins(12, 8, 12, 10)
+        box.setSpacing(5)
+        box.addWidget(heading("View"), 0, Qt.AlignmentFlag.AlignHCenter)
+        box.addWidget(rule())
         views = QWidget(objectName="segment")
         grid = QGridLayout(views)
         grid.setContentsMargins(3, 3, 3, 3)
@@ -133,18 +147,32 @@ class CloudPanel(QFrame):
         self.list = QWidget()
         outer = QVBoxLayout(self.list)
         outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(4)
         outer.addWidget(rule())
-        outer.addWidget(QLabel("<b>Classes</b>"))
-        rows = QGridLayout()
+        outer.addWidget(heading("Classes"))
+        holder = QWidget()
+        rows = QGridLayout(holder)
+        rows.setContentsMargins(0, 0, 0, 0)
         rows.setColumnStretch(1, 1)
         rows.setHorizontalSpacing(6)
         rows.setVerticalSpacing(3)
-        outer.addLayout(rows)
+        self.scroll = QScrollArea()  # the classes scroll when the view is too short for them
+        self.scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget "
+                                  "{ background: transparent; }")
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setWidget(holder)
+        self._above: QWidget | None = None  # what the card must stay clear of
+        outer.addWidget(self.scroll)
         self.switches: dict[int, tuple] = {}
+        self._never: tuple = ()  # the row for points no one has classified
         for row, (code, name, color) in enumerate(CLASSES):
             swatch = QLabel()
             swatch.setFixedSize(12, 12)
-            swatch.setStyleSheet(f"background: rgb{color}; border-radius: 3px;")
+            swatch.setStyleSheet(f"background: rgb{color}; border-radius: 3px;"
+                                 "border: 1px solid rgba(128, 128, 128, 110);")
             label = QLabel(name)
             for w in (swatch, label):
                 w.setToolTip(f"{classes.NAMES[code]}: ASPRS class {code}.\n"
@@ -159,13 +187,19 @@ class CloudPanel(QFrame):
             pair = QButtonGroup(seg)
             off, on = self._button("Off"), self._button("On")
             for b in (off, on):
-                b.setFixedWidth(30)
+                b.setFixedWidth(34)
                 pair.addButton(b)
                 line.addWidget(b)
                 b.clicked.connect(lambda _=False, c=code: self._switch(c))
             (off if code in self.hidden_classes else on).setChecked(True)
             rows.addWidget(seg, row, 2)
             self.switches[code] = (off, on)
+            if code == classes.NEVER:
+                self._never = (swatch, label, seg)
+        self.reclassify = button("Re-Classify", self.reclassify_asked.emit)
+        self.reclassify.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.reclassify.setToolTip("Sorts all the points into classes again.")
+        outer.addWidget(self.reclassify)
         box.addWidget(self.list)
         self.hide()
 
@@ -185,6 +219,10 @@ class CloudPanel(QFrame):
         model = self._model
         self.list.setVisible(model is not None and model.cls is not None
                              and self.mode == CLASSIFICATION)
+        never = (model is not None and model.cls is not None
+                 and bool((model.cls == classes.NEVER).any()))
+        for w in self._never:
+            w.setVisible(never)
         if not self.isHidden():
             self.place()
 
@@ -240,11 +278,28 @@ class CloudPanel(QFrame):
         self.place()
         self.raise_()
 
+    def keep_below(self, widget: QWidget) -> None:
+        self._above = widget
+
     def place(self) -> None:
         """Keep to the bottom left corner."""
+        full = self.scroll.widget().sizeHint().height()
+        self.scroll.setFixedHeight(full)
+        self.list.layout().activate()
         self.layout().activate()
+        if self._above is not None:
+            over = (self.sizeHint().height() + MARGIN + 8 + self._above.geometry().bottom()
+                    - self.parentWidget().height())
+            if over > 0:
+                self.scroll.setFixedHeight(max(full - over, LEAST_ROWS))
+                self.list.layout().activate()
+                self.layout().activate()
         self.resize(self.width(), self.sizeHint().height())
         self.move(MARGIN, max(self.parentWidget().height() - self.height() - MARGIN, 0))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        round_off(self)
 
     def event(self, event):
         # Clicks and the wheel on the panel must not reach the viewer underneath.

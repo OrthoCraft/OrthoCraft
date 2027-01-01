@@ -128,10 +128,14 @@ def run(project: Project, folder: Path, progress, longest: int = 0,
     progress(0.97, "Saving the dense point cloud")
     cloud = out / "dense.las"
     unit = UNITS[project.crs.unit]
+    # Fine Detail outlines that gave no fine points: the points there stay as they were, and
+    # the window reads their names from here to say so.
+    project.settings.pop("fine_missed", None)
+    polygons = [(p - origin[:2]) * unit for p in outlines(project, FINE)] if fine else []
+    measured = [f for _, f in finedetail.outlines(project)]
     if patch_only:
         near = options.spacing(results.gsd)  # thinned like the rest
-        _add_patch(Path(project.products.dense), detail,
-                   Area.of(project, origin, FINE, margin=0.0, cell=FINE_CELL), options.blend,
+        good = _add_patch(Path(project.products.dense), detail, polygons, options.blend,
                    origin, unit, _fine_spacing(options, results.gsd, unit, longest, full),
                    options.noise, progress,
                    near if options.thin and options.fine_points != "all" else 0.0,
@@ -139,12 +143,21 @@ def run(project: Project, folder: Path, progress, longest: int = 0,
                    [(p.name, p.e, p.n) for p in densereport.surveyed(project)])
         if not keep_work:
             shutil.rmtree(work, ignore_errors=True)
-        finedetail.record(project.products.dense, project)
-        marks = classes.noise_file(Path(project.products.dense))
-        marks.unlink(missing_ok=True)  # they counted the points as they were
-        if options.edge_cleanup != "off":
+        _say_missed(project, measured, good)
+        if not any(good):  # the cloud wasn't touched
+            return Products(**vars(project.products)), results
+        before = finedetail.measured(project.products.dense)
+        finedetail.record(project.products.dense, project,
+                          [finedetail.key(f) for f, found in zip(measured, good)
+                           if not found and finedetail.key(f) not in before])
+        if options.edge_cleanup == "off":
+            classes.noise_file(Path(project.products.dense)).unlink(missing_ok=True)
+        else:  # only around the outlines, where the points changed
+            swapped = np.vstack([p for p, found in zip(outlines(project, FINE), good) if found])
+            reach = options.blend / unit
             edgeclean.run(Path(project.products.dense), project.crs.unit, options.edge_cleanup,
-                          lambda f, m: progress(0.99, m))
+                          lambda f, m: progress(0.99, m),
+                          (*(swapped.min(0) - reach), *(swapped.max(0) + reach)))
         return Products(**vars(project.products)), results
     # High keeps everything fused; the others keep one point per square of this size (metres).
     # OpenMVS repeats points where blocks meet, so it always keeps one per spacing.
@@ -155,7 +168,10 @@ def run(project: Project, folder: Path, progress, longest: int = 0,
     model3d.view_file(cloud).unlink(missing_ok=True)  # what the 3D viewer had prepared
     thin.record_path(cloud).unlink(missing_ok=True)
     made = cloud if options.noise == "off" else raw
-    ramp = Area.of(project, origin, FINE, margin=0.0, cell=FINE_CELL) if fine else None
+    good = _found_in(fused, detail, polygons) if fine else []
+    ramp = _areas_of([p for p, found in zip(polygons, good) if found])
+    if fine:
+        _say_missed(project, measured, good)
     if ramp:
         closer = _fine_spacing(options, results.gsd, unit, longest, full)
         count = _to_las([(fused, apart, ramp, False), (detail, closer, ramp, True)], made, origin,
@@ -184,7 +200,8 @@ def run(project: Project, folder: Path, progress, longest: int = 0,
     classes.noise_file(cloud).unlink(missing_ok=True)  # it belongs to the previous cloud
     finedetail.record_path(cloud).unlink(missing_ok=True)
     if fine:
-        finedetail.record(cloud, project)
+        finedetail.record(cloud, project, [finedetail.key(f)
+                                           for f, found in zip(measured, good) if not found])
     if options.edge_cleanup != "off":
         edgeclean.run(cloud, project.crs.unit, options.edge_cleanup,
                       lambda f, m: progress(0.99, m))
@@ -259,9 +276,9 @@ def _openmvs(programs: Path, straighten, folder: Path, cameras: list, options, l
             into = work / f"block{i}"
             stereo = straighten([cameras[k] for k in photos], into, a, a + 0.08 * (b - a),
                                 f"{title}: straightening photos")
-            openmvs.make_scene(programs, stereo, progress, a + 0.08 * (b - a), title)
             if patch is not None:
-                _mask(stereo, patch)
+                _crop(stereo, patch)
+            openmvs.make_scene(programs, stereo, progress, a + 0.08 * (b - a), title)
             number = {int(k): local for local, k in enumerate(photos)}
             have = [k for k in number if once and (maps / f"{k}.dmap").exists()]
             for again in (False, True):
@@ -303,9 +320,9 @@ def _measure_once(programs: Path, straighten, cameras: list, options, longest: i
         into = work / f"group{i}"
         stereo = straighten([cameras[k] for k in scene], into, a, a + 0.08 * (b - a),
                             f"{title}: straightening photos")
-        openmvs.make_scene(programs, stereo, progress, a + 0.08 * (b - a), title)
         if patch is not None:
-            _mask(stereo, patch)
+            _crop(stereo, patch)
+        openmvs.make_scene(programs, stereo, progress, a + 0.08 * (b - a), title)
         openmvs.measure(programs, stereo, options, longest, progress, a + 0.08 * (b - a), b,
                         title)
         everyone = {local: int(k) for local, k in enumerate(scene)}
@@ -319,21 +336,86 @@ def _measure_once(programs: Path, straighten, cameras: list, options, longest: i
         shutil.rmtree(into, ignore_errors=True)
 
 
-def _add_patch(cloud: Path, detail: Path, ramp: Area, blend: float, origin: np.ndarray, unit: float,
-               closer: float, noise: str, progress, thinned: float = 0.0,
-               wkt: str = "", cut: Area | None = None, marks=()) -> None:
-    """Swap the fine points into a finished cloud, and into its unfiltered copy if it has one."""
+# An outline with fewer fine points than this share of the points already there wasn't measured.
+FOUND = 0.5
+# Pixels on a side kept of a photo that shows none of a patch.
+SMALL_CROP = 256
+# In a patch, a cluster is noise only if it is also under this share of its outline's ground.
+PATCH_SHARE = 0.1
+
+
+def _ground(polygon: np.ndarray) -> float:
+    """The area of an outline seen from above."""
+    x, y = (polygon - polygon[0]).T
+    return float(abs(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1))) / 2)
+
+
+def _areas_of(polygons: list) -> Area | None:
+    return Area(polygons, margin=0.0, cell=FINE_CELL) if polygons else None
+
+
+def _count(xy_chunks, polygons: list) -> np.ndarray:
+    """How many of the points fall inside each polygon."""
+    areas = [_areas_of([p]) for p in polygons]
+    total = np.zeros(len(polygons), np.int64)
+    for xy in xy_chunks:
+        total += [a.contains(xy).sum() for a in areas]
+    return total
+
+
+def _found(fine: np.ndarray, there: np.ndarray) -> list[bool]:
+    return [bool(n > 0 and n >= FOUND * was) for n, was in zip(fine, there)]
+
+
+def _found_in(fused: Path, detail: Path, polygons: list) -> list[bool]:
+    """Which outlines the full size photos gave points for, in a full run's fused files."""
+    def chunks(ply):
+        points, _ = _read_ply(ply, 0.0, None, None, False)
+        for at in range(0, 0 if points is None else len(points), 2_000_000):
+            yield points["xyz"][at:at + 2_000_000]
+
+    return _found(_count(chunks(detail), polygons), _count(chunks(fused), polygons))
+
+
+def _say_missed(project: Project, measured: list, good: list[bool]) -> None:
+    missed = [f.name or "an outline" for f, found in zip(measured, good) if not found]
+    if missed:
+        project.settings["fine_missed"] = missed
+
+
+def _add_patch(cloud: Path, detail: Path, polygons: list, blend: float, origin: np.ndarray,
+               unit: float, closer: float, noise: str, progress, thinned: float = 0.0,
+               wkt: str = "", cut: Area | None = None, marks=()) -> list[bool]:
+    """Swap the fine points into a finished cloud, and into its unfiltered copy if it has one.
+
+    polygons are the outlines, in metres from origin. Returns which of them got fine points;
+    the others keep the points they had. The classes carry over, and the new points have none."""
     import laspy
 
+    def chunks(path):
+        with laspy.open(path) as reader:
+            for chunk in reader.chunk_iterator(2_000_000):
+                yield (np.column_stack([chunk.x, chunk.y]) - origin[:2]) * unit
+
     fine = detail.with_suffix(".las")
+    ramp = _areas_of(polygons)
     if not _to_las([(detail, closer, ramp, True)], fine, origin, unit, area=cut, blend=blend):
-        raise RuntimeError("No fine points came out. The cloud is unchanged.")
+        return [False] * len(polygons)
     cleaned = fine
     if noise != "off":
         cleaned = detail.with_name("fine_clean.las")
-        denoise.clean_las(fine, cleaned, noise, unit, closer)
+        # A patch is often smaller than the smallest cluster kept in a whole site, which
+        # would remove all of it.
+        smallest = min(map(_ground, polygons))
+        denoise.clean_las(fine, cleaned, noise, unit, closer, most=PATCH_SHARE * smallest)
     if thinned:  # the point spacing of the rest of the cloud, in its units
         thin.thin_las(cleaned, unit, thinned, marks=marks)
+    good = _found(_count(chunks(cleaned), polygons), _count(chunks(cloud), polygons))
+    if not any(good):
+        return good
+    ramp = _areas_of([p for p, found in zip(polygons, good) if found])
+    held, stayed, added_count = classes.held(cloud), [], 0
+    marked, level = classes.noise(cloud), classes.noise_level(cloud)[0]
     raw = denoise.raw_path(cloud)
     targets = [(cloud, cleaned)] + ([(raw, fine)] if raw.exists() else [])
     written = []
@@ -346,10 +428,17 @@ def _add_patch(cloud: Path, detail: Path, ramp: Area, blend: float, origin: np.n
             luck = np.random.default_rng(0)
             for chunk in old.chunk_iterator(2_000_000):
                 xy = (np.column_stack([chunk.x, chunk.y]) - origin[:2]) * unit
-                writer.write_points(chunk[luck.random(len(chunk)) >= ramp.share(xy, blend)])
+                stay = luck.random(len(chunk)) >= ramp.share(xy, blend)
+                if target == cloud:
+                    stayed.append(stay)
+                writer.write_points(chunk[stay])
                 progress(0.98, "Merging the fine points")
             with laspy.open(added) as new:
                 for chunk in new.chunk_iterator(2_000_000):
+                    xy = (np.column_stack([chunk.x, chunk.y]) - origin[:2]) * unit
+                    chunk = chunk[ramp.share(xy, blend) > 0]  # none by a missed outline
+                    if target == cloud:
+                        added_count += len(chunk)
                     record = laspy.ScaleAwarePointRecord.zeros(len(chunk), header=old.header)
                     record.x, record.y, record.z = chunk.x, chunk.y, chunk.z
                     record.red, record.green, record.blue = chunk.red, chunk.green, chunk.blue
@@ -357,6 +446,12 @@ def _add_patch(cloud: Path, detail: Path, ramp: Area, blend: float, origin: np.n
         written.append((part, target))
     for part, target in written:
         part.replace(target)
+    if held:
+        classes.carry(cloud, held, np.concatenate(stayed), added_count)
+    if marked is not None:  # the strays found before, less the points replaced
+        marked = np.concatenate([marked[np.concatenate(stayed)], np.zeros(added_count, bool)])
+        classes.save_noise(cloud, classes.stamp(cloud), marked, level)
+    return good
 
 
 def _fine_spacing(options, gsd: float, unit: float, longest: int, full: int) -> float:
@@ -371,27 +466,70 @@ def _patch(folder: Path, cameras: list, area: Area) -> np.ndarray:
     return ties[area.contains(ties)]
 
 
-def _mask(stereo: Path, patch: np.ndarray) -> None:
-    """Mark the part of each undistorted photo that shows the patch, so the rest is skipped."""
+def _crop(stereo: Path, patch: np.ndarray) -> None:
+    """Cut each undistorted photo down to the part that shows the patch.
+
+    The pixels are unchanged, so depth is measured as finely as before, without the time
+    spent on the rest of each photo. Each photo gets its own camera, with its centre moved."""
     import pycolmap
     from PIL import Image
 
-    out = stereo / "masks"
-    for image in pycolmap.Reconstruction(str(stereo / "sparse")).images.values():
+    sparse = stereo / "sparse"
+    model = pycolmap.Reconstruction(str(sparse))
+    boxes = {}
+    for number, image in model.images.items():
         camera = image.camera
         pose = image.cam_from_world()
         seen = patch @ pose.rotation.matrix().T + pose.translation
         seen = seen[seen[:, 2] > 0]
-        mask = np.zeros((camera.height, camera.width), np.uint8)
+        size = np.array((camera.width, camera.height))
         if len(seen):
             at = camera.img_from_cam(seen)
-            pad = 0.04 * max(camera.width, camera.height)
-            low = np.clip(at.min(0) - pad, 0, (camera.width, camera.height)).astype(int)
-            high = np.clip(at.max(0) + pad, 0, (camera.width, camera.height)).astype(int)
-            mask[low[1]:high[1], low[0]:high[0]] = 255
-        target = out / Path(image.name).with_suffix(".mask.png")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        Image.fromarray(mask).save(target)
+            pad = 0.04 * size.max()
+            low = np.clip(at.min(0) - pad, 0, size - 1).astype(int)
+            high = np.clip(at.max(0) + pad, low + 1, size).astype(int)
+        else:  # it doesn't show the patch: as little of it as will do
+            low = (size - SMALL_CROP) // 2
+            high = low + SMALL_CROP
+        boxes[number] = low, high
+    cameras, images = [], []
+    for number, image in sorted(model.images.items()):
+        low, high = boxes[number]
+        fx, fy, cx, cy = _pinhole(image.camera)
+        w, h = high - low
+        cameras.append(f"{number} PINHOLE {w} {h} {fx:.12g} {fy:.12g} "
+                       f"{cx - low[0]:.12g} {cy - low[1]:.12g}")
+        pose = image.cam_from_world()
+        x, y, z, qw = pose.rotation.quat
+        t = pose.translation
+        images.append(f"{number} {qw:.12f} {x:.12f} {y:.12f} {z:.12f} "
+                      f"{t[0]:.6f} {t[1]:.6f} {t[2]:.6f} {number} {image.name}")
+        images.append(" ".join(
+            f"{p.xy[0] - low[0]:.3f} {p.xy[1] - low[1]:.3f} "
+            f"{p.point3D_id if p.has_point3D() else -1}" for p in image.points2D))
+        path = stereo / "images" / image.name
+        with Image.open(path) as picture:
+            part = picture.crop((*map(int, low), *map(int, high)))
+        part.save(path, quality=100, subsampling=0)
+    points = []
+    for number, point in model.points3D.items():
+        track = " ".join(f"{e.image_id} {e.point2D_idx}" for e in point.track.elements)
+        x, y, z = point.xyz
+        r, g, b = point.color
+        points.append(f"{number} {x:.4f} {y:.4f} {z:.4f} {r} {g} {b} {point.error:.4f} {track}")
+    for old in sparse.iterdir():
+        if old.suffix in (".bin", ".txt"):
+            old.unlink()
+    (sparse / "cameras.txt").write_text("\n".join(cameras) + "\n")
+    (sparse / "images.txt").write_text("\n".join(images) + "\n")
+    (sparse / "points3D.txt").write_text("\n".join(points) + "\n")
+
+
+def _pinhole(camera) -> tuple[float, float, float, float]:
+    """fx, fy, cx, cy of an undistorted photo's camera."""
+    if camera.model.name != "PINHOLE":
+        raise RuntimeError(f"The straightened photos have a {camera.model.name} camera.")
+    return tuple(float(v) for v in camera.params)
 
 
 def _shared(cameras: int, cam: np.ndarray, point: np.ndarray) -> np.ndarray:

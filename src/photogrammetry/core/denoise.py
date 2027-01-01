@@ -35,9 +35,12 @@ def _keys(xyz: np.ndarray, cube: float) -> np.ndarray:
     return (cells[:, 0] << 42) | (cells[:, 1] << 21) | cells[:, 2]
 
 
-def _solid(keys: np.ndarray, count: np.ndarray, level: str, cube: float) -> np.ndarray:
-    """Which occupied cubes to keep. keys is sorted; count is the points in each."""
+def _solid(keys: np.ndarray, count: np.ndarray, level: str, cube: float,
+           most: float = np.inf) -> np.ndarray:
+    """Which occupied cubes to keep. keys is sorted; count is the points in each.
+    most: the level's smallest kept cluster is lowered to this many square metres."""
     share, least = LEVELS[level]
+    least = min(least, most)
     # Which cubes touch, and how many points surround each.
     first, second = [], []
     near = count.copy()
@@ -75,7 +78,8 @@ def removed_path(cloud: str | Path) -> Path:
 
 
 def clean_las(source: str | Path, target: str | Path, level: str, metres: float,
-              spacing: float = 0.0, progress=lambda f, message: None) -> tuple[int, int]:
+              spacing: float = 0.0, progress=lambda f, message: None,
+              most: float = np.inf) -> tuple[int, int]:
     """Write source without its noise to target. metres: size of the file's unit.
     Returns (points kept, points removed).
 
@@ -107,7 +111,7 @@ def clean_las(source: str | Path, target: str | Path, level: str, metres: float,
                     keys, count = _added([(keys, count), *pieces])
                     pieces, held = [], 0
         progress(0.45, "Finding the noise")
-        solid = _solid(keys, count, level, cube)
+        solid = _solid(keys, count, level, cube, most)
 
     kept = done = 0
     with laspy.open(source) as reader, laspy.open(part, mode="w", header=reader.header) as writer:

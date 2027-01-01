@@ -22,9 +22,11 @@ from scipy.interpolate import LinearNDInterpolator
 from . import breaklines, classes, pointlod
 from .project import UNITS
 
-CELL = 0.3  # metres: the ground grid under the contours
+CELL = 0.15  # metres: the ground grid under the contours
+MOST_CELLS = 25_000_000  # a very large site gets bigger cells than that
+AREA_STEP = 0.3  # metres: the spacing of the points an interpolated area may be saved as
 SMOOTH = 2.0  # cells: how far heights are evened out before contouring
-KEPT = 0.03  # metres: the most that may move the ground, so ditches keep their depth
+KEPT = 0.015  # metres: the most that may move the ground, so ditches keep their depth
 CHUNK = 4_000_000
 PIECE = 200.0  # square metres: a separate patch of surface smaller than this is left out
 EDGE = 3.0  # metres: notches in the surface's outline narrower than twice this are closed
@@ -210,6 +212,7 @@ class Ground:
             part = xyz[i:i + CHUNK, :2]
             low, high = np.minimum(low, part.min(axis=0)), np.maximum(high, part.max(axis=0))
         self.west, self.north = float(low[0]), float(high[1])
+        self.cell = max(self.cell, float(np.sqrt((high - low).prod() / MOST_CELLS)))
         self.shape = (int((high[1] - low[1]) / self.cell) + 1,
                       int((high[0] - low[0]) / self.cell) + 1)
         self.total = np.zeros(self.shape[0] * self.shape[1])
@@ -318,12 +321,18 @@ class Ground:
         if not areas:
             return self
         at = np.vstack(areas)
-        column = np.floor((at[:, 0] - origin[0] - self.west) / self.cell).astype(np.int64)
-        row = np.floor((self.north + origin[1] - at[:, 1]) / self.cell).astype(np.int64)
-        ok = (row >= 0) & (row < self.shape[0]) & (column >= 0) & (column < self.shape[1])
         other = copy.copy(self)
         other.filled = np.zeros(self.shape, bool)
-        other.filled[row[ok], column[ok]] = True
+        # Areas from before the cells were made smaller are points 0.3 m apart: each one
+        # stands for the square of that size around it.
+        half = AREA_STEP / 2 / UNITS[self.unit]
+        across = np.arange(-half, half + 1e-9, self.cell)
+        for dx in np.r_[across, half]:
+            for dy in np.r_[across, half]:
+                column = np.floor((at[:, 0] + dx - origin[0] - self.west) / self.cell).astype(np.int64)
+                row = np.floor((self.north + origin[1] - at[:, 1] - dy) / self.cell).astype(np.int64)
+                ok = (row >= 0) & (row < self.shape[0]) & (column >= 0) & (column < self.shape[1])
+                other.filled[row[ok], column[ok]] = True
         other.total, other.count = self.total.copy(), self.count.copy()
         other.total[other.filled.ravel()] = 0
         other.count[other.filled.ravel()] = 0

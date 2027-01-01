@@ -54,8 +54,12 @@ def strays(p: np.ndarray, level: str = "normal") -> np.ndarray:
     return bad
 
 
-def find(xyz: np.ndarray, level: str, progress=lambda fraction: None) -> np.ndarray:
-    """Which points of a whole cloud (positions in feet) are strays, a block at a time."""
+def find(xyz: np.ndarray, level: str, progress=lambda fraction: None,
+         changed: tuple | None = None, before: np.ndarray | None = None) -> np.ndarray:
+    """Which points of a whole cloud (positions in feet) are strays, a block at a time.
+
+    changed: (low x, low y, high x, high y) of the only ground whose points are not as
+    they were when before was found; blocks that can't see it keep what before says."""
     low = xyz[:, :2].min(0)
     cell = ((xyz[:, :2] - low) / BLOCK).astype(np.int32)
     wide, tall = (int(v) + 1 for v in cell.max(0))
@@ -64,7 +68,7 @@ def find(xyz: np.ndarray, level: str, progress=lambda fraction: None) -> np.ndar
     order = np.argsort(key, kind="stable")
     start = np.searchsorted(key[order], np.arange(wide * tall + 1))
     del key
-    bad = np.zeros(len(xyz), bool)
+    bad = np.zeros(len(xyz), bool) if before is None else before.copy()
 
     def one(column: int, row: int) -> None:
         own = order[start[row * wide + column]:start[row * wide + column + 1]]
@@ -84,6 +88,10 @@ def find(xyz: np.ndarray, level: str, progress=lambda fraction: None) -> np.ndar
 
     blocks = [(c, r) for r in range(tall) for c in range(wide)
               if start[r * wide + c + 1] > start[r * wide + c]]
+    if changed is not None and before is not None:
+        from_, to = np.array(changed[:2]) - MARGIN, np.array(changed[2:]) + MARGIN
+        blocks = [b for b in blocks if (low + np.array(b) * BLOCK <= to).all()
+                  and (low + (np.array(b) + 1) * BLOCK >= from_).all()]
     with ThreadPoolExecutor(min(pointlod._workers(), 6)) as pool:
         jobs = [pool.submit(one, *b) for b in blocks]
         for done, job in enumerate(as_completed(jobs), 1):
@@ -93,9 +101,11 @@ def find(xyz: np.ndarray, level: str, progress=lambda fraction: None) -> np.ndar
 
 
 def run(cloud: str | Path, unit: str, level: str,
-        progress=lambda fraction, message: None) -> dict:
+        progress=lambda fraction, message: None, changed: tuple | None = None) -> dict:
     """Mark the strays of the cloud file at the given level, or "off" to unmark them all.
 
+    changed: (low x, low y, high x, high y) in the cloud's units of the only ground changed
+    since it was last marked at this level; the rest isn't looked at again.
     Points classified by hand are left as they are. Returns {"level", "marked", "total"}.
     """
     cloud = Path(cloud)
@@ -114,7 +124,14 @@ def run(cloud: str | Path, unit: str, level: str,
                 xyz[at:end, k] = (np.asarray(axis) - low[k]) * (UNITS[unit] / FOOT)
             at = end
             progress(0.15 * at / total, "Reading points")
-    bad = find(xyz, level, lambda f: progress(0.15 + 0.83 * f, "Looking for stray points"))
+    before = None
+    if changed is not None:
+        if classes.noise_level(cloud)[0] == level:
+            before = classes.noise(cloud, total)
+        to_feet = UNITS[unit] / FOOT
+        changed = tuple((np.array(changed, float) - np.tile(low[:2], 2)) * to_feet)
+    bad = find(xyz, level, lambda f: progress(0.15 + 0.83 * f, "Looking for stray points"),
+               changed, before)
     bad &= ~classes.by_hand_mask(cloud, total)
     progress(0.99, "Saving")
     classes.save_noise(cloud, stamp, bad, level)

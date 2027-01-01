@@ -53,6 +53,8 @@ def _saved_classes(path: Path, total: int) -> np.ndarray | None:
     marked = classes.noise(path, total)
     if marked is not None:  # stray points show as noise, classified or not
         if found is None:
+            import laspy
+
             with laspy.open(path) as reader:
                 found = np.concatenate([np.asarray(c.classification, np.uint8)
                                         for c in reader.chunk_iterator(4_000_000)])
@@ -184,8 +186,8 @@ def _current_classes(path: Path, model: Model) -> None:
         model.cls = None
         return
     cls = pointlod.take(saved, model.order, model.tiles)
-    cls[cls == 0] = classes.UNCLASSIFIED
-    model.cls = None if (cls == classes.UNCLASSIFIED).all() else cls
+    unsorted = np.isin(cls, (classes.NEVER, classes.UNCLASSIFIED)).all()
+    model.cls = None if unsorted else cls
 
 
 def _load_las(path: Path, progress) -> Model:
@@ -231,8 +233,7 @@ def _load_las(path: Path, progress) -> Model:
                 rgb[at:end] = c >> shift
             at = end
             progress(0.7 * seen / total, "Reading points")
-    cls[cls == 0] = classes.UNCLASSIFIED  # "never classified" reads the same
-    if (cls == classes.UNCLASSIFIED).all():
+    if np.isin(cls, (classes.NEVER, classes.UNCLASSIFIED)).all():
         cls = None
     intensity = None
     if strength.any():  # stretched to the range the file really uses

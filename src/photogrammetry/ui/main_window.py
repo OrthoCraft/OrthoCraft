@@ -219,6 +219,9 @@ class MainWindow(QMainWindow):
                 view.dock = LineworkDock(self.linework, view, view.row, view.linework_slot,
                                          view.plotter.interactor, other=view.fine_button)
                 view.line_menu.connect(self.linework.view_menu)
+                # Without this the stack shows it for a moment as it goes in, which loads the
+                # cloud with a small copy of the view drawn over the page being left.
+                view.hide()
                 index = self.stack.indexOf(self._view3d_place)
                 self.stack.removeWidget(self._view3d_place)
                 self.stack.insertWidget(index, view)

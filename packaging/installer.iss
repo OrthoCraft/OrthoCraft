@@ -2,7 +2,7 @@
 ;   ISCC.exe /DStage=<staging folder> /DOut=<output folder> packaging\installer.iss
 ; The parts are kept under 2 GB, the largest file a GitHub release takes.
 
-#define Version "0.1.0"
+#define Version "0.1.1"
 
 [Setup]
 AppId={{7E0B3C52-6E0B-4A53-9C2F-0C7F5A8D31B4}

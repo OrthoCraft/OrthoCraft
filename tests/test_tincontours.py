@@ -82,7 +82,7 @@ def test_smoothing_takes_out_jags_without_moving_far_or_crossing():
     beside = jagged + [0, 1.0]
     lines = [(1.0, jagged), (2.0, beside)]
     at = np.linspace(5, 35, 61)
-    for level, most in (("Light", 0.5), ("Strong", 1.5)):
+    for level, most in (("Light", 0.2), ("Strong", 1.5)):
         (_, low), (_, high) = contours.smoothed(lines, level)
         one, two = (np.interp(at, xy[:, 0], xy[:, 1]) for xy in (low, high))
         assert np.abs(one).max() < 0.25  # the zigzag is gone
