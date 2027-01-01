@@ -1,0 +1,18 @@
+name: Feature request
+description: A new feature or a larger change, to agree on before anyone writes code
+labels: [enhancement]
+body:
+  - type: textarea
+    attributes:
+      label: The problem
+      description: What are you trying to do, and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What you would like
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: How you would check that it works

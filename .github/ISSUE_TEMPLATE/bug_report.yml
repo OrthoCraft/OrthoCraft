@@ -1,0 +1,32 @@
+name: Bug report
+description: Something you saw go wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Do not post client data, private photos or exact site locations. Crop or rename what you share.
+  - type: textarea
+    attributes:
+      label: What you did
+      placeholder: The steps, and what kind of flight or data
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What you expected and what happened
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: App version or commit
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Windows version and graphics card
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Log or error message
+      description: For accuracy problems, attach the quality report too.
