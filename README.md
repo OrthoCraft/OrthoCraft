@@ -44,6 +44,22 @@ Gaussian Splat and Mesh are not built yet.
 - 32 GB of memory recommended, and plenty of free disk space
 - Drone photos with GPS positions, and surveyed control and check points for accurate work
 
+## Install
+
+Download the installer and its `.bin` file from the
+[latest release](https://github.com/OrthoCraft/OrthoCraft/releases/latest) into one folder, then run
+the installer.
+
+Or install it with [Scoop](https://scoop.sh):
+
+```powershell
+scoop bucket add orthocraft https://github.com/OrthoCraft/scoop-bucket
+```
+
+```powershell
+scoop install orthocraft
+```
+
 ## Getting started
 
 1. Create a new project and add your photos.
