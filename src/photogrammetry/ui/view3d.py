@@ -28,7 +28,7 @@ from .point_card import PointCard
 from .point_markers import PointMarkers
 from .profile_view import Profile
 from .snapping import line_snap
-from .state import TOOL_SELECT, AppState
+from .state import TOOL_PAN, TOOL_SELECT, AppState
 from .widgets import Card, ChipRow, button, chip, muted
 from .workers import run_task
 
