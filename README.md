@@ -1,11 +1,64 @@
-# OrthoCraft
+<p align="center">
+  <img src="src/photogrammetry/resources/logo.png" alt="OrthoCraft logo" width="140">
+</p>
 
-Desktop software for UAS photos. It calibrates them against ground control, builds sparse
-and dense point clouds, surface and ground models and a georeferenced orthomosaic, draws
-linework for Civil 3D, measures areas and volumes, and writes an accuracy report.
+<h1 align="center">OrthoCraft</h1>
+
+OrthoCraft turns overlapping drone photos into measured maps and 3D data: calibrated cameras,
+a dense point cloud, surface and ground models, a georeferenced orthomosaic and linework for
+Civil 3D. It is written and tested on Windows with an NVIDIA graphics card.
+
+> **Work in progress.** It is provided as is. Check results against your own survey points
+> before you rely on them, and see [KNOWN_LIMITS.md](KNOWN_LIMITS.md).
+
+## Features
+
+**Photos and control**
+- Reads GPS positions from photos and DJI `.MRK` files
+- Imports control and check points, with manual and automatic marking
+- Coordinate systems and vertical datums, including imported geoid grids
+
+**Processing**
+- Calibration against ground control, with GPU feature finding, matching and photo placing
+- Dense point cloud, with Fine Detail to measure curbs and walls again at full size
+- Surface model, ground model and ground classification
+- Orthomosaic that draws cars and other small objects from one photo and leaves out moving cars
+- Edit Mosaic to pick the best photo for an area, and Generative Fill
+
+**Measuring and drawing**
+- 3D view with profiles
+- Area and volume (cut and fill) measuring
+- Contours and linework, with export to Civil 3D
+
+**Output**
+- GeoTIFF orthomosaic, surface and ground models, and map tiles
+- Point clouds (LAS, LAZ, XYZ) and contours (DXF, SHP, PDF)
+- Accuracy report that checks the exported files against your surveyed points
+
 Gaussian Splat and Mesh are not built yet.
 
-It is written and tested on Windows with an NVIDIA graphics card.
+## What you need
+
+- Windows 10 or 11
+- An NVIDIA graphics card (8 GB is what it has been tested on)
+- 32 GB of memory recommended, and plenty of free disk space
+- Drone photos with GPS positions, and surveyed control and check points for accurate work
+
+## Getting started
+
+1. Create a new project and add your photos.
+2. Pick your coordinate system, then import and mark your control and check points.
+3. On the Processing page run Calibration, then Dense Point Cloud, then Orthomosaic.
+4. Read the quality report before you use any result.
+
+## License
+
+OrthoCraft's own code is licensed under either of the [Apache License 2.0](LICENSE-APACHE)
+or the [MIT License](LICENSE-MIT), at your option. The tools and libraries it uses keep their
+own licenses, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Some of them, such
+as the AGPL parts, add conditions if you share the app.
+
+The rest of this page is for building it from the source.
 
 ## Setup
 
