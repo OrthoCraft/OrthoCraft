@@ -78,6 +78,25 @@ scoop bucket add orthocraft https://github.com/OrthoCraft/scoop-bucket
 scoop install orthocraft
 ```
 
+## Uninstall
+
+If you installed with Scoop:
+
+```powershell
+scoop uninstall orthocraft
+```
+
+To remove Scoop itself too, along with everything installed with it:
+
+```powershell
+scoop uninstall scoop
+```
+
+If you used the installer, go to **Settings > Apps > Installed apps**, pick OrthoCraft and choose
+**Uninstall**.
+
+Your project files stay either way.
+
 ## Getting started
 
 1. Create a new project and add your photos.
