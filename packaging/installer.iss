@@ -43,6 +43,8 @@ Name: "{autodesktop}\OrthoCraft"; Filename: "{app}\.conda\pythonw.exe"; Paramete
 Filename: "{app}\.conda\python.exe"; Parameters: """{app}\.conda\Scripts\conda-unpack-script.py"""; WorkingDir: "{app}"; StatusMsg: "Setting up Python..."; Flags: runhidden waituntilterminated
 ; Done once here so the first start doesn't have to.
 Filename: "{app}\.conda\python.exe"; Parameters: "-m compileall -q -j 0 ""{app}\.conda\Lib"" ""{app}\src"""; WorkingDir: "{app}"; StatusMsg: "Preparing Python files..."; Flags: runhidden waituntilterminated
+; Windows checks new files when they are first loaded: do that now, not at the first start.
+Filename: "{app}\.conda\python.exe"; Parameters: """{app}\start.pyw"" --warm-up"; WorkingDir: "{app}"; StatusMsg: "Loading OrthoCraft once, so that it starts quickly..."; Flags: runhidden waituntilterminated
 Filename: "{app}\.conda\pythonw.exe"; Parameters: """{app}\start.pyw"""; WorkingDir: "{app}"; Description: "Start OrthoCraft"; Flags: postinstall nowait skipifsilent
 
 [UninstallDelete]

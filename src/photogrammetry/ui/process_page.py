@@ -609,9 +609,11 @@ class ProcessPage(QWidget):
         self.queue_button.setToolTip("Runs the sparse cloud, dense cloud and orthomosaic one after "
                                      "another." if calibrated else "Calibrate the project first.")
         if not self.busy:
-            done = sum(step.done for step in self.steps)
-            self._show_progress(done / len(STAGES),
-                                f"{done} of {len(STAGES)} steps done" if done else "Not started")
+            # steps not built yet are left out of the count
+            built = [step for (stage, _), step in zip(self.buttons, self.steps) if stage.run]
+            done = sum(step.done for step in built)
+            self._show_progress(done / len(built),
+                                f"{done} of {len(built)} steps done" if done else "Not started")
         if self.section == "sparse":
             self.sparse.refresh()
         elif self.section:

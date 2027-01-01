@@ -23,6 +23,31 @@ os.environ["PROJ_DATA"] = str(ENV / "Library" / "share" / "proj")
 os.environ["PYTHONPATH"] = str(ROOT / "src")
 sys.path.insert(0, str(ROOT / "src"))
 
+
+def warm_up() -> None:
+    """Setup runs this once. Windows checks a new file the first time it is loaded, which is
+    slow for the big libraries: better during the install than at the first start."""
+    import importlib
+    import pkgutil
+
+    from PySide6.QtWidgets import QApplication
+    app = QApplication(sys.argv[:1])  # loads Qt's plugins; no window is shown
+    import photogrammetry
+    names = ["vtk", "pyvista", "pyvistaqt"] + [
+        m.name for m in pkgutil.walk_packages(photogrammetry.__path__, "photogrammetry.")
+        if not m.name.endswith("__main__")]
+    for name in names:
+        try:
+            importlib.import_module(name)
+        except Exception:  # the app itself reports what matters, when it is used
+            print(f"warm-up: {name} did not load")
+            traceback.print_exc()
+
+
+if "--warm-up" in sys.argv:
+    warm_up()
+    raise SystemExit(0)
+
 try:
     from photogrammetry.app import main
     code = main()
