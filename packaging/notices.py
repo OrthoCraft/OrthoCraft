@@ -35,6 +35,31 @@ OrthoCraft's own code is licensed under Apache 2.0 or MIT (see `LICENSE-APACHE` 
 """
 
 
+# Where a package's own details name no page, or the wrong one.
+LINKS = {"tbb": "https://github.com/uxlfoundation/oneTBB",
+         "tcm": "https://pypi.org/project/tcmlib/",
+         "pyside6": "https://wiki.qt.io/Qt_for_Python",
+         "pycolmap": "https://github.com/colmap/colmap",
+         "onnxruntime": "https://onnxruntime.ai"}
+
+
+def link_of(name: str, package: Path) -> str:
+    """The page of whoever made a package, from the details conda keeps with it."""
+    if name in LINKS:
+        return LINKS[name]
+    if name.startswith(("aws-c-", "aws-checksums", "aws-crt-")):  # some point at each other
+        return f"https://github.com/awslabs/{name}"
+    about = package / "info" / "about.json"
+    data = json.loads(about.read_text(encoding="utf-8")) if about.is_file() else {}
+    for key in ("home", "dev_url", "doc_url"):
+        found = data.get(key)
+        if isinstance(found, list):
+            found = found[0] if found else None
+        if found:
+            return found.strip()
+    return ""
+
+
 def main() -> None:
     shutil.rmtree(OUT, ignore_errors=True)
     OUT.mkdir()
@@ -44,7 +69,9 @@ def main() -> None:
     for record in sorted((ROOT / ".conda" / "conda-meta").glob("*.json")):
         data = json.loads(record.read_text(encoding="utf-8"))
         name = data["name"]
-        rows[name] = (data["version"], data.get("license") or "not stated")
+        package = Path(data.get("extracted_package_dir", ""))
+        rows[name] = (data["version"], data.get("license") or "not stated",
+                      link_of(name, package))
         texts = Path(data.get("extracted_package_dir", "")) / "info" / "licenses"
         if texts.is_dir():
             shutil.copytree(texts, OUT / name, dirs_exist_ok=True)
@@ -53,7 +80,8 @@ def main() -> None:
     for name in ("pycolmap", "onnxruntime"):  # installed with pip
         dist = metadata.distribution(name)
         said = dist.metadata.get("License-Expression") or dist.metadata.get("License")
-        rows[name] = (dist.version, said.splitlines()[0] if said else "see licenses folder")
+        rows[name] = (dist.version, said.splitlines()[0] if said else "see licenses folder",
+                      LINKS[name])
         found = [f for f in dist.files or ()
                  if any(word in f.name.upper() for word in ("LICENSE", "NOTICE", "COPYING"))]
         for f in found:
@@ -63,8 +91,9 @@ def main() -> None:
             missing.append(name)
     table = ["## Python and its libraries", "",
              "Full license texts are in the `licenses` folder.", "",
-             "| Package | Version | License |", "| --- | --- | --- |"]
-    table += [f"| {name} | {version} | {said} |" for name, (version, said) in sorted(rows.items())]
+             "| Package | Version | License | Made by |", "| --- | --- | --- | --- |"]
+    table += [f"| {name} | {version} | {said} | {link} |"
+              for name, (version, said, link) in sorted(rows.items())]
     if missing:
         table += ["", "No license file came with: " + ", ".join(sorted(missing)) + "."]
     (ROOT / "LICENSE-THIRD-PARTY.md").write_text(HEAD + "\n".join(table) + "\n",
