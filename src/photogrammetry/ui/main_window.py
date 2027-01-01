@@ -38,7 +38,7 @@ FILTER = f"{APP_NAME} project (*{PROJECT_SUFFIX})"
 OPEN_FILTER = f"{APP_NAME} project (*{PROJECT_SUFFIX} *{' *'.join(OLD_SUFFIXES)})"
 
 
-CONTROL_DONE = "control_done"  # project setting: Next was pressed on Control Points
+CONTROL_DONE = "control_done"  # project setting: Next or Skip was pressed on Control Points
 AUTOSAVE_MINUTES = 5
 
 
@@ -193,7 +193,7 @@ class MainWindow(QMainWindow):
         self.nav.setCurrentRow(1)
 
     def _leave_control(self) -> None:
-        """Next on Control Points unlocks Processing and opens Calibration."""
+        """Next or Skip on Control Points unlocks Processing and opens Calibration."""
         if not self.state.project.settings.get(CONTROL_DONE):
             self.state.project.settings[CONTROL_DONE] = True
             self.state.set_modified()
@@ -395,22 +395,22 @@ class MainWindow(QMainWindow):
             theme.paint(app, theme.resolve("system", app))
 
     def _lock_processing(self) -> None:
-        """Processing, and the entries under it, wait for Next on Control Points."""
+        """Processing, and the entries under it, wait for Next or Skip on Control Points."""
         project = self.state.project
         # A job already calibrated without control keeps its way in.
         calibrated = project.results.model is not None
-        ready = calibrated or bool(project.points and project.settings.get(CONTROL_DONE))
+        ready = calibrated or bool(project.settings.get(CONTROL_DONE))
         opened = getattr(self, "stage", "start") == "all"
         self.nav.items[PAGES.index("Processing")].setEnabled(opened and ready)
         self.sub_nav.setEnabled(opened and ready)
         why = ("" if opened and ready else "Open or create a project first" if not opened else
                "Press Next on Control Points first" if project.points else
-               "Add control points, then press Next on Control Points")
+               "Press Skip on Control Points to go on without them")
         for item in (self.nav.items[PAGES.index("Processing")], *self.sub_nav.buttons.values()):
             item.setToolTip(why)
-        can_go = calibrated or bool(project.points)
-        self.gcp_page.next_button.setEnabled(can_go)
-        self.gcp_page.next_button.setToolTip("" if can_go else "Add control points first")
+        onward = self.gcp_page.next_button
+        onward.setText("Next" if project.points else "Skip")
+        onward.setToolTip("" if project.points else "Go on without control points")
 
     def _title(self) -> None:
         if getattr(self, "stage", "start") == "start":
