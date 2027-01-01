@@ -40,8 +40,8 @@ Gaussian Splat and Mesh are not built yet.
 ## What you need
 
 - Windows 10 or 11
-- An NVIDIA graphics card (8 GB is what it has been tested on)
-- 32 GB of memory recommended, and plenty of free disk space
+- An NVIDIA graphics card
+- 32GB RAM (min) 64FB RAM (rec)
 - Drone photos with GPS positions, and surveyed control and check points for accurate work
 
 ## Install
