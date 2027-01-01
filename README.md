@@ -61,8 +61,9 @@ as the AGPL parts, add conditions if you share the app.
 ## CoAuthor
 Claude
 
-The rest of this page is for building it from the source.
 
+
+The rest of this page is for building it from the source.
 ## Setup
 
     & "$env:USERPROFILE\miniforge3\Scripts\conda.exe" env create -p .conda -f environment.yml
