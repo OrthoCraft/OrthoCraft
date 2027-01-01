@@ -34,7 +34,7 @@ Use **More > Create sample project** to try every view with simulated data.
 | `src/photogrammetry/ui` | PySide6 interface |
 | `src/photogrammetry/pipeline` | The processing stages |
 
-GPU matching: unpack the official `colmap-x64-windows-cuda.zip` (COLMAP 4.2.1 release on GitHub) into `tools/colmap-4.2.1/`. Without it, feature finding and matching run on the processor.
+GPU work: the app expects our own build of COLMAP 4.2.1 in `tools/colmap-cusift/`, made from the [cusift fork](https://github.com/DetermLZ/colmap-no-siftgpu) (tag `4.2.1-cusift.3`) with CUDA and cuDSS, SuiteSparse off, and our change to track linking. It has no SiftGPU. Without it, feature finding, matching and photo placing run on the processor, and the Dense Point Cloud is not available.
 
 Dense cloud: unpack the official OpenMVS 2.3.0 Windows release into `tools/openmvs-2.3.0/` (2.4.0's CUDA code does not load on RTX 30 cards). The COLMAP build above is needed too. Without OpenMVS, set Engine to COLMAP on the Dense Point Cloud card. The depth maps are joined by this app's own GPU code (`native/fuse.cu`, built by the same `build.cmd`); without it OpenMVS joins them, which is much slower.
 

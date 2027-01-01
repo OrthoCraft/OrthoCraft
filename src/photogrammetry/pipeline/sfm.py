@@ -31,23 +31,27 @@ def say(fraction: float, message: str) -> None:
 say_overall = say
 
 
+# Our own build: COLMAP 4.2.1 with cusift for finding and matching features, and no SiftGPU.
+GPU_COLMAP = "tools/colmap-cusift/bin/colmap.exe"
+# cusift keeps about a fifth more keypoints than the number asked for, compared with what
+# the setting was tuned on, so it is asked for fewer. Measured on P1 photos at half size.
+CUSIFT_KEYPOINTS = 0.83
+
+
+def _tool(variable: str) -> Path | None:
+    named = os.environ.get(variable)
+    path = Path(named) if named is not None else Path(__file__).resolve().parents[3] / GPU_COLMAP
+    return path if path.is_file() else None
+
+
 def gpu_colmap() -> Path | None:
     """The CUDA build of COLMAP, if it has been put in the tools folder."""
-    named = os.environ.get("PHOTOGRAMMETRY_COLMAP")
-    if named is not None:
-        return Path(named) if Path(named).is_file() else None
-    tools = Path(__file__).resolve().parents[3] / "tools"
-    found = sorted(tools.glob("colmap-*/bin/colmap.exe"))
-    return found[-1] if found else None
+    return _tool("PHOTOGRAMMETRY_COLMAP")
 
 
 def placing_colmap() -> Path | None:
-    """The COLMAP build that can place photos on the graphics card, if it is there.
-    Kept apart from the one that finds and matches features."""
-    named = os.environ.get("PHOTOGRAMMETRY_PLACING")
-    path = Path(named) if named is not None else (
-        Path(__file__).resolve().parents[3] / "tools/placing-gpu/bin/colmap.exe")
-    return path if path.is_file() else None
+    """The build that places photos on the graphics card. Normally the same program."""
+    return _tool("PHOTOGRAMMETRY_PLACING")
 
 
 # (what the program prints, what to call it, whether it counts solver rounds)
@@ -157,7 +161,9 @@ def find_features_gpu(program, job, work, database, two=True) -> None:
                     "--ImageReader.camera_params", ",".join(f"{v:.6f}" for v in lens),
                     "--FeatureExtraction.max_image_size", size[0],
                     "--SiftExtraction.first_octave", size[1],
-                    "--SiftExtraction.max_num_features", job["keypoints"]], step)
+                    "--FeatureExtraction.type", "CUSIFT",
+                    "--SiftExtraction.max_num_features",
+                    round(job["keypoints"] * CUSIFT_KEYPOINTS)], step)
             except (OSError, RuntimeError) as error:
                 failed.append(error)
 
@@ -240,7 +246,7 @@ def match_pairs(pycolmap, program, job, work, database, pairs, progress) -> None
         if program:
             run_colmap(program, [
                 "matches_importer", "--database_path", database, "--match_list_path", listing,
-                "--match_type", "pairs",
+                "--match_type", "pairs", "--FeatureMatching.type", "CUSIFT_GEMM",
                 "--FeatureMatching.guided_matching", int(job["verified"]),
                 "--FeatureMatching.max_num_matches", min(32768, 2 * job["keypoints"])],
                 lambda i, n: None)
