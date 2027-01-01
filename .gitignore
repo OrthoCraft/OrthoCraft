@@ -9,3 +9,4 @@ tools/
 compare/
 ui-plan/
 src/photogrammetry/native/bin/
+src/photogrammetry/resources/cameras.csv

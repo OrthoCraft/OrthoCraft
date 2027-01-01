@@ -378,8 +378,9 @@ def _lenses(project: Project) -> str:
             d = 2 if i < 4 else 6
             rows.append([label, f"{start[i]:.{d}f}", f"{value:.{d}f}", f"{value - start[i]:+.{d}f}"])
         out.append(_table(["", "Starting", "Solved", "Change"], rows))
-    out.append(_note("Starting values come from the photo files: the focal length they record, the "
-                     "middle of the picture and no distortion. px is pixels."))
+    out.append(_note("Starting values come from the camera list where the camera is in it, and "
+                     "otherwise from the photo files: the focal length they record, the middle of "
+                     "the picture and no distortion. px is pixels."))
     if r.serials is None:
         out.append(_note("This calibration was made before lenses were told apart by serial number. "
                          "Cameras of the same model share one lens."))
