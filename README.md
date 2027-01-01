@@ -58,6 +58,9 @@ or the [MIT License](LICENSE-MIT), at your option. The tools and libraries it us
 own licenses, listed in [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md). Some of them, such
 as the AGPL parts, add conditions if you share the app.
 
+## CoAuthor
+Claude
+
 The rest of this page is for building it from the source.
 
 ## Setup
