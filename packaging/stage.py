@@ -3,7 +3,7 @@ import glob, re, shutil, subprocess
 from pathlib import Path
 root, stage = Path("E:/Dev/photogrammetry"), Path("E:/Dev/build-tools/stage")
 for name in subprocess.run(["git", "-C", str(root), "ls-files"], capture_output=True, text=True, check=True).stdout.splitlines():
-    if name.startswith(("src/", "licenses/")) or name in ("run.cmd", "start.pyw", "README.md", "KNOWN_LIMITS.md", "LICENSE-APACHE", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md"):
+    if name.startswith(("src/", "licenses/")) or name in ("run.cmd", "start.pyw", "README.md", "KNOWN_LIMITS.md", "LICENSE-APACHE", "LICENSE-MIT", "LICENSE-THIRD-PARTY.md"):
         (stage / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(root / name, stage / name)
 shutil.copy2(root / "start.pyw", stage / "start.pyw")

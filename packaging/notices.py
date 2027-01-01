@@ -1,4 +1,4 @@
-"""Writes THIRD_PARTY_NOTICES.md and licenses/ from the packages installed in .conda.
+"""Writes LICENSE-THIRD-PARTY.md and licenses/ from the packages installed in .conda.
 
 Run it again whenever the packages change:  .\\.conda\\python.exe packaging\\notices.py
 The outside programs in tools/ are not packages, so they are listed in HEAD below by hand.
@@ -67,7 +67,7 @@ def main() -> None:
     table += [f"| {name} | {version} | {said} |" for name, (version, said) in sorted(rows.items())]
     if missing:
         table += ["", "No license file came with: " + ", ".join(sorted(missing)) + "."]
-    (ROOT / "THIRD_PARTY_NOTICES.md").write_text(HEAD + "\n".join(table) + "\n",
+    (ROOT / "LICENSE-THIRD-PARTY.md").write_text(HEAD + "\n".join(table) + "\n",
                                                  encoding="utf-8", newline="\n")
     print(len(rows), "packages,", len(missing), "without a license file:", missing)
 

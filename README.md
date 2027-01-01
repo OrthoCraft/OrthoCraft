@@ -55,7 +55,7 @@ Gaussian Splat and Mesh are not built yet.
 
 OrthoCraft's own code is licensed under either of the [Apache License 2.0](LICENSE-APACHE)
 or the [MIT License](LICENSE-MIT), at your option. The tools and libraries it uses keep their
-own licenses, listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Some of them, such
+own licenses, listed in [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md). Some of them, such
 as the AGPL parts, add conditions if you share the app.
 
 The rest of this page is for building it from the source.
