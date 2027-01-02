@@ -1,6 +1,6 @@
 """How repeatable, and how accurate, calibration and the dense cloud are on a real site.
 
-    python benchmarks/benchmark.py SITE prepare SOURCE.pgproj   freeze a copy's points and marks
+    python benchmarks/benchmark.py SITE prepare SOURCE.octo     freeze a copy's points and marks
     python benchmarks/benchmark.py SITE baseline                three full runs
     python benchmarks/benchmark.py SITE colmap | medium         one run with that one thing different
     python benchmarks/benchmark.py SITE now NAME                one run of today's code
